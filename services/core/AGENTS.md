@@ -21,11 +21,11 @@ Handler → Processor → Store (three-layer DI, all constructor-injected)
 - **Handler** (`internal/{feature}/handler/`): HTTP in/out only. `ShouldBindJSON` for validation. `handleError` method maps processor errors to `apierrors` responses.
 - **Processor** (`internal/{feature}/processor/`): Business logic. Defines a minimal store interface. Package-level `ErrXxx` variables. Enriches context before logging.
 - **Store** (`internal/infra/store/`): sqlx DB ops. Pointer receivers. SQL constants. Soft deletes (`deleted_at IS NULL`). `make([]T, 0)` for list results.
-- **Platform** (`../../platform/`, module `meerkat/platform`): generic infra shared by services. Core does not import it yet. See [platform/AGENTS.md](../../platform/AGENTS.md).
+- **Platform** (`../../platform/`, module `meerkat/platform`): generic infra shared by services. Core uses its `apierrors` and `observability` packages. See [platform/AGENTS.md](../../platform/AGENTS.md).
 
 ## Key Rules
 
-- **Errors:** Use `internal/infra/apierrors` for ALL HTTP errors — never `c.JSON` with raw errors.
+- **Errors:** Use `meerkat/platform/apierrors` for ALL HTTP errors — never `c.JSON` with raw errors.
 - **Lists:** Initialize with `make([]T, 0)`, never `var`. A nil slice serializes as JSON `null`.
 - **Update/Delete:** Always check `RowsAffected()` — return `ErrNotFound` if zero.
 - **Tests:** Table-driven always. `t.Parallel()` everywhere. gomock only (no hand-rolled mocks).

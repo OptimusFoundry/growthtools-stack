@@ -11,7 +11,7 @@ import (
 	"strings"
 	"time"
 
-	"meerkat/services/core/internal/infra/observability"
+	"meerkat/platform/observability"
 )
 
 // ErrNotFound indicates the Threads API returned 404 for the requested resource.

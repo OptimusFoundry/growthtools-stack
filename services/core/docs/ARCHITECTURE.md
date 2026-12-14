@@ -7,12 +7,11 @@ services/core/
 ├── internal/
 │   ├── infra/             # Infrastructure & plumbing (no business logic)
 │   │   ├── api/           # API setup and route registration
-│   │   ├── apierrors/     # Centralized API error handling
 │   │   ├── bootstrap/     # Application bootstrap and initialization
 │   │   ├── clients/       # External clients (anthropic, googleoauth, kafka, mail, s3)
 │   │   ├── config/        # Configuration management
 │   │   ├── email/         # Email service abstraction
-│   │   ├── observability/ # Logging, metrics, and tracing
+│   │   ├── reqctx/        # Request ID, user ID and impersonation values in the context
 │   │   ├── server/        # HTTP server setup
 │   │   ├── store/         # Database layer and models
 │   │   └── tiers/         # Subscription tier management
@@ -45,7 +44,7 @@ services/core/
 | **processor** | Business logic, orchestration, external service calls |
 | **store** | Database operations and models (lives in `internal/infra/store/`) |
 | **client** | External API integrations |
-| **apierrors** | Centralized API error handling, sanitization, logging |
+| **apierrors** | Centralized API error handling, sanitization, logging (module `meerkat/platform`) |
 
 ## Naming Conventions
 
@@ -66,8 +65,8 @@ import (
     "fmt"
 
     // Internal packages
-    "meerkat/services/core/internal/infra/apierrors"
-    "meerkat/services/core/internal/infra/observability"
+    "meerkat/platform/apierrors"
+    "meerkat/platform/observability"
     "meerkat/services/core/internal/infra/store"
     authProcessor "meerkat/services/core/internal/auth/processor"
 

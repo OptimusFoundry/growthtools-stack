@@ -10,10 +10,11 @@ import (
 	"syscall"
 	"time"
 
+	"meerkat/platform/observability"
 	apisetup "meerkat/services/core/internal/infra/api"
 	"meerkat/services/core/internal/infra/bootstrap"
 	"meerkat/services/core/internal/infra/config"
-	"meerkat/services/core/internal/infra/observability"
+	"meerkat/services/core/internal/infra/reqctx"
 
 	"github.com/gin-contrib/cors"
 	"github.com/gin-gonic/gin"
@@ -55,7 +56,9 @@ func (s *Server) Setup() {
 
 	// Apply middleware
 	s.router.Use(cors.New(corsConfig))
+	s.router.Use(reqctx.Detach())
 	s.router.Use(observability.Middleware(s.logger))
+	s.router.Use(reqctx.RequestID())
 
 	// Register routes
 	rootRouter := s.router.Group("/")

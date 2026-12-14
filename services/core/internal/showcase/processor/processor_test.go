@@ -5,10 +5,10 @@ import (
 	"errors"
 	"testing"
 
+	"meerkat/platform/observability"
 	"meerkat/services/core/internal/ai/componentmatcher"
 	"meerkat/services/core/internal/infra/clients/aiclient"
 	storybookclient "meerkat/services/core/internal/infra/clients/storybook"
-	"meerkat/services/core/internal/infra/observability"
 	"meerkat/services/core/internal/infra/store"
 
 	"github.com/google/uuid"

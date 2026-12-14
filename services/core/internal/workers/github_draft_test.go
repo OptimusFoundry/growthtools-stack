@@ -6,8 +6,8 @@ import (
 	"errors"
 	"testing"
 
+	"meerkat/platform/observability"
 	githubProcessor "meerkat/services/core/internal/github/processor"
-	"meerkat/services/core/internal/infra/observability"
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"

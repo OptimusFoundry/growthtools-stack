@@ -9,7 +9,7 @@ import (
 	"net/url"
 	"strings"
 
-	"meerkat/services/core/internal/infra/observability"
+	"meerkat/platform/observability"
 )
 
 // Client handles HTTP communication with the Instagram Graph API.

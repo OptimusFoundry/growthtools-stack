@@ -11,9 +11,9 @@ import (
 	"regexp"
 	"strings"
 
+	"meerkat/platform/observability"
 	aiblog "meerkat/services/core/internal/ai/blog"
 	"meerkat/services/core/internal/infra/clients/aiclient"
-	"meerkat/services/core/internal/infra/observability"
 	"meerkat/services/core/internal/infra/store"
 
 	"github.com/google/uuid"

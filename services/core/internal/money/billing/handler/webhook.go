@@ -2,7 +2,7 @@ package handler
 
 import (
 	"io"
-	"meerkat/services/core/internal/infra/apierrors"
+	"meerkat/platform/apierrors"
 	"net/http"
 
 	"github.com/gin-gonic/gin"

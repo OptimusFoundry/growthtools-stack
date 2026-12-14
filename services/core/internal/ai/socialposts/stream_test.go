@@ -5,7 +5,7 @@ import (
 	"errors"
 	"testing"
 
-	"meerkat/services/core/internal/infra/observability"
+	"meerkat/platform/observability"
 
 	"go.uber.org/mock/gomock"
 )

@@ -8,7 +8,7 @@ import (
 	"os"
 	"path/filepath"
 
-	"meerkat/services/core/internal/infra/observability"
+	"meerkat/platform/observability"
 )
 
 // Client stores files on the local filesystem

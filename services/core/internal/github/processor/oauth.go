@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"time"
 
-	"meerkat/services/core/internal/infra/observability"
+	"meerkat/platform/observability"
 
 	"github.com/google/uuid"
 )

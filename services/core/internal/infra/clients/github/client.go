@@ -11,7 +11,7 @@ import (
 	"strconv"
 	"strings"
 
-	"meerkat/services/core/internal/infra/observability"
+	"meerkat/platform/observability"
 )
 
 // OAuthTokenResponse is returned by GitHub's token endpoint

@@ -5,7 +5,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"meerkat/services/core/internal/infra/observability"
+	"meerkat/services/core/internal/infra/reqctx"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -29,8 +29,8 @@ func TestTracingTransport_BothHeaders(t *testing.T) {
 	cap := &captureHeadersTransport{}
 	transport := NewTracingTransport(cap)
 
-	ctx := observability.SetRequestID(t.Context(), "req-abc-123")
-	ctx = observability.SetUserID(ctx, "user-uuid-456")
+	ctx := reqctx.SetRequestID(t.Context(), "req-abc-123")
+	ctx = reqctx.SetUserID(ctx, "user-uuid-456")
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://example.com/test", nil)
 	require.NoError(t, err)
@@ -48,7 +48,7 @@ func TestTracingTransport_RequestIDOnly(t *testing.T) {
 	cap := &captureHeadersTransport{}
 	transport := NewTracingTransport(cap)
 
-	ctx := observability.SetRequestID(t.Context(), "req-only-111")
+	ctx := reqctx.SetRequestID(t.Context(), "req-only-111")
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://example.com/test", nil)
 	require.NoError(t, err)

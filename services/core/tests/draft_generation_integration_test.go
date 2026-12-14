@@ -10,12 +10,12 @@ import (
 	"testing"
 	"time"
 
+	"meerkat/platform/observability"
 	"meerkat/services/core/internal/ai/commitclassifier"
 	"meerkat/services/core/internal/ai/mediadescriber"
 	"meerkat/services/core/internal/ai/mediaplanner"
 	"meerkat/services/core/internal/ai/socialposts"
 	githubprocessor "meerkat/services/core/internal/github/processor"
-	"meerkat/services/core/internal/infra/observability"
 	"meerkat/services/core/internal/infra/store"
 	postsprocessor "meerkat/services/core/internal/posts/processor"
 

@@ -9,11 +9,11 @@ import (
 	"strings"
 	"sync"
 
+	"meerkat/platform/apierrors"
+	"meerkat/platform/observability"
 	"meerkat/services/core/internal/ai/socialposts"
 	contentProcessor "meerkat/services/core/internal/content/processor"
-	"meerkat/services/core/internal/infra/apierrors"
 	"meerkat/services/core/internal/infra/clients/aiclient"
-	"meerkat/services/core/internal/infra/observability"
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"

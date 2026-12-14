@@ -7,8 +7,8 @@ import (
 	"net/http"
 	"time"
 
-	"meerkat/services/core/internal/infra/apierrors"
-	"meerkat/services/core/internal/infra/observability"
+	"meerkat/platform/apierrors"
+	"meerkat/platform/observability"
 	"meerkat/services/core/internal/infra/store"
 
 	"github.com/gin-gonic/gin"

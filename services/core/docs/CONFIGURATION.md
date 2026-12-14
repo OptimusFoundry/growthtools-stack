@@ -35,6 +35,16 @@ SERVER_PORT=
 DEFAULT_EMAIL_SENDER_ADDRESS=
 ```
 
+Optional observability variables. Tracing stays off until `OTEL_EXPORTER_OTLP_ENDPOINT` is set, and error reports to Sentry stay off until `SENTRY_DSN_BACKEND` is set:
+
+```bash
+OTEL_EXPORTER_OTLP_ENDPOINT=           # Empty: no trace export
+OTEL_SERVICE_NAME=                     # Defaults to 'base-server'
+SENTRY_DSN_BACKEND=                    # Empty: no Sentry reports
+OTEL_METRIC_EXPORT_INTERVAL=           # Defaults to '30s'
+OPS_GAUGE_INTERVAL=                    # Defaults to '30s'
+```
+
 ## Environment Check
 
 ```go

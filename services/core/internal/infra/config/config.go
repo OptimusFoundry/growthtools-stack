@@ -7,6 +7,9 @@ import (
 	"strconv"
 	"strings"
 
+	platformconfig "meerkat/platform/config"
+	"meerkat/platform/observability"
+
 	"github.com/joho/godotenv"
 )
 
@@ -14,17 +17,19 @@ var ErrEmptyEnvironmentVariable = errors.New("empty environment variable")
 
 // Config holds all application configuration
 type Config struct {
-	Database     DatabaseConfig
-	Auth         AuthConfig
-	Services     ServicesConfig
-	Server       ServerConfig
-	Gemini       GeminiConfig
-	S3           S3Config
-	Storage      StorageConfig
-	GitHub       GitHubConfig
-	Kafka        KafkaConfig
-	Platforms    PlatformsConfig
-	ExternalURLs ExternalURLsConfig
+	Env           string
+	Observability observability.Config
+	Database      DatabaseConfig
+	Auth          AuthConfig
+	Services      ServicesConfig
+	Server        ServerConfig
+	Gemini        GeminiConfig
+	S3            S3Config
+	Storage       StorageConfig
+	GitHub        GitHubConfig
+	Kafka         KafkaConfig
+	Platforms     PlatformsConfig
+	ExternalURLs  ExternalURLsConfig
 }
 
 // DatabaseConfig holds database connection settings
@@ -276,6 +281,11 @@ func Load() (*Config, error) {
 	cfg.ExternalURLs.InstagramOAuthTokenURL = getEnvWithDefault("INSTAGRAM_OAUTH_TOKEN_URL", "https://graph.facebook.com/v21.0/oauth/access_token")
 	cfg.ExternalURLs.TikTokOAuthTokenURL = getEnvWithDefault("TIKTOK_OAUTH_TOKEN_URL", "https://open.tiktokapis.com/v2/oauth/token/")
 	cfg.ExternalURLs.PinterestOAuthTokenURL = getEnvWithDefault("PINTEREST_OAUTH_TOKEN_URL", "https://api.pinterest.com/v5/oauth/token")
+
+	cfg.Env = goEnv
+	if cfg.Observability, err = platformconfig.LoadObservability("base-server"); err != nil {
+		return nil, err
+	}
 
 	return cfg, nil
 }

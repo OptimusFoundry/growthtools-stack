@@ -5,8 +5,8 @@ import (
 	"fmt"
 	"time"
 
+	"meerkat/platform/observability"
 	"meerkat/services/core/internal/infra/clients/kafka"
-	"meerkat/services/core/internal/infra/observability"
 	"meerkat/services/core/internal/infra/store"
 )
 

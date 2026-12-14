@@ -3,8 +3,8 @@ package handler
 import (
 	"errors"
 
-	"meerkat/services/core/internal/infra/apierrors"
-	"meerkat/services/core/internal/infra/observability"
+	"meerkat/platform/apierrors"
+	"meerkat/platform/observability"
 	"meerkat/services/core/internal/money/billing/processor"
 
 	"github.com/gin-gonic/gin"

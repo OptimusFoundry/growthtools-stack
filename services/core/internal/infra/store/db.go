@@ -3,7 +3,7 @@ package store
 import (
 	"errors"
 	"log"
-	"meerkat/services/core/internal/infra/observability"
+	"meerkat/platform/observability"
 	"time"
 
 	"github.com/google/uuid"

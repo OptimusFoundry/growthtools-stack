@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"time"
 
-	"meerkat/services/core/internal/infra/observability"
+	"meerkat/platform/observability"
 
 	kafkago "github.com/segmentio/kafka-go"
 )

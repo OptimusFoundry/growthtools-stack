@@ -11,8 +11,8 @@ import (
 	"fmt"
 	"strings"
 
+	"meerkat/platform/observability"
 	"meerkat/services/core/internal/infra/clients/aiclient"
-	"meerkat/services/core/internal/infra/observability"
 )
 
 // AIClient is the subset of aiclient.Client used by this package.

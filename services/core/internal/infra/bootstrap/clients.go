@@ -5,8 +5,8 @@ import (
 	"fmt"
 	"os"
 
+	"meerkat/platform/observability"
 	"meerkat/services/core/internal/infra/config"
-	"meerkat/services/core/internal/infra/observability"
 
 	"meerkat/services/core/internal/infra/clients/gemini"
 	githubclient "meerkat/services/core/internal/infra/clients/github"

@@ -5,8 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 
+	"meerkat/platform/observability"
 	"meerkat/services/core/internal/infra/clients/kafka"
-	"meerkat/services/core/internal/infra/observability"
 	"meerkat/services/core/internal/infra/store"
 
 	"github.com/google/uuid"

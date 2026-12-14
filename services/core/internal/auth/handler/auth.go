@@ -6,9 +6,10 @@ import (
 	"net/url"
 	"os"
 
+	"meerkat/platform/apierrors"
+	"meerkat/platform/observability"
 	"meerkat/services/core/internal/auth/processor"
-	"meerkat/services/core/internal/infra/apierrors"
-	"meerkat/services/core/internal/infra/observability"
+	"meerkat/services/core/internal/infra/reqctx"
 	"meerkat/services/core/internal/infra/tiers"
 
 	"github.com/gin-gonic/gin"
@@ -169,7 +170,7 @@ func (h *Handler) HandleJWTMiddleware(c *gin.Context) {
 				if adminUID == realUserID {
 					effectiveUserID = targetUID
 					effectiveAccountID = targetAccID
-					ctx = observability.SetImpersonated(ctx, realUserID)
+					ctx = reqctx.SetImpersonated(ctx, realUserID)
 				} else {
 					// Cookie was minted for a different admin — clear it.
 					secure := os.Getenv("GO_ENV") == "production"
@@ -186,7 +187,7 @@ func (h *Handler) HandleJWTMiddleware(c *gin.Context) {
 	c.Set("User-ID", effectiveUserID)
 	c.Set("Account-ID", effectiveAccountID)
 
-	ctx = observability.SetUserID(ctx, effectiveUserID)
+	ctx = reqctx.SetUserID(ctx, effectiveUserID)
 	ctx = observability.WithFields(ctx,
 		observability.Field{Key: "user_id", Value: effectiveUserID},
 		observability.Field{Key: "account_id", Value: effectiveAccountID},
@@ -240,9 +241,9 @@ func (h *Handler) GetUserInfo(c *gin.Context) {
 	}
 
 	// Populate impersonation fields when an active session is detected.
-	if observability.IsImpersonated(ctx) {
+	if reqctx.IsImpersonated(ctx) {
 		response.IsImpersonated = true
-		if adminID, ok := observability.ImpersonatedBy(ctx); ok {
+		if adminID, ok := reqctx.ImpersonatedBy(ctx); ok {
 			adminUserID, parseErr := uuid.Parse(adminID)
 			if parseErr == nil {
 				adminUser, lookupErr := h.authProcessor.GetUserByExternalID(ctx, adminUserID)

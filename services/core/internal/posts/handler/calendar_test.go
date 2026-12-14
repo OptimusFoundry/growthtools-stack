@@ -6,7 +6,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"meerkat/services/core/internal/infra/observability"
+	"meerkat/platform/observability"
 	"meerkat/services/core/internal/posts/processor"
 
 	"github.com/gin-gonic/gin"

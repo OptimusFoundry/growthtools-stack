@@ -7,7 +7,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"meerkat/services/core/internal/infra/observability"
+	"meerkat/platform/observability"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
