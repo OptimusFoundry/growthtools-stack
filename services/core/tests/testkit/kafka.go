@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -58,6 +59,42 @@ func KafkaEnds(t testing.TB, brokers, topic string) map[int]int64 {
 		ends[partition.Partition] = partition.LastOffset
 	}
 	return ends
+}
+
+// KafkaGroupMembers returns the number of members of each group whose name
+// starts with prefix. A group with no members is left out.
+func KafkaGroupMembers(ctx context.Context, brokers, prefix string) (map[string]int, error) {
+	client := &segmentio.Client{Addr: segmentio.TCP(brokerList(brokers)...), Timeout: 10 * time.Second}
+	listed, err := client.ListGroups(ctx, &segmentio.ListGroupsRequest{})
+	if err != nil {
+		return nil, fmt.Errorf("testkit.KafkaGroupMembers: list groups: %w", err)
+	}
+	if listed.Error != nil {
+		return nil, fmt.Errorf("testkit.KafkaGroupMembers: list groups: %w", listed.Error)
+	}
+	groupIDs := make([]string, 0)
+	for _, group := range listed.Groups {
+		if strings.HasPrefix(group.GroupID, prefix) {
+			groupIDs = append(groupIDs, group.GroupID)
+		}
+	}
+	members := make(map[string]int)
+	if len(groupIDs) == 0 {
+		return members, nil
+	}
+	described, err := client.DescribeGroups(ctx, &segmentio.DescribeGroupsRequest{GroupIDs: groupIDs})
+	if err != nil {
+		return nil, fmt.Errorf("testkit.KafkaGroupMembers: describe groups: %w", err)
+	}
+	for _, group := range described.Groups {
+		if group.Error != nil {
+			return nil, fmt.Errorf("testkit.KafkaGroupMembers: group %s: %w", group.GroupID, group.Error)
+		}
+		if len(group.Members) > 0 {
+			members[group.GroupID] = len(group.Members)
+		}
+	}
+	return members, nil
 }
 
 // KafkaFindAll reads topic from the offsets in from to the end, and returns

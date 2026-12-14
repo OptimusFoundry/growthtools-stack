@@ -41,7 +41,8 @@ jobs:
   # unit-race + integ-tests run in parallel (independent, no shared state).
   # build-push only runs when both are green, so ECR/buildx minutes aren't
   # spent on red commits. migrate runs the Flyway migrator task and gates the
-  # deploy: a failed migration leaves the old task serving the old schema. Each job owns one concern and one GHA cache scope —
+  # deploy: a failed migration leaves the old task serving the old schema.
+  # deploy-ecs deploys the API service and the workers service. Each job owns one concern and one GHA cache scope —
   # compose base-images cache (postgres/kafka/flyway) is separate from the
   # server buildx cache.
 
@@ -299,10 +300,29 @@ jobs:
           role-session-name: GitHubActions
       - name: Load manifest
         run: |
-          aws ssm get-parameter --name "/${PRODUCT_SLUG}/manifest" --query Parameter.Value --output text > /tmp/manifest.json
+          set -euo pipefail
+          aws ssm get-parameter --name "/${PRODUCT_SLUG}/manifest" --region "$AWS_REGION" \
+            --query Parameter.Value --output text > /tmp/manifest.json
+          # Read each value into a variable first, so a jq failure is not hidden by echo.
+          for key in ecsCluster ecsService ecsServiceWorkers; do
+            value=$(jq -r --arg k "$key" '.aws[$k] // empty' /tmp/manifest.json)
+            if [ -z "$value" ]; then
+              echo "::error::Manifest /${PRODUCT_SLUG}/manifest has no .aws.${key}"
+              exit 1
+            fi
+            case "$key" in
+              ecsCluster) ecs_cluster="$value" ;;
+              ecsService) ecs_service="$value" ;;
+              ecsServiceWorkers) ecs_service_workers="$value" ;;
+            esac
+          done
           {
-            echo "ECS_CLUSTER=$(jq -r .aws.ecsCluster /tmp/manifest.json)"
-            echo "ECS_SERVICE=$(jq -r .aws.ecsService /tmp/manifest.json)"
+            echo "ECS_CLUSTER=$ecs_cluster"
+            echo "ECS_SERVICE=$ecs_service"
+            echo "ECS_SERVICE_WORKERS=$ecs_service_workers"
           } >> "$GITHUB_ENV"
-      - name: Force-deploy ECS service
-        run: aws ecs update-service --cluster "$ECS_CLUSTER" --service "$ECS_SERVICE" --force-new-deployment --region "$AWS_REGION"
+      - name: Force-deploy both ECS services
+        run: |
+          set -euo pipefail
+          aws ecs update-service --cluster "$ECS_CLUSTER" --service "$ECS_SERVICE" --force-new-deployment --region "$AWS_REGION"
+          aws ecs update-service --cluster "$ECS_CLUSTER" --service "$ECS_SERVICE_WORKERS" --force-new-deployment --region "$AWS_REGION"
