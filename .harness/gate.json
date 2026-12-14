@@ -42,6 +42,19 @@
             "./..."
           ],
           "dir": "services/core"
+        },
+        {
+          "name": "image-build",
+          "run": [
+            "env",
+            "GOWORK=off",
+            "go",
+            "build",
+            "-o",
+            "/dev/null",
+            "."
+          ],
+          "dir": "services/core"
         }
       ]
     },
@@ -200,6 +213,6 @@
   "local_only": [],
   "sync": {
     "setup": "^(go mod download|npm (install|ci)\\b|docker\\b|set [-+]a\\b|\\.\\s)",
-    "checks": "^(go|npm)\\b"
+    "checks": "^(env GOWORK=off )?(go|npm)\\b"
   }
 }
