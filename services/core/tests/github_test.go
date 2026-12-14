@@ -362,7 +362,7 @@ func seedGitHubConnection(t *testing.T, s *store.Store, userID uuid.UUID) store.
 		userID,
 		ghUserID,
 		"testuser",
-		"fake-gh-token",
+		"fake-gh-token-"+uuid.New().String(),
 		"repo,user",
 	)
 	require.NoError(t, err)
@@ -474,10 +474,12 @@ func TestGitHubAPI_OAuthCallback(t *testing.T) {
 				authorizeURL, _ := got["authorize_url"].(string)
 				// Extract state from URL.
 				state := extractQueryParam(t, authorizeURL, "state")
+				code := "bad-code-" + uuid.New().String()
 				env.GitHub.ExpectOAuthTokenExchange(t).
+					ForCode(code).
 					ReturnStatus(http.StatusBadRequest).
 					Times(1, t)
-				return "bad-code", state
+				return code, state
 			},
 			wantStatus:      http.StatusFound,
 			wantLocationSub: "github=error",
@@ -492,18 +494,22 @@ func TestGitHubAPI_OAuthCallback(t *testing.T) {
 				require.NoError(t, json.Unmarshal(body, &got))
 				authorizeURL, _ := got["authorize_url"].(string)
 				state := extractQueryParam(t, authorizeURL, "state")
+				code := "valid-code-" + uuid.New().String()
+				accessToken := "ghu_fakegithubtoken_" + uuid.New().String()
 				env.GitHub.ExpectOAuthTokenExchange(t).
+					ForCode(code).
 					ReturnJSON(http.StatusOK, map[string]any{
-						"access_token": "ghu_fakegithubtoken",
+						"access_token": accessToken,
 						"scope":        "repo,user",
 						"token_type":   "bearer",
 					}).Times(1, t)
 				env.GitHub.ExpectGetAuthenticatedUser(t).
+					ForAuth("Bearer "+accessToken).
 					ReturnJSON(http.StatusOK, map[string]any{
 						"id":    12345678,
 						"login": "testghuser",
 					}).Times(1, t)
-				return "valid-code", state
+				return code, state
 			},
 			wantStatus:      http.StatusFound,
 			wantLocationSub: "github=connected",
@@ -556,8 +562,9 @@ func TestGitHubAPI_ListRepos(t *testing.T) {
 			name: "200 returns empty list when no repos connected",
 			setup: func(t *testing.T) string {
 				u := seedUserWithAccount(t, c.Store)
-				seedGitHubConnection(t, c.Store, u.UserID)
+				conn := seedGitHubConnection(t, c.Store, u.UserID)
 				env.GitHub.ExpectListUserRepos(t).
+					ForAuth("Bearer "+conn.AccessToken).
 					ReturnJSON(http.StatusOK, []map[string]any{}).
 					Times(1, t)
 				return u.Token
@@ -568,8 +575,9 @@ func TestGitHubAPI_ListRepos(t *testing.T) {
 			name: "200 returns repos from GitHub",
 			setup: func(t *testing.T) string {
 				u := seedUserWithAccount(t, c.Store)
-				seedGitHubConnection(t, c.Store, u.UserID)
+				conn := seedGitHubConnection(t, c.Store, u.UserID)
 				env.GitHub.ExpectListUserRepos(t).
+					ForAuth("Bearer "+conn.AccessToken).
 					ReturnJSON(http.StatusOK, []map[string]any{
 						{
 							"id":             123456789,
@@ -602,8 +610,9 @@ func TestGitHubAPI_ListRepos(t *testing.T) {
 			name: "500 when GitHub API returns 500",
 			setup: func(t *testing.T) string {
 				u := seedUserWithAccount(t, c.Store)
-				seedGitHubConnection(t, c.Store, u.UserID)
+				conn := seedGitHubConnection(t, c.Store, u.UserID)
 				env.GitHub.ExpectListUserRepos(t).
+					ForAuth("Bearer "+conn.AccessToken).
 					ReturnStatus(http.StatusInternalServerError).
 					Times(1, t)
 				return u.Token
@@ -642,8 +651,9 @@ func TestGitHubAPI_ConnectRepo(t *testing.T) {
 			name: "201 creates webhook and connects repo",
 			setup: func(t *testing.T) string {
 				u := seedUserWithAccount(t, c.Store)
-				seedGitHubConnection(t, c.Store, u.UserID)
+				conn := seedGitHubConnection(t, c.Store, u.UserID)
 				env.GitHub.ExpectCreateWebhook(t, "testowner", "my-repo").
+					ForAuth("Bearer "+conn.AccessToken).
 					ReturnJSON(http.StatusCreated, map[string]any{
 						"id":     999888777,
 						"active": true,
@@ -676,8 +686,9 @@ func TestGitHubAPI_ConnectRepo(t *testing.T) {
 			name: "500 when webhook creation fails",
 			setup: func(t *testing.T) string {
 				u := seedUserWithAccount(t, c.Store)
-				seedGitHubConnection(t, c.Store, u.UserID)
+				conn := seedGitHubConnection(t, c.Store, u.UserID)
 				env.GitHub.ExpectCreateWebhook(t, "testowner", "my-repo").
+					ForAuth("Bearer "+conn.AccessToken).
 					ReturnStatus(http.StatusUnprocessableEntity).
 					Times(1, t)
 				return u.Token
@@ -718,6 +729,7 @@ func TestGitHubAPI_DisconnectRepo(t *testing.T) {
 				hookID := int64(42)
 				seedGitHubRepo(t, c.Store, conn.ID, "testowner", "my-repo", &hookID)
 				env.GitHub.ExpectDeleteWebhook(t, "testowner", "my-repo", hookID).
+					ForAuth("Bearer "+conn.AccessToken).
 					ReturnStatus(http.StatusNoContent).
 					Times(1, t)
 				return u.Token, "testowner", "my-repo"

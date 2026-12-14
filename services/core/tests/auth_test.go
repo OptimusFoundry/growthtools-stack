@@ -11,6 +11,7 @@ import (
 
 	"base-server/tests/testenv"
 
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -184,58 +185,66 @@ func TestAuthAPI_GoogleOAuthCallback(t *testing.T) {
 
 	tests := []struct {
 		name       string
-		queryCode  string
-		setup      func(t *testing.T)
+		setup      func(t *testing.T) (code string)
 		wantStatus int
 	}{
 		{
 			name:       "400 when code is missing",
-			queryCode:  "",
-			setup:      func(t *testing.T) {},
+			setup:      func(t *testing.T) string { return "" },
 			wantStatus: http.StatusBadRequest,
 		},
 		{
-			name:      "500 when Google token exchange fails",
-			queryCode: "valid-code",
-			setup: func(t *testing.T) {
+			name: "500 when Google token exchange fails",
+			setup: func(t *testing.T) string {
+				code := "valid-code-" + uuid.New().String()
 				env.GoogleOAuth.ExpectTokenExchange(t).
+					ForCode(code).
 					ReturnStatus(http.StatusInternalServerError).
 					Times(1, t)
+				return code
 			},
 			wantStatus: http.StatusInternalServerError,
 		},
 		{
-			name:      "500 when Google userinfo fails",
-			queryCode: "valid-code",
-			setup: func(t *testing.T) {
+			name: "500 when Google userinfo fails",
+			setup: func(t *testing.T) string {
+				code := "valid-code-" + uuid.New().String()
+				accessToken := "goog-token-" + uuid.New().String()
 				env.GoogleOAuth.ExpectTokenExchange(t).
+					ForCode(code).
 					ReturnJSON(http.StatusOK, map[string]any{
-						"access_token": "goog-token",
+						"access_token": accessToken,
 						"token_type":   "Bearer",
 					}).Times(1, t)
 				env.GoogleOAuth.ExpectGetUserInfo(t).
+					ForAuth("Bearer "+accessToken).
 					ReturnStatus(http.StatusInternalServerError).
 					Times(1, t)
+				return code
 			},
 			wantStatus: http.StatusInternalServerError,
 		},
 		{
-			name:      "302 redirects for existing Google OAuth user",
-			queryCode: "valid-code",
-			setup: func(t *testing.T) {
+			name: "302 redirects for existing Google OAuth user",
+			setup: func(t *testing.T) string {
 				email, sub := seedGoogleOAuthUser(t, c.Store)
+				code := "valid-code-" + uuid.New().String()
+				accessToken := "goog-access-token-" + uuid.New().String()
 				env.GoogleOAuth.ExpectTokenExchange(t).
+					ForCode(code).
 					ReturnJSON(http.StatusOK, map[string]any{
-						"access_token": "goog-access-token",
+						"access_token": accessToken,
 						"token_type":   "Bearer",
 					}).Times(1, t)
 				env.GoogleOAuth.ExpectGetUserInfo(t).
+					ForAuth("Bearer "+accessToken).
 					ReturnJSON(http.StatusOK, map[string]any{
 						"sub":         sub,
 						"email":       email,
 						"given_name":  "Google",
 						"family_name": "User",
 					}).Times(1, t)
+				return code
 			},
 			wantStatus: http.StatusFound,
 		},
@@ -244,11 +253,11 @@ func TestAuthAPI_GoogleOAuthCallback(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			tt.setup(t)
+			code := tt.setup(t)
 
 			url := env.BaseURL + "/api/auth/google/callback"
-			if tt.queryCode != "" {
-				url += "?code=" + tt.queryCode
+			if code != "" {
+				url += "?code=" + code
 			}
 
 			req, err := http.NewRequest(http.MethodGet, url, nil)

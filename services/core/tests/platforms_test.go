@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"sync"
 	"testing"
 	"time"
 
@@ -248,6 +249,9 @@ func TestPlatformsAPI_OAuthCallback_LinkedIn(t *testing.T) {
 		},
 	}
 
+	badCode := "bad-code-" + uuid.New().String()
+	validCode := "valid-code-" + uuid.New().String()
+
 	tests := []struct {
 		name            string
 		queryParams     map[string]string
@@ -283,10 +287,11 @@ func TestPlatformsAPI_OAuthCallback_LinkedIn(t *testing.T) {
 		{
 			name: "302 to error when token exchange fails",
 			queryParams: map[string]string{
-				"code": "bad-code",
+				"code": badCode,
 			},
 			setup: func(t *testing.T, _ uuid.UUID) {
 				env.LinkedIn.ExpectOAuthToken(t).
+					ForCode(badCode).
 					ReturnStatus(http.StatusBadRequest).
 					Times(1, t)
 			},
@@ -296,10 +301,11 @@ func TestPlatformsAPI_OAuthCallback_LinkedIn(t *testing.T) {
 		{
 			name: "302 to connected when token exchange succeeds",
 			queryParams: map[string]string{
-				"code": "valid-code",
+				"code": validCode,
 			},
 			setup: func(t *testing.T, _ uuid.UUID) {
 				env.LinkedIn.ExpectOAuthToken(t).
+					ForCode(validCode).
 					ReturnJSON(http.StatusOK, map[string]any{
 						"access_token": "li-access-token",
 						"token_type":   "Bearer",
@@ -934,6 +940,15 @@ func TestPlatformsAPI_ConnectWithToken(t *testing.T) {
 	env := testenv.GlobalEnv
 	c := testClient(t)
 
+	// Both Threads cases send the same static token, so no mock filter can tell them apart.
+	// The lock runs them one after the other; the cleanup runs after the mock check.
+	var threadsMu sync.Mutex
+	lockThreadsMock := func(t *testing.T) {
+		t.Helper()
+		threadsMu.Lock()
+		t.Cleanup(threadsMu.Unlock)
+	}
+
 	tests := []struct {
 		name       string
 		setup      func(t *testing.T) string // returns token
@@ -946,6 +961,7 @@ func TestPlatformsAPI_ConnectWithToken(t *testing.T) {
 			name: "201 connects threads with static token",
 			setup: func(t *testing.T) string {
 				u := seedUserWithAccount(t, c.Store)
+				lockThreadsMock(t)
 				env.Threads.ExpectVerifyCredentials(t).
 					ReturnJSON(http.StatusOK, map[string]any{
 						"id":       "threads-user-id",
@@ -1001,6 +1017,7 @@ func TestPlatformsAPI_ConnectWithToken(t *testing.T) {
 					 VALUES ($1, 'threads', 'threads-user-id', 'old-token', '{}')`,
 					u.AccountID)
 				require.NoError(t, err)
+				lockThreadsMock(t)
 				env.Threads.ExpectVerifyCredentials(t).
 					ReturnJSON(http.StatusOK, map[string]any{
 						"id":       "threads-user-id",
