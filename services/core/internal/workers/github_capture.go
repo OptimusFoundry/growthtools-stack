@@ -5,37 +5,33 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"time"
 
+	platformdb "meerkat/platform/db"
+	"meerkat/platform/kafka"
 	"meerkat/platform/observability"
-	"meerkat/services/core/internal/infra/clients/kafka"
 	"meerkat/services/core/internal/infra/store"
+	"meerkat/services/core/internal/infra/topics"
+	"meerkat/services/core/internal/outbox"
+	"meerkat/services/core/internal/workers/consume"
 
 	"github.com/google/uuid"
 )
 
-// TopicCaptureResults is where the capture-worker publishes outcomes. Name is
-// mirrored in the github processor (TopicCaptureRequests is the request side).
-const TopicCaptureResults = "github.capture.results"
-
-// TopicDraftGenerate is the topic CaptureResultWorker publishes to after
-// persisting a successful capture. DraftGeneratorWorker consumes it and
-// produces an AI draft post from the commit + captured media.
-const TopicDraftGenerate = "github.draft.generate"
-
-// TopicBlogGenerate is published alongside TopicDraftGenerate on a
-// successful capture. BlogGeneratorWorker consumes it and produces a
-// long-form blog-post draft from the commit + captured artefacts.
-const TopicBlogGenerate = "github.blog.generate"
-
-// TopicShowcaseDraftGenerate is published after a capture result is routed
-// to a showcase_jobs row (rather than a github_commits row).
-// ShowcaseDraftGeneratorWorker consumes it and produces a draft post from
-// the brief + captured artefacts.
-const TopicShowcaseDraftGenerate = "showcase.draft.generate"
+// captureResultNotSavedReason is shown on the page, so it holds no internal error text.
+const captureResultNotSavedReason = "the capture result could not be saved; start the capture again"
 
 // DraftGenerateEvent is the github.draft.generate message body.
 type DraftGenerateEvent struct {
 	CommitID uuid.UUID `json:"commit_id"`
+}
+
+// Validate refuses a nil commit_id.
+func (e DraftGenerateEvent) Validate() error {
+	if e.CommitID == uuid.Nil {
+		return errors.New("commit_id is nil")
+	}
+	return nil
 }
 
 // BlogGenerateEvent is the github.blog.generate message body.
@@ -43,9 +39,25 @@ type BlogGenerateEvent struct {
 	CommitID uuid.UUID `json:"commit_id"`
 }
 
+// Validate refuses a nil commit_id.
+func (e BlogGenerateEvent) Validate() error {
+	if e.CommitID == uuid.Nil {
+		return errors.New("commit_id is nil")
+	}
+	return nil
+}
+
 // ShowcaseDraftGenerateEvent is the showcase.draft.generate message body.
 type ShowcaseDraftGenerateEvent struct {
 	JobID uuid.UUID `json:"job_id"`
+}
+
+// Validate refuses a nil job_id.
+func (e ShowcaseDraftGenerateEvent) Validate() error {
+	if e.JobID == uuid.Nil {
+		return errors.New("job_id is nil")
+	}
+	return nil
 }
 
 // CaptureUpload mirrors the capture-worker's upload entry in its result
@@ -55,9 +67,10 @@ type CaptureUpload struct {
 	URL string `json:"url,omitempty"`
 }
 
-// CaptureResultMessage is the github.capture.results body.
+// CaptureResultMessage is the capture result body.
 type CaptureResultMessage struct {
 	CommitID   uuid.UUID       `json:"commit_id"`
+	RequestID  string          `json:"request_id,omitempty"`
 	SHA        string          `json:"sha"`
 	Success    bool            `json:"success"`
 	StepCount  int             `json:"step_count,omitempty"`
@@ -66,164 +79,208 @@ type CaptureResultMessage struct {
 	Error      string          `json:"error,omitempty"`
 }
 
+// Validate refuses a nil commit_id.
+func (m CaptureResultMessage) Validate() error {
+	if m.CommitID == uuid.Nil {
+		return errors.New("commit_id is nil")
+	}
+	return nil
+}
+
 // CaptureResultStore is the slice of the store the worker needs.
 type CaptureResultStore interface {
+	BeginTx(ctx context.Context) (context.Context, *platformdb.Tx, error)
 	UpdateGitHubCommitCapture(ctx context.Context, commitID uuid.UUID, captureOutput json.RawMessage) error
 	UpdateShowcaseJobCapture(ctx context.Context, jobID uuid.UUID, captureOutput json.RawMessage) error
 	UpdateShowcaseJobFailed(ctx context.Context, jobID uuid.UUID, errMsg string) error
+	GetGitHubCommitForDraft(ctx context.Context, commitID uuid.UUID) (store.GitHubCommitForDraft, error)
+	GetShowcaseJobForDraft(ctx context.Context, jobID uuid.UUID) (store.ShowcaseJobForDraft, error)
 }
 
-// DraftEventPublisher is the Kafka producer dependency used to fan out a
-// draft-generation request after a successful capture.
-type DraftEventPublisher interface {
-	Publish(ctx context.Context, topic, key string, payload any) error
-}
-
-// CaptureResultWorker reads github.capture.results and persists the capture
-// output (or failure marker) onto the originating github_commits row. On
-// success it also publishes github.draft.generate so the draft-generator
-// worker can pick the commit up asynchronously.
+// CaptureResultWorker processes capture results and persists the capture output (or the
+// failure marker) onto the originating github_commits or showcase_jobs row. On success it
+// writes the generate events in the same transaction.
 type CaptureResultWorker struct {
-	consumer  *kafka.Consumer
-	store     CaptureResultStore
-	publisher DraftEventPublisher
-	logger    *observability.Logger
+	store  CaptureResultStore
+	writer OutboxWriter
+	logger *observability.Logger
 }
 
-// NewCaptureResultWorker wires a consumer for the capture-result topic.
-// publisher may be nil; when nil the worker still persists capture_output but
-// skips emitting the draft-generate event (useful in tests/local dev).
-func NewCaptureResultWorker(brokers, groupID string, captureStore CaptureResultStore, publisher DraftEventPublisher, logger *observability.Logger) *CaptureResultWorker {
-	w := &CaptureResultWorker{
-		store:     captureStore,
-		publisher: publisher,
-		logger:    logger,
-	}
-	w.consumer = kafka.NewConsumer(brokers, groupID, TopicCaptureResults, w.handle, logger)
-	return w
+// NewCaptureResultWorker creates the capture result processor.
+func NewCaptureResultWorker(captureStore CaptureResultStore, writer OutboxWriter, logger *observability.Logger) *CaptureResultWorker {
+	return &CaptureResultWorker{store: captureStore, writer: writer, logger: logger}
 }
 
-func (w *CaptureResultWorker) handle(ctx context.Context, key, value []byte) error {
-	var msg CaptureResultMessage
-	if err := json.Unmarshal(value, &msg); err != nil {
-		return fmt.Errorf("failed to unmarshal capture result: %w", err)
+// Process handles one capture result envelope.
+func (w *CaptureResultWorker) Process(ctx context.Context, msg kafka.EventMessage) error {
+	result, err := consume.DecodeData[CaptureResultMessage](msg)
+	if err != nil {
+		return err
 	}
 
 	ctx = observability.WithFields(ctx,
-		observability.Field{Key: "commit_id", Value: msg.CommitID.String()},
-		observability.Field{Key: "sha", Value: msg.SHA},
-		observability.Field{Key: "success", Value: msg.Success},
+		observability.Field{Key: "event_type", Value: "github.capture.result"},
+		observability.Field{Key: "commit_id", Value: result.CommitID.String()},
+		observability.Field{Key: "sha", Value: result.SHA},
+		observability.Field{Key: "success", Value: result.Success},
 	)
 
-	// Persist the raw message (minus commit_id/sha which are already on the
-	// row) so the UI can render uploaded media or the error marker. We keep
-	// the shape compatible with the prior inline capture_output so the
-	// frontend parser keeps working.
-	var payload any
-	if msg.Success {
-		payload = map[string]any{
-			"commit":     msg.SHA,
-			"captureDir": msg.CaptureDir,
-			"stepCount":  msg.StepCount,
-			"uploaded":   msg.Uploaded,
-		}
-	} else {
-		errMsg := msg.Error
-		if errMsg == "" {
-			errMsg = "capture-worker reported failure without detail"
-		}
-		// Include any salvaged artifacts (plan.json, partial transcripts,
-		// explore screenshots) so the commit detail page can link to them
-		// for debugging even when the run failed.
-		failurePayload := map[string]any{"error": errMsg}
-		if len(msg.Uploaded) > 0 {
-			failurePayload["uploaded"] = msg.Uploaded
-		}
-		if msg.CaptureDir != "" {
-			failurePayload["captureDir"] = msg.CaptureDir
-		}
-		payload = failurePayload
-	}
-
-	raw, err := json.Marshal(payload)
+	raw, err := json.Marshal(captureOutput(result))
 	if err != nil {
 		return fmt.Errorf("failed to marshal capture_output: %w", err)
 	}
 
-	branch, err := w.persistCapture(ctx, msg, raw)
-	if err != nil {
+	if err := w.saveCapture(ctx, result, raw); err != nil {
 		w.logger.Error(ctx, "failed to persist capture result", err)
 		return err
 	}
+	return nil
+}
 
-	switch branch {
-	case "":
-		// Matched neither table — already logged in persistCapture. Drop the
-		// message; there's nothing to route it to.
-		return nil
-	case "showcase":
-		if !msg.Success {
-			if err := w.store.UpdateShowcaseJobFailed(ctx, msg.CommitID, msg.Error); err != nil {
-				w.logger.Error(ctx, "failed to mark showcase job failed", err)
-				return err
+// captureOutput builds the capture_output payload. It keeps the shape that the web page parses.
+func captureOutput(result CaptureResultMessage) any {
+	if result.Success {
+		return map[string]any{
+			"commit":     result.SHA,
+			"captureDir": result.CaptureDir,
+			"stepCount":  result.StepCount,
+			"uploaded":   result.Uploaded,
+		}
+	}
+	errMsg := result.Error
+	if errMsg == "" {
+		errMsg = "capture-worker reported failure without detail"
+	}
+	// Salvaged artifacts let the commit page link to them for debugging a failed run.
+	failurePayload := map[string]any{"error": errMsg}
+	if len(result.Uploaded) > 0 {
+		failurePayload["uploaded"] = result.Uploaded
+	}
+	if result.CaptureDir != "" {
+		failurePayload["captureDir"] = result.CaptureDir
+	}
+	return failurePayload
+}
+
+// saveCapture writes the capture result onto its commit or showcase job row, and on success the
+// generate events, in one transaction.
+func (w *CaptureResultWorker) saveCapture(ctx context.Context, result CaptureResultMessage, raw json.RawMessage) error {
+	txCtx, tx, err := w.store.BeginTx(ctx)
+	if err != nil {
+		return fmt.Errorf("begin tx: %w", err)
+	}
+	defer tx.Rollback()
+
+	err = w.store.UpdateGitHubCommitCapture(txCtx, result.CommitID, raw)
+	switch {
+	case err == nil:
+		if result.Success {
+			commit, err := w.store.GetGitHubCommitForDraft(txCtx, result.CommitID)
+			if err != nil {
+				return fmt.Errorf("load commit owner: %w", err)
 			}
+			err = w.writer.Insert(txCtx,
+				outbox.Event{
+					AccountID: commit.AccountID,
+					Topic:     topics.GitHubDraftGenerate,
+					Type:      "github.draft.generate",
+					Key:       result.CommitID.String(),
+					Payload:   DraftGenerateEvent{CommitID: result.CommitID},
+				},
+				outbox.Event{
+					AccountID: commit.AccountID,
+					Topic:     topics.GitHubBlogGenerate,
+					Type:      "github.blog.generate",
+					Key:       result.CommitID.String(),
+					Payload:   BlogGenerateEvent{CommitID: result.CommitID},
+				},
+			)
+			if err != nil {
+				return fmt.Errorf("insert generate events: %w", err)
+			}
+		}
+	case errors.Is(err, store.ErrNotFound):
+		found, err := w.saveShowcaseCapture(txCtx, result, raw)
+		if err != nil {
+			return err
+		}
+		if !found {
+			w.logger.Warn(ctx, "capture result matched neither github_commits nor showcase_jobs")
 			return nil
 		}
-		if w.publisher != nil {
-			event := ShowcaseDraftGenerateEvent{JobID: msg.CommitID}
-			if err := w.publisher.Publish(ctx, TopicShowcaseDraftGenerate, msg.CommitID.String(), event); err != nil {
-				w.logger.Error(ctx, "failed to publish showcase.draft.generate event", err)
-			}
-		}
-		return nil
-	default: // "github"
-		// Fan out to both the draft and the blog generator on success only —
-		// failed captures don't produce usable artefacts. The two publishes are
-		// independent: a failure on one is logged but does not prevent the other.
-		if msg.Success && w.publisher != nil {
-			draftEvent := DraftGenerateEvent{CommitID: msg.CommitID}
-			if err := w.publisher.Publish(ctx, TopicDraftGenerate, msg.CommitID.String(), draftEvent); err != nil {
-				w.logger.Error(ctx, "failed to publish draft.generate event", err)
-			}
-
-			blogEvent := BlogGenerateEvent{CommitID: msg.CommitID}
-			if err := w.publisher.Publish(ctx, TopicBlogGenerate, msg.CommitID.String(), blogEvent); err != nil {
-				w.logger.Error(ctx, "failed to publish blog.generate event", err)
-			}
-		}
-		return nil
+	default:
+		return fmt.Errorf("update commit capture: %w", err)
 	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit capture: %w", err)
+	}
+	return nil
 }
 
-// persistCapture writes the capture result onto the row it belongs to. It
-// tries github_commits first (the common case), and falls back to
-// showcase_jobs when the commit_id doesn't match a github_commits row. It
-// returns which branch the write landed on ("github"/"showcase"), or ""
-// when neither table has a matching row (message dropped).
-func (w *CaptureResultWorker) persistCapture(ctx context.Context, msg CaptureResultMessage, raw json.RawMessage) (string, error) {
-	err := w.store.UpdateGitHubCommitCapture(ctx, msg.CommitID, raw)
-	if err == nil {
-		return "github", nil
+// saveShowcaseCapture handles a result whose ID is a showcase job. It returns false when no job
+// matches.
+func (w *CaptureResultWorker) saveShowcaseCapture(ctx context.Context, result CaptureResultMessage, raw json.RawMessage) (bool, error) {
+	err := w.store.UpdateShowcaseJobCapture(ctx, result.CommitID, raw)
+	if errors.Is(err, store.ErrNotFound) {
+		return false, nil
 	}
-	if !errors.Is(err, store.ErrNotFound) {
-		return "", err
+	if err != nil {
+		return false, fmt.Errorf("update showcase job capture: %w", err)
 	}
 
-	err = w.store.UpdateShowcaseJobCapture(ctx, msg.CommitID, raw)
-	if err == nil {
-		return "showcase", nil
+	if !result.Success {
+		if err := w.store.UpdateShowcaseJobFailed(ctx, result.CommitID, result.Error); err != nil {
+			return false, fmt.Errorf("mark showcase job failed: %w", err)
+		}
+		return true, nil
 	}
-	if !errors.Is(err, store.ErrNotFound) {
-		return "", err
+	job, err := w.store.GetShowcaseJobForDraft(ctx, result.CommitID)
+	if err != nil {
+		return false, fmt.Errorf("load showcase job owner: %w", err)
 	}
-
-	w.logger.Warn(ctx, "capture result matched neither github_commits nor showcase_jobs")
-	return "", nil
+	err = w.writer.Insert(ctx, outbox.Event{
+		AccountID: job.AccountID,
+		Topic:     topics.ShowcaseDraftGenerate,
+		Type:      "showcase.draft.generate",
+		Key:       result.CommitID.String(),
+		Payload:   ShowcaseDraftGenerateEvent{JobID: result.CommitID},
+	})
+	if err != nil {
+		return false, fmt.Errorf("insert showcase.draft.generate event: %w", err)
+	}
+	return true, nil
 }
 
-// Start runs the consumer loop until ctx is cancelled.
-func (w *CaptureResultWorker) Start(ctx context.Context) error {
-	return w.consumer.Start(ctx)
+// OnExhausted marks the commit or the showcase job failed after the retry wrapper gives up.
+func (w *CaptureResultWorker) OnExhausted(ctx context.Context, msg kafka.EventMessage, cause error) {
+	result, err := consume.DecodeData[CaptureResultMessage](msg)
+	if err != nil {
+		w.logger.Error(observability.WithFields(ctx, observability.Field{Key: "event_id", Value: msg.ID}),
+			"capture result exhausted and its ID could not be read", err)
+		return
+	}
+	ctx = observability.WithFields(ctx,
+		observability.Field{Key: "event_type", Value: "github.capture.result"},
+		observability.Field{Key: "commit_id", Value: result.CommitID.String()},
+		observability.Field{Key: "event_id", Value: msg.ID},
+	)
+
+	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+
+	reason, err := json.Marshal(map[string]string{"error": captureResultNotSavedReason})
+	if err != nil {
+		w.logger.Error(ctx, "failed to marshal capture failure reason", err)
+		return
+	}
+	err = w.store.UpdateGitHubCommitCapture(writeCtx, result.CommitID, reason)
+	if errors.Is(err, store.ErrNotFound) {
+		err = w.store.UpdateShowcaseJobFailed(writeCtx, result.CommitID, captureResultNotSavedReason)
+	}
+	if err != nil {
+		w.logger.Error(ctx, fmt.Sprintf("failed to mark capture %s failed after retries were used up", result.CommitID), err)
+	}
 }
 
 // Name reports the worker name for the manager's log lines.

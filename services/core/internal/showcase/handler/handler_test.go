@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -46,7 +47,13 @@ func TestHandler_HandleCreate(t *testing.T) {
 		mocks      func(m *MockShowcaseProcessorIface)
 		wantStatus int
 		wantCode   string
-		wantBody   func(t *testing.T, body []byte)
+		// wantMessage is checked only when set.
+		wantMessage string
+		wantBody    func(t *testing.T, body []byte)
+		// followUp* send a second request that the mock answers with followUpErr.
+		followUpErr    error
+		followUpStatus int
+		followUpCode   string
 	}{
 		{
 			name: "returns 202 with job_id and status=capturing on success",
@@ -85,7 +92,7 @@ func TestHandler_HandleCreate(t *testing.T) {
 			wantCode:   "SHOWCASE_NO_COMPONENT_MATCH",
 		},
 		{
-			name: "returns 503 SHOWCASE_ENQUEUE_FAILED when processor returns ErrPublishFailed",
+			name: "maps ErrPublishFailed to 503",
 			body: `{"brief":"` + brief + `"}`,
 			mocks: func(m *MockShowcaseProcessorIface) {
 				m.EXPECT().CreateShowcaseJob(gomock.Any(), accountID, brief).
@@ -93,6 +100,31 @@ func TestHandler_HandleCreate(t *testing.T) {
 			},
 			wantStatus: http.StatusServiceUnavailable,
 			wantCode:   "SHOWCASE_ENQUEUE_FAILED",
+			// The 503 mapping must not swallow the too-large error: the two sentinels map apart.
+			followUpErr:    processor.ErrCaptureRequestTooLarge,
+			followUpStatus: http.StatusBadRequest,
+			followUpCode:   "SHOWCASE_REQUEST_TOO_LARGE",
+		},
+		{
+			name: "maps ErrPublishFailed wrapped with its cause to 503",
+			body: `{"brief":"` + brief + `"}`,
+			mocks: func(m *MockShowcaseProcessorIface) {
+				m.EXPECT().CreateShowcaseJob(gomock.Any(), accountID, brief).
+					Return(uuid.Nil, fmt.Errorf("%w: %w", processor.ErrPublishFailed, errors.New("db exploded")))
+			},
+			wantStatus: http.StatusServiceUnavailable,
+			wantCode:   "SHOWCASE_ENQUEUE_FAILED",
+		},
+		{
+			name: "maps ErrCaptureRequestTooLarge to 400",
+			body: `{"brief":"` + brief + `"}`,
+			mocks: func(m *MockShowcaseProcessorIface) {
+				m.EXPECT().CreateShowcaseJob(gomock.Any(), accountID, brief).
+					Return(uuid.Nil, processor.ErrCaptureRequestTooLarge)
+			},
+			wantStatus:  http.StatusBadRequest,
+			wantCode:    "SHOWCASE_REQUEST_TOO_LARGE",
+			wantMessage: "The showcase request is too large. Pick a smaller component.",
 		},
 		{
 			name: "returns 500 on an unrecognized/unwrapped processor error (AI transport failure)",
@@ -133,9 +165,23 @@ func TestHandler_HandleCreate(t *testing.T) {
 				var errResp apierrors.ErrorResponse
 				require.NoError(t, json.Unmarshal(w.Body.Bytes(), &errResp))
 				assert.Equal(t, tt.wantCode, errResp.Code)
+				if tt.wantMessage != "" {
+					assert.Equal(t, tt.wantMessage, errResp.Error)
+				}
 			}
 			if tt.wantBody != nil {
 				tt.wantBody(t, w.Body.Bytes())
+			}
+			if tt.followUpErr != nil {
+				m.EXPECT().CreateShowcaseJob(gomock.Any(), accountID, brief).Return(uuid.Nil, tt.followUpErr)
+				followUpReq := httptest.NewRequest(http.MethodPost, "/showcase", bytes.NewBufferString(tt.body))
+				followUpReq.Header.Set("Content-Type", "application/json")
+				followUpResp := httptest.NewRecorder()
+				router.ServeHTTP(followUpResp, followUpReq)
+				assert.Equal(t, tt.followUpStatus, followUpResp.Code)
+				var followUpBody apierrors.ErrorResponse
+				require.NoError(t, json.Unmarshal(followUpResp.Body.Bytes(), &followUpBody))
+				assert.Equal(t, tt.followUpCode, followUpBody.Code)
 			}
 		})
 	}

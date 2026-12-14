@@ -2,13 +2,13 @@ package workers
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 
+	"meerkat/platform/kafka"
 	"meerkat/platform/observability"
 	githubProcessor "meerkat/services/core/internal/github/processor"
-	"meerkat/services/core/internal/infra/clients/kafka"
+	"meerkat/services/core/internal/workers/consume"
 
 	"github.com/google/uuid"
 )
@@ -19,52 +19,49 @@ type DraftGenerator interface {
 	GenerateDraftFromCommit(ctx context.Context, commitID uuid.UUID) error
 }
 
-// DraftGeneratorWorker consumes github.draft.generate events and invokes the
+// DraftGeneratorWorker processes github.draft.generate events and invokes the
 // draft generator to turn a completed capture into a draft post.
 type DraftGeneratorWorker struct {
-	consumer  *kafka.Consumer
 	generator DraftGenerator
 	logger    *observability.Logger
 }
 
-// NewDraftGeneratorWorker wires a consumer for the draft-generate topic.
-func NewDraftGeneratorWorker(brokers, groupID string, generator DraftGenerator, logger *observability.Logger) *DraftGeneratorWorker {
-	w := &DraftGeneratorWorker{
-		generator: generator,
-		logger:    logger,
-	}
-	w.consumer = kafka.NewConsumer(brokers, groupID, TopicDraftGenerate, w.handle, logger)
-	return w
+// NewDraftGeneratorWorker creates the draft generator adapter.
+func NewDraftGeneratorWorker(generator DraftGenerator, logger *observability.Logger) *DraftGeneratorWorker {
+	return &DraftGeneratorWorker{generator: generator, logger: logger}
 }
 
-func (w *DraftGeneratorWorker) handle(ctx context.Context, key, value []byte) error {
-	var event DraftGenerateEvent
-	if err := json.Unmarshal(value, &event); err != nil {
-		return fmt.Errorf("failed to unmarshal draft generate event: %w", err)
+// Process handles one github.draft.generate envelope.
+func (w *DraftGeneratorWorker) Process(ctx context.Context, msg kafka.EventMessage) error {
+	event, err := consume.DecodeData[DraftGenerateEvent](msg)
+	if err != nil {
+		return err
 	}
-
 	ctx = observability.WithFields(ctx,
+		observability.Field{Key: "event_type", Value: "github.draft.generate"},
 		observability.Field{Key: "commit_id", Value: event.CommitID.String()},
 	)
+	err = w.generator.GenerateDraftFromCommit(ctx, event.CommitID)
+	return generationResult(ctx, w.logger, err, githubProcessor.ErrDraftGuardTripped)
+}
 
-	err := w.generator.GenerateDraftFromCommit(ctx, event.CommitID)
+// generationResult maps the error of a generator to the retry class of the consumer. A retry
+// never repeats a paid AI call, so only an error before the first AI call is temporary.
+func generationResult(ctx context.Context, logger *observability.Logger, err error, guard error) error {
 	if err == nil {
 		return nil
 	}
-	// Guard-tripped is an expected no-op (already drafted / no platforms /
-	// capture failed). Don't re-queue — there's no progress to make.
-	if errors.Is(err, githubProcessor.ErrDraftGuardTripped) {
-		return nil
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
 	}
-	// Hard failures are logged in the processor. We return nil rather than
-	// retrying indefinitely — an AI call that blew up once is unlikely to
-	// recover on kafka redelivery, and the user can regenerate from the UI.
+	if errors.Is(err, githubProcessor.ErrGenerationTransient) {
+		return err
+	}
+	if guard != nil && errors.Is(err, guard) {
+		return fmt.Errorf("generation skipped: %w: %w", consume.ErrAlreadyDone, err)
+	}
+	logger.Error(ctx, "generation failed, no retry follows an AI failure", err)
 	return nil
-}
-
-// Start runs the consumer loop until ctx is cancelled.
-func (w *DraftGeneratorWorker) Start(ctx context.Context) error {
-	return w.consumer.Start(ctx)
 }
 
 // Name reports the worker name for the manager's log lines.

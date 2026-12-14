@@ -262,23 +262,21 @@ func (s *Store) MarkGitHubCommitSkipped(ctx context.Context, commitID uuid.UUID,
 const sqlUpdateGitHubCommitPostID = `
 UPDATE github_commits
 SET post_id = $2
-WHERE id = $1
+WHERE id = $1 AND post_id IS NULL
 `
 
 // UpdateGitHubCommitPostID links a commit to the post that was drafted from it.
-func (s *Store) UpdateGitHubCommitPostID(ctx context.Context, commitID, postID uuid.UUID) error {
+// It reports linked = false when the commit has no row or already has a post.
+func (s *Store) UpdateGitHubCommitPostID(ctx context.Context, commitID, postID uuid.UUID) (linked bool, err error) {
 	res, err := s.q(ctx).ExecContext(ctx, sqlUpdateGitHubCommitPostID, commitID, postID)
 	if err != nil {
-		return fmt.Errorf("failed to update github commit post_id: %w", err)
+		return false, fmt.Errorf("failed to update github commit post id: %w", err)
 	}
 	rows, err := res.RowsAffected()
 	if err != nil {
-		return fmt.Errorf("failed to get rows affected: %w", err)
+		return false, fmt.Errorf("failed to get rows affected: %w", err)
 	}
-	if rows == 0 {
-		return ErrNotFound
-	}
-	return nil
+	return rows > 0, nil
 }
 
 const sqlGetGitHubCommitForDraft = `
@@ -380,24 +378,21 @@ func (s *Store) GetGitHubCommitForBlog(ctx context.Context, commitID uuid.UUID) 
 const sqlUpdateGitHubCommitBlogPostID = `
 UPDATE github_commits
 SET blog_post_id = $2
-WHERE id = $1
+WHERE id = $1 AND blog_post_id IS NULL
 `
 
 // UpdateGitHubCommitBlogPostID links a commit to the blog post that was
 // generated from it. Mirrors UpdateGitHubCommitPostID.
-func (s *Store) UpdateGitHubCommitBlogPostID(ctx context.Context, commitID, blogPostID uuid.UUID) error {
+func (s *Store) UpdateGitHubCommitBlogPostID(ctx context.Context, commitID, blogPostID uuid.UUID) (linked bool, err error) {
 	res, err := s.q(ctx).ExecContext(ctx, sqlUpdateGitHubCommitBlogPostID, commitID, blogPostID)
 	if err != nil {
-		return fmt.Errorf("failed to update github commit blog_post_id: %w", err)
+		return false, fmt.Errorf("failed to update github commit blog post id: %w", err)
 	}
 	rows, err := res.RowsAffected()
 	if err != nil {
-		return fmt.Errorf("failed to get rows affected: %w", err)
+		return false, fmt.Errorf("failed to get rows affected: %w", err)
 	}
-	if rows == 0 {
-		return ErrNotFound
-	}
-	return nil
+	return rows > 0, nil
 }
 
 const sqlListGitHubCommitsByConnection = `

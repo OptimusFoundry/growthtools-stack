@@ -8,6 +8,8 @@ import (
 
 	"meerkat/platform/observability"
 	"meerkat/services/core/internal/infra/store"
+	"meerkat/services/core/internal/infra/topics"
+	"meerkat/services/core/internal/outbox"
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
@@ -19,160 +21,41 @@ func TestAnalyticsProducerWorker_ProcessAnalytics(t *testing.T) {
 
 	logger := observability.NewLogger()
 
+	firstRow := store.RetryablePlatformPost{PlatformPost: store.PlatformPost{ID: uuid.New(), Platform: "x"}, AccountID: uuid.New()}
+	secondRow := store.RetryablePlatformPost{PlatformPost: store.PlatformPost{ID: uuid.New(), Platform: "bluesky"}, AccountID: uuid.New()}
+	errStoreDown := errors.New("db down")
+	errOutboxDown := errors.New("outbox insert failed")
+
 	tests := []struct {
-		name                 string
-		storeSetup           func() AnalyticsProducerStore
-		publisherSetup       func() *mockEventPublisher
-		expectedPublishCount int
-		wantErr              bool
-		assertFn             func(t *testing.T, pub *mockEventPublisher)
+		name       string
+		rows       []store.RetryablePlatformPost
+		listErr    error
+		failKey    string
+		wantErr    error
+		wantEvents []store.RetryablePlatformPost
+		wantCalls  int
 	}{
 		{
-			name: "happy_path_two_posts",
-			storeSetup: func() AnalyticsProducerStore {
-				accountID1 := uuid.New()
-				accountID2 := uuid.New()
-				platformPostID1 := uuid.New()
-				platformPostID2 := uuid.New()
-
-				return &mockAnalyticsProducerStore{
-					getPublishedPlatformPostsForAnalytics: func(_ context.Context, _ time.Time) ([]store.RetryablePlatformPost, error) {
-						return []store.RetryablePlatformPost{
-							{
-								PlatformPost: store.PlatformPost{
-									ID:       platformPostID1,
-									Platform: "x",
-								},
-								AccountID: accountID1,
-							},
-							{
-								PlatformPost: store.PlatformPost{
-									ID:       platformPostID2,
-									Platform: "bluesky",
-								},
-								AccountID: accountID2,
-							},
-						}, nil
-					},
-				}
-			},
-			publisherSetup: func() *mockEventPublisher {
-				return &mockEventPublisher{}
-			},
-			expectedPublishCount: 2,
-			wantErr:              false,
-			assertFn: func(t *testing.T, pub *mockEventPublisher) {
-				t.Helper()
-				require.Len(t, pub.publishCalls, 2)
-
-				// Check first call
-				assert.Equal(t, "analytics.collect", pub.publishCalls[0].Topic)
-				event0, ok := pub.publishCalls[0].Payload.(AnalyticsCollectEvent)
-				require.True(t, ok, "payload should be AnalyticsCollectEvent")
-				assert.Equal(t, "x", event0.Platform)
-				assert.NotEqual(t, uuid.Nil, event0.AccountID)
-				assert.NotEqual(t, uuid.Nil, event0.PlatformPostID)
-
-				// Check second call
-				assert.Equal(t, "analytics.collect", pub.publishCalls[1].Topic)
-				event1, ok := pub.publishCalls[1].Payload.(AnalyticsCollectEvent)
-				require.True(t, ok, "payload should be AnalyticsCollectEvent")
-				assert.Equal(t, "bluesky", event1.Platform)
-				assert.NotEqual(t, uuid.Nil, event1.AccountID)
-				assert.NotEqual(t, uuid.Nil, event1.PlatformPostID)
-			},
+			name:       "two rows send one analytics.collect event each",
+			rows:       []store.RetryablePlatformPost{firstRow, secondRow},
+			wantEvents: []store.RetryablePlatformPost{firstRow, secondRow},
+			wantCalls:  2,
 		},
 		{
-			name: "store_error",
-			storeSetup: func() AnalyticsProducerStore {
-				return &mockAnalyticsProducerStore{
-					getPublishedPlatformPostsForAnalytics: func(_ context.Context, _ time.Time) ([]store.RetryablePlatformPost, error) {
-						return nil, errors.New("db down")
-					},
-				}
-			},
-			publisherSetup: func() *mockEventPublisher {
-				return &mockEventPublisher{}
-			},
-			expectedPublishCount: 0,
-			wantErr:              true,
-			assertFn: func(t *testing.T, pub *mockEventPublisher) {
-				t.Helper()
-				assert.Len(t, pub.publishCalls, 0)
-			},
+			name:       "insert failure for the first row still sends the second and returns no error",
+			rows:       []store.RetryablePlatformPost{firstRow, secondRow},
+			failKey:    firstRow.ID.String(),
+			wantEvents: []store.RetryablePlatformPost{secondRow},
+			wantCalls:  2,
 		},
 		{
-			name: "producer_error_first_row_continues",
-			storeSetup: func() AnalyticsProducerStore {
-				accountID1 := uuid.New()
-				accountID2 := uuid.New()
-				platformPostID1 := uuid.New()
-				platformPostID2 := uuid.New()
-
-				return &mockAnalyticsProducerStore{
-					getPublishedPlatformPostsForAnalytics: func(_ context.Context, _ time.Time) ([]store.RetryablePlatformPost, error) {
-						return []store.RetryablePlatformPost{
-							{
-								PlatformPost: store.PlatformPost{
-									ID:       platformPostID1,
-									Platform: "x",
-								},
-								AccountID: accountID1,
-							},
-							{
-								PlatformPost: store.PlatformPost{
-									ID:       platformPostID2,
-									Platform: "threads",
-								},
-								AccountID: accountID2,
-							},
-						}, nil
-					},
-				}
-			},
-			publisherSetup: func() *mockEventPublisher {
-				callCount := 0
-				return &mockEventPublisher{
-					publishFn: func(_ context.Context, _, _ string, _ any) error {
-						callCount++
-						// First call fails, second succeeds
-						if callCount == 1 {
-							return errors.New("kafka error")
-						}
-						return nil
-					},
-				}
-			},
-			expectedPublishCount: 0, // We track successful publishes via the mock
-			wantErr:              false,
-			assertFn: func(t *testing.T, pub *mockEventPublisher) {
-				t.Helper()
-				// Both Publish calls should have been attempted
-				require.Len(t, pub.publishCalls, 2)
-
-				// First call failed but was logged, second succeeded
-				assert.Equal(t, "analytics.collect", pub.publishCalls[0].Topic)
-				assert.Equal(t, "analytics.collect", pub.publishCalls[1].Topic)
-			},
+			name:    "store error returns the wrapped error and sends nothing",
+			listErr: errStoreDown,
+			wantErr: errStoreDown,
 		},
 		{
-			name: "empty_result",
-			storeSetup: func() AnalyticsProducerStore {
-				return &mockAnalyticsProducerStore{
-					getPublishedPlatformPostsForAnalytics: func(_ context.Context, _ time.Time) ([]store.RetryablePlatformPost, error) {
-						return make([]store.RetryablePlatformPost, 0), nil
-					},
-				}
-			},
-			publisherSetup: func() *mockEventPublisher {
-				return &mockEventPublisher{}
-			},
-			expectedPublishCount: 0,
-			wantErr:              false,
-			assertFn: func(t *testing.T, pub *mockEventPublisher) {
-				t.Helper()
-				assert.Len(t, pub.publishCalls, 0)
-			},
+			name: "no published rows send nothing",
+			rows: make([]store.RetryablePlatformPost, 0),
 		},
 	}
 
@@ -180,26 +63,43 @@ func TestAnalyticsProducerWorker_ProcessAnalytics(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			ctx := context.Background()
-			storeMock := tt.storeSetup()
-			pubMock := tt.publisherSetup()
-
-			worker := &AnalyticsProducerWorker{
-				store:    storeMock,
-				producer: pubMock,
-				logger:   logger,
-				interval: time.Hour,
+			producerStore := &mockAnalyticsProducerStore{
+				getPublishedPlatformPostsForAnalytics: func(context.Context, time.Time) ([]store.RetryablePlatformPost, error) {
+					return tt.rows, tt.listErr
+				},
 			}
+			writer := &mockOutboxWriter{
+				insertFn: func(_ context.Context, events ...outbox.Event) error {
+					for _, event := range events {
+						if tt.failKey != "" && event.Key == tt.failKey {
+							return errOutboxDown
+						}
+					}
+					return nil
+				},
+			}
+			worker := NewAnalyticsProducerWorker(producerStore, writer, logger)
 
-			err := worker.processAnalytics(ctx)
+			err := worker.processAnalytics(context.Background())
 
-			if tt.wantErr {
-				require.Error(t, err)
+			if tt.wantErr != nil {
+				require.ErrorIs(t, err, tt.wantErr)
 			} else {
 				require.NoError(t, err)
 			}
-
-			tt.assertFn(t, pubMock)
+			assert.Equal(t, tt.wantCalls, writer.insertCalls)
+			require.Len(t, writer.events, len(tt.wantEvents))
+			for i, row := range tt.wantEvents {
+				event := writer.events[i]
+				assert.Equal(t, topics.AnalyticsCollect, event.Topic)
+				assert.Equal(t, "analytics.collect", event.Type)
+				assert.Equal(t, row.ID.String(), event.Key)
+				assert.Equal(t, row.AccountID, event.AccountID)
+				data := payloadOf(t, event)
+				assert.Equal(t, row.AccountID.String(), data["account_id"])
+				assert.Equal(t, row.ID.String(), data["platform_post_id"])
+				assert.Equal(t, row.Platform, data["platform"])
+			}
 		})
 	}
 }

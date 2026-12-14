@@ -7,11 +7,14 @@ import (
 	"errors"
 	"fmt"
 
+	platformdb "meerkat/platform/db"
 	"meerkat/platform/observability"
 	"meerkat/services/core/internal/ai/componentmatcher"
 	githubProcessor "meerkat/services/core/internal/github/processor"
 	storybookclient "meerkat/services/core/internal/infra/clients/storybook"
 	"meerkat/services/core/internal/infra/store"
+	"meerkat/services/core/internal/infra/topics"
+	"meerkat/services/core/internal/outbox"
 
 	"github.com/google/uuid"
 )
@@ -23,7 +26,7 @@ type ShowcaseStore interface {
 	ListGitHubReposByConnection(ctx context.Context, connectionID uuid.UUID) ([]store.GitHubRepo, error)
 	CreateShowcaseJob(ctx context.Context, params store.CreateShowcaseJobParams) (store.ShowcaseJob, error)
 	UpdateShowcaseJobStatus(ctx context.Context, jobID uuid.UUID, status string) error
-	UpdateShowcaseJobFailed(ctx context.Context, jobID uuid.UUID, errMsg string) error
+	BeginTx(ctx context.Context) (context.Context, *platformdb.Tx, error)
 }
 
 // StorybookClient defines the Storybook index fetch operation required by
@@ -32,16 +35,16 @@ type StorybookClient interface {
 	FetchIndex(ctx context.Context, baseURL string) (storybookclient.Index, error)
 }
 
-// EventPublisher defines the Kafka publish operation required by
-// ShowcaseProcessor.
-type EventPublisher interface {
-	Publish(ctx context.Context, topic, key string, payload any) error
+// OutboxWriter defines the outbox write required by ShowcaseProcessor.
+type OutboxWriter interface {
+	Insert(ctx context.Context, events ...outbox.Event) error
 }
 
 var (
 	ErrStorybookNotConfigured = errors.New("account has no repo with storybook configured")
 	ErrNoComponentMatch       = errors.New("brief did not confidently match a single component")
 	ErrPublishFailed          = errors.New("failed to enqueue showcase capture request")
+	ErrCaptureRequestTooLarge = errors.New("showcase capture request is too large")
 )
 
 // ShowcaseProcessor implements the business logic for turning a natural
@@ -50,17 +53,17 @@ type ShowcaseProcessor struct {
 	store           ShowcaseStore
 	storybookClient StorybookClient
 	matcher         *componentmatcher.Matcher
-	publisher       EventPublisher
+	outbox          OutboxWriter
 	logger          *observability.Logger
 }
 
 // New constructs a ShowcaseProcessor.
-func New(store ShowcaseStore, storybookClient StorybookClient, matcher *componentmatcher.Matcher, publisher EventPublisher, logger *observability.Logger) ShowcaseProcessor {
+func New(store ShowcaseStore, storybookClient StorybookClient, matcher *componentmatcher.Matcher, outboxWriter OutboxWriter, logger *observability.Logger) ShowcaseProcessor {
 	return ShowcaseProcessor{
 		store:           store,
 		storybookClient: storybookClient,
 		matcher:         matcher,
-		publisher:       publisher,
+		outbox:          outboxWriter,
 		logger:          logger,
 	}
 }
@@ -113,7 +116,14 @@ func (p *ShowcaseProcessor) CreateShowcaseJob(ctx context.Context, accountID uui
 
 	storyIDs, storyComponents := storyIDsForComponent(index, *matched)
 
-	job, err := p.store.CreateShowcaseJob(ctx, store.CreateShowcaseJobParams{
+	txCtx, tx, err := p.store.BeginTx(ctx)
+	if err != nil {
+		p.logger.Error(ctx, "failed to begin showcase job transaction", err)
+		return uuid.Nil, fmt.Errorf("begin tx: %w", err)
+	}
+	defer tx.Rollback()
+
+	job, err := p.store.CreateShowcaseJob(txCtx, store.CreateShowcaseJobParams{
 		AccountID:     accountID,
 		Brief:         brief,
 		ComponentName: *matched,
@@ -124,6 +134,11 @@ func (p *ShowcaseProcessor) CreateShowcaseJob(ctx context.Context, accountID uui
 		return uuid.Nil, fmt.Errorf("create showcase job: %w", err)
 	}
 
+	if err := p.store.UpdateShowcaseJobStatus(txCtx, job.ID, "capturing"); err != nil {
+		p.logger.Error(ctx, "failed to update showcase job status", err)
+		return uuid.Nil, fmt.Errorf("update showcase job status: %w", err)
+	}
+
 	req := githubProcessor.CaptureRequest{
 		CommitID:        job.ID,
 		SHA:             job.ID.String(),
@@ -131,18 +146,24 @@ func (p *ShowcaseProcessor) CreateShowcaseJob(ctx context.Context, accountID uui
 		StorybookURL:    *repo.StorybookURL,
 		StoryComponents: storyComponents,
 	}
-
-	if err := p.publisher.Publish(ctx, githubProcessor.TopicCaptureRequests, job.ID.String(), req); err != nil {
-		p.logger.Error(ctx, "failed to publish showcase capture request", err)
-		if updateErr := p.store.UpdateShowcaseJobFailed(ctx, job.ID, err.Error()); updateErr != nil {
-			p.logger.Error(ctx, "failed to mark showcase job failed", updateErr)
+	insertErr := p.outbox.Insert(txCtx, outbox.Event{
+		AccountID: accountID,
+		Topic:     topics.GitHubCaptureRequests,
+		Type:      "showcase.capture.requested",
+		Key:       job.ID.String(),
+		Payload:   req,
+	})
+	if insertErr != nil {
+		p.logger.Error(ctx, "failed to enqueue showcase capture request", insertErr)
+		if errors.Is(insertErr, outbox.ErrEventTooLarge) {
+			return uuid.Nil, ErrCaptureRequestTooLarge
 		}
-		return uuid.Nil, ErrPublishFailed
+		return uuid.Nil, fmt.Errorf("%w: %w", ErrPublishFailed, insertErr)
 	}
 
-	if err := p.store.UpdateShowcaseJobStatus(ctx, job.ID, "capturing"); err != nil {
-		p.logger.Error(ctx, "failed to update showcase job status", err)
-		return uuid.Nil, fmt.Errorf("update showcase job status: %w", err)
+	if err := tx.Commit(); err != nil {
+		p.logger.Error(ctx, "failed to commit showcase job transaction", err)
+		return uuid.Nil, fmt.Errorf("commit tx: %w", err)
 	}
 
 	return job.ID, nil

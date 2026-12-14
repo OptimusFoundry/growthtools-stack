@@ -7,9 +7,11 @@ import (
 	"testing"
 	"time"
 
+	"meerkat/platform/kafka"
 	"meerkat/platform/observability"
 	"meerkat/services/core/internal/infra/store"
 	"meerkat/services/core/internal/platform/adapters"
+	"meerkat/services/core/internal/workers/consume"
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
@@ -26,13 +28,13 @@ type finalizeRun struct {
 	tokenRefreshes int
 	callLog        []string
 	finalizeHandle json.RawMessage
-	payload        []byte
+	envelope       kafka.EventMessage
 
 	// claimResult is the result of the media_ready to publishing claim.
 	claimResult func() (store.PlatformPost, bool, error)
 }
 
-func TestFinalizerWorker_Handle(t *testing.T) {
+func TestFinalizerWorker_Process(t *testing.T) {
 	t.Parallel()
 
 	logger := observability.NewLogger()
@@ -68,7 +70,8 @@ func TestFinalizerWorker_Handle(t *testing.T) {
 		}
 	}
 
-	newFinalizeRun := func() *finalizeRun {
+	newFinalizeRun := func(t *testing.T) *finalizeRun {
+		t.Helper()
 		run := &finalizeRun{store: &mockAsyncStore{}, adapter: &mockAsyncAdapter{}}
 		run.claimResult = func() (store.PlatformPost, bool, error) { return claimedPP, true, nil }
 		run.store.getPostByID = func(_ context.Context, _, _ uuid.UUID) (store.Post, error) {
@@ -89,8 +92,7 @@ func TestFinalizerWorker_Handle(t *testing.T) {
 			run.finalizeHandle = handle
 			return adapters.PlatformPostResult{PlatformPostID: "tweet-123", URL: "https://x.com/status/123"}, nil
 		}
-		b, _ := json.Marshal(asyncEvent{PlatformPostID: ppID, PostID: postID, AccountID: accountID})
-		run.payload = b
+		run.envelope = envelopeOf(t, "platform.publish.ready", accountID, asyncEvent{PlatformPostID: ppID, PostID: postID, AccountID: accountID})
 		return run
 	}
 
@@ -306,23 +308,13 @@ func TestFinalizerWorker_Handle(t *testing.T) {
 				assert.Equal(t, 0, run.adapter.finalizeCalls, "no Finalize call")
 			},
 		},
-		{
-			name: "invalid event JSON returns error",
-			setup: func(run *finalizeRun) {
-				run.payload = []byte("not json")
-			},
-			errText: "unmarshal",
-			assertFn: func(t *testing.T, run *finalizeRun) {
-				assert.Empty(t, run.store.transitionCalls)
-			},
-		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			run := newFinalizeRun()
+			run := newFinalizeRun(t)
 			tc.setup(run)
 
 			var adapter adapters.PlatformAdapter = run.adapter
@@ -343,23 +335,15 @@ func TestFinalizerWorker_Handle(t *testing.T) {
 					return conn, nil
 				},
 			}
-			w := &FinalizerWorker{
-				store:          run.store,
-				registry:       registry,
-				tokenRefresher: refresher,
-				logger:         logger,
-			}
+			w := NewFinalizerWorker(run.store, registry, refresher, logger)
 
-			err := w.handle(context.Background(), nil, run.payload)
+			err := w.Process(tracedContext(t), run.envelope)
 
 			if tc.wantErr != nil {
 				require.ErrorIs(t, err, tc.wantErr)
-			} else if tc.errText == "" {
-				require.NoError(t, err)
-			}
-			if tc.errText != "" {
-				require.Error(t, err)
 				assert.Contains(t, err.Error(), tc.errText)
+			} else {
+				require.NoError(t, err)
 			}
 			tc.assertFn(t, run)
 		})
@@ -367,3 +351,107 @@ func TestFinalizerWorker_Handle(t *testing.T) {
 }
 
 var errFinalizeClaimQuery = errors.New("finalize claim query failed")
+
+// newFinalizerForEnvelope builds a FinalizerWorker whose store claims with claim.
+func newFinalizerForEnvelope(t *testing.T, claim func() (store.PlatformPost, bool, error)) (*FinalizerWorker, *mockAsyncStore, *mockAsyncAdapter, kafka.EventMessage) {
+	t.Helper()
+
+	accountID := uuid.New()
+	postID := uuid.New()
+	ppID := uuid.New()
+	asyncStore := &mockAsyncStore{}
+	adapter := &mockAsyncAdapter{}
+	asyncStore.transitionPlatformPost = func(context.Context, store.TransitionPlatformPostParams) (store.PlatformPost, bool, error) {
+		return claim()
+	}
+	registry := adapters.NewAdapterRegistry(map[string]adapters.PlatformAdapter{"x": adapter})
+	worker := NewFinalizerWorker(asyncStore, registry, &mockTokenRefresher{}, observability.NewLogger())
+	envelope := envelopeOf(t, "platform.publish.ready", accountID, asyncEvent{PlatformPostID: ppID, PostID: postID, AccountID: accountID})
+	return worker, asyncStore, adapter, envelope
+}
+
+func TestFinalizerWorker_Process_Malformed(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		data map[string]any
+	}{
+		{name: "empty data returns ErrMalformed", data: nil},
+		{name: "wrong data type returns ErrMalformed", data: map[string]any{"platform_post_id": 1, "post_id": false, "account_id": 2}},
+		{name: "nil platform_post_id returns ErrMalformed", data: map[string]any{
+			"platform_post_id": uuid.Nil.String(), "post_id": uuid.NewString(), "account_id": uuid.NewString(),
+		}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			worker, asyncStore, adapter, _ := newFinalizerForEnvelope(t, func() (store.PlatformPost, bool, error) {
+				return store.PlatformPost{}, false, nil
+			})
+			envelope := kafka.EventMessage{ID: uuid.NewString(), Type: "platform.publish.ready", Data: tt.data}
+
+			err := worker.Process(tracedContext(t), envelope)
+
+			require.ErrorIs(t, err, consume.ErrMalformed)
+			assert.Empty(t, asyncStore.transitionCalls, "no claim")
+			assert.Equal(t, 0, adapter.finalizeCalls)
+		})
+	}
+}
+
+func TestFinalizerWorker_Process_AlreadyClaimed(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+	}{
+		{name: "a claim that returns false is a nil error with no platform call"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			worker, asyncStore, adapter, envelope := newFinalizerForEnvelope(t, func() (store.PlatformPost, bool, error) {
+				return store.PlatformPost{}, false, nil
+			})
+
+			require.NoError(t, worker.Process(tracedContext(t), envelope))
+
+			assert.Len(t, asyncStore.transitionCalls, 1)
+			assert.Equal(t, 0, adapter.finalizeCalls)
+			assert.Empty(t, asyncStore.updatePlatformPostStatusCalls)
+			assert.Empty(t, asyncStore.failPlatformPostCalls)
+		})
+	}
+}
+
+func TestFinalizerWorker_Process_ClaimError(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+	}{
+		{name: "a claim error is returned wrapped so the consumer retries"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			worker, asyncStore, adapter, envelope := newFinalizerForEnvelope(t, func() (store.PlatformPost, bool, error) {
+				return store.PlatformPost{}, false, errFinalizeClaimQuery
+			})
+
+			err := worker.Process(tracedContext(t), envelope)
+
+			require.ErrorIs(t, err, errFinalizeClaimQuery)
+			assert.False(t, errors.Is(err, consume.ErrAlreadyDone))
+			assert.Equal(t, 0, adapter.finalizeCalls)
+			assert.Empty(t, asyncStore.failPlatformPostCalls)
+		})
+	}
+}

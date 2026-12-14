@@ -7,9 +7,11 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
+	platformbootstrap "meerkat/platform/bootstrap"
 	"meerkat/platform/observability"
 	apisetup "meerkat/services/core/internal/infra/api"
 	"meerkat/services/core/internal/infra/bootstrap"
@@ -20,8 +22,67 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+// stopSteps are the steps of a stop, in the order that stopInOrder runs them.
+type stopSteps struct {
+	// HTTP stops the listener. It gets a context with a 5 second timeout.
+	HTTP func(ctx context.Context) error
+	// Cancel ends the worker context.
+	Cancel func()
+	// Consumers stop in parallel.
+	Consumers []func()
+	// Publisher stops after all consumers. stopInOrder waits for it at most PublisherWithin.
+	Publisher       func()
+	PublisherWithin time.Duration
+	// Cleanup closes the dependencies.
+	Cleanup func()
+}
+
+// stopInOrder runs each step of steps in order: HTTP, Cancel, Consumers,
+// Publisher, Cleanup. A step runs also when an earlier step failed. It
+// returns the first error, wrapped as "server forced to shutdown".
+func stopInOrder(ctx context.Context, steps stopSteps) error {
+	var firstErr error
+
+	httpCtx, cancelHTTP := context.WithTimeout(ctx, httpShutdownTimeout)
+	if err := steps.HTTP(httpCtx); err != nil {
+		firstErr = fmt.Errorf("server forced to shutdown: %w", err)
+	}
+	cancelHTTP()
+
+	steps.Cancel()
+
+	var consumers sync.WaitGroup
+	for _, stop := range steps.Consumers {
+		consumers.Add(1)
+		go func() {
+			defer consumers.Done()
+			stop()
+		}()
+	}
+	consumers.Wait()
+
+	publisherDone := make(chan struct{})
+	go func() {
+		defer close(publisherDone)
+		steps.Publisher()
+	}()
+	timer := time.NewTimer(steps.PublisherWithin)
+	select {
+	case <-publisherDone:
+	case <-timer.C:
+	}
+	timer.Stop()
+
+	steps.Cleanup()
+	return firstErr
+}
+
+const httpShutdownTimeout = 5 * time.Second
+
 // Server encapsulates the HTTP server and its dependencies
 type Server struct {
+	cancel     context.CancelFunc
+	components []platformbootstrap.Component
 	httpServer *http.Server
 	router     *gin.Engine
 	deps       *bootstrap.Dependencies
@@ -102,10 +163,20 @@ func (s *Server) Router() http.Handler {
 
 // Start begins listening for HTTP requests and background workers
 func (s *Server) Start(ctx context.Context) error {
+	workCtx, cancel := context.WithCancel(ctx)
+	s.cancel = cancel
+
 	// Start background workers
 	if s.deps.WorkerManager != nil {
-		go s.deps.WorkerManager.StartAll(ctx)
+		go s.deps.WorkerManager.StartAll(workCtx)
 		s.logger.Info(ctx, "Worker manager started")
+	}
+
+	// The components wait for the topics in their own goroutines, so the
+	// HTTP listener never waits for the broker.
+	s.components = s.deps.Components()
+	if err := platformbootstrap.StartAll(workCtx, s.logger, s.components); err != nil {
+		return err
 	}
 
 	// Create HTTP server
@@ -135,17 +206,33 @@ func (s *Server) WaitForShutdown(ctx context.Context) error {
 	<-quit
 	s.logger.Info(ctx, "Shutting down server...")
 
-	// The context is used to inform the server it has 5 seconds to finish
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	if err := s.httpServer.Shutdown(shutdownCtx); err != nil {
-		return fmt.Errorf("server forced to shutdown: %w", err)
+	parallel, last := platformbootstrap.StopOrder(s.components)
+	steps := stopSteps{
+		HTTP:            s.httpServer.Shutdown,
+		Cancel:          func() {},
+		PublisherWithin: publisherStopBound,
+		Publisher: func() {
+			for _, c := range last {
+				c.Stop()
+			}
+		},
+		Cleanup: s.deps.Cleanup,
+	}
+	if s.cancel != nil {
+		steps.Cancel = s.cancel
+	}
+	for _, c := range parallel {
+		steps.Consumers = append(steps.Consumers, c.Stop)
 	}
 
-	// Cleanup dependencies
-	s.deps.Cleanup()
+	if err := stopInOrder(context.Background(), steps); err != nil {
+		return err
+	}
 
 	s.logger.Info(ctx, "Server exited gracefully")
 	return nil
 }
+
+// publisherStopBound caps the wait for the outbox publisher. The publisher
+// component bounds itself too.
+const publisherStopBound = 6 * time.Second

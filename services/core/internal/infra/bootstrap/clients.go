@@ -11,7 +11,6 @@ import (
 	"meerkat/services/core/internal/infra/clients/gemini"
 	githubclient "meerkat/services/core/internal/infra/clients/github"
 	"meerkat/services/core/internal/infra/clients/googleoauth"
-	"meerkat/services/core/internal/infra/clients/kafka"
 	"meerkat/services/core/internal/infra/clients/localdir"
 	"meerkat/services/core/internal/infra/clients/mail"
 	"meerkat/services/core/internal/infra/clients/s3"
@@ -39,7 +38,6 @@ type clients struct {
 	googleOAuth     *googleoauth.Client
 	emailService    *email.EmailService
 	gemini          *gemini.Client
-	kafka           *kafka.Producer
 	ghClient        *githubclient.Client
 	storybookClient *storybookclient.Client
 	fileStore       mediaProcessor.FileStore
@@ -114,9 +112,6 @@ func buildClients(ctx context.Context, cfg *config.Config, logger *observability
 	default:
 		c.fileStore = localdir.NewClient(cfg.Storage.MediaDir, logger)
 	}
-
-	// Kafka producer
-	c.kafka = kafka.NewProducer(cfg.Kafka.Brokers, logger)
 
 	// GitHub client
 	c.ghClient = githubclient.NewClient(

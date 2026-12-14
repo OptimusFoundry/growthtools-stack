@@ -6,27 +6,27 @@ import (
 	"fmt"
 	"time"
 
+	"meerkat/platform/kafka"
 	"meerkat/platform/observability"
-	"meerkat/services/core/internal/infra/clients/kafka"
 	"meerkat/services/core/internal/infra/store"
+	"meerkat/services/core/internal/infra/topics"
+	"meerkat/services/core/internal/outbox"
 	"meerkat/services/core/internal/platform/adapters"
+	"meerkat/services/core/internal/workers/consume"
 
 	"github.com/google/uuid"
 )
 
-// MediaUploadWorker consumes platform.publish.requested — one message
+// MediaUploadWorker processes platform.publish.requested events — one message
 // per (post, platform) — and runs the adapter's StartPublish phase.
 // For platforms that implement AsyncPlatformAdapter the upload is
 // non-blocking: handle persisted to platform_posts.media_handle, then
-// either (a) readyNow → emit platform.publish.ready immediately or
+// either (a) readyNow → write platform.publish.ready in the same transaction or
 // (b) leave status=awaiting_media for the reconciler to pick up.
 // Platforms that don't implement the async interface fall back to the
-// blocking Publish/PublishThread path inline — same single-shot
-// semantics as the legacy publish worker, just routed through the
-// new dispatcher.
+// blocking Publish/PublishThread path inline.
 type MediaUploadWorker struct {
-	consumer       *kafka.Consumer
-	publisher      EventPublisher
+	writer         OutboxWriter
 	store          AsyncPublishStore
 	registry       *adapters.AdapterRegistry
 	tokenRefresher TokenRefresher
@@ -35,34 +35,34 @@ type MediaUploadWorker struct {
 }
 
 func NewMediaUploadWorker(
-	brokers, groupID string,
 	publishStore AsyncPublishStore,
-	publisher EventPublisher,
+	writer OutboxWriter,
 	registry *adapters.AdapterRegistry,
 	tokenRefresher TokenRefresher,
 	logger *observability.Logger,
 ) *MediaUploadWorker {
-	w := &MediaUploadWorker{
-		publisher:      publisher,
+	return &MediaUploadWorker{
+		writer:         writer,
 		store:          publishStore,
 		registry:       registry,
 		tokenRefresher: tokenRefresher,
 		logger:         logger,
 	}
-	w.consumer = kafka.NewConsumer(brokers, groupID, TopicPlatformPublishRequested, w.handle, logger)
-	return w
 }
 
 func (w *MediaUploadWorker) SetURLSigner(signer URLSigner) { w.urlSigner = signer }
 
-func (w *MediaUploadWorker) handle(ctx context.Context, key, value []byte) error {
-	var event asyncEvent
-	if err := json.Unmarshal(value, &event); err != nil {
-		return fmt.Errorf("unmarshal upload event: %w", err)
+// Process handles one platform.publish.requested envelope.
+func (w *MediaUploadWorker) Process(ctx context.Context, msg kafka.EventMessage) error {
+	event, err := consume.DecodeData[asyncEvent](msg)
+	if err != nil {
+		return err
 	}
 	ctx = observability.WithFields(ctx,
+		observability.Field{Key: "event_type", Value: "platform.publish.requested"},
 		observability.Field{Key: "platform_post_id", Value: event.PlatformPostID.String()},
 		observability.Field{Key: "post_id", Value: event.PostID.String()},
+		observability.Field{Key: "account_id", Value: event.AccountID.String()},
 		observability.Field{Key: "worker", Value: "media-uploader"},
 	)
 
@@ -109,9 +109,7 @@ func (w *MediaUploadWorker) handle(ctx context.Context, key, value []byte) error
 
 	async, ok := adapter.(adapters.AsyncPlatformAdapter)
 	if !ok {
-		// Legacy synchronous path: do the whole publish inline. Same
-		// behaviour as the old PublishWorker for platforms that
-		// haven't adopted the async interface.
+		// Legacy synchronous path for platforms that have not adopted the async interface.
 		w.publishSynchronously(ctx, pp, adapter, spec, conn)
 		return nil
 	}
@@ -122,32 +120,64 @@ func (w *MediaUploadWorker) handle(ctx context.Context, key, value []byte) error
 		return nil
 	}
 
-	target := store.PlatformPostStatusAwaitingMedia
-	if readyNow {
-		// Short-circuit the reconciler — hand to the finalizer.
-		target = store.PlatformPostStatusMediaReady
+	if !readyNow {
+		_, moved, err := w.store.TransitionPlatformPost(ctx, store.TransitionPlatformPostParams{
+			ID:          pp.ID,
+			From:        store.PlatformPostStatusUploading,
+			To:          store.PlatformPostStatusAwaitingMedia,
+			MediaHandle: handle,
+		})
+		if err != nil {
+			w.markFailed(ctx, pp, event.AccountID, fmt.Errorf("mark awaiting_media: %w", err))
+			return nil
+		}
+		if !moved {
+			w.logger.Info(ctx, "platform post moved during upload")
+			return nil
+		}
+		w.logger.Info(ctx, fmt.Sprintf("platform post %s awaiting media", pp.ID))
+		return nil
 	}
-	_, moved, err := w.store.TransitionPlatformPost(ctx, store.TransitionPlatformPostParams{
+
+	if err := w.markReady(ctx, pp, event, handle); err != nil {
+		w.markFailed(ctx, pp, event.AccountID, fmt.Errorf("mark media_ready: %w", err))
+	}
+	return nil
+}
+
+// markReady moves the row to media_ready and writes platform.publish.ready in one transaction.
+func (w *MediaUploadWorker) markReady(ctx context.Context, pp store.PlatformPost, event asyncEvent, handle json.RawMessage) error {
+	txCtx, tx, err := w.store.BeginTx(ctx)
+	if err != nil {
+		return fmt.Errorf("begin tx: %w", err)
+	}
+	defer tx.Rollback()
+
+	_, moved, err := w.store.TransitionPlatformPost(txCtx, store.TransitionPlatformPostParams{
 		ID:          pp.ID,
 		From:        store.PlatformPostStatusUploading,
-		To:          target,
+		To:          store.PlatformPostStatusMediaReady,
 		MediaHandle: handle,
 	})
 	if err != nil {
-		w.markFailed(ctx, pp, event.AccountID, fmt.Errorf("mark %s: %w", target, err))
-		return nil
+		return fmt.Errorf("transition: %w", err)
 	}
 	if !moved {
 		w.logger.Info(ctx, "platform post moved during upload, no event sent")
 		return nil
 	}
-	if !readyNow {
-		w.logger.Info(ctx, fmt.Sprintf("platform post %s awaiting media", pp.ID))
-		return nil
+	err = w.writer.Insert(txCtx, outbox.Event{
+		AccountID: event.AccountID,
+		Topic:     topics.PlatformPublishReady,
+		Type:      "platform.publish.ready",
+		Key:       pp.ID.String(),
+		Payload:   asyncEvent{PlatformPostID: pp.ID, PostID: pp.PostID, AccountID: event.AccountID},
+	})
+	if err != nil {
+		return fmt.Errorf("insert platform.publish.ready event: %w", err)
 	}
-	msg := asyncEvent{PlatformPostID: pp.ID, PostID: pp.PostID, AccountID: event.AccountID}
-	if err := w.publisher.Publish(ctx, TopicPlatformPublishReady, pp.ID.String(), msg); err != nil {
-		w.logger.Error(ctx, "failed to emit platform.publish.ready", err)
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit: %w", err)
 	}
 	return nil
 }
@@ -190,8 +220,5 @@ func (w *MediaUploadWorker) markFailed(ctx context.Context, pp store.PlatformPos
 		NextRetryAt:  &retry,
 	}, accountID, pp.PostID, w.logger)
 }
-
-// Start runs the consumer loop.
-func (w *MediaUploadWorker) Start(ctx context.Context) error { return w.consumer.Start(ctx) }
 
 func (w *MediaUploadWorker) Name() string { return "media-upload-worker" }

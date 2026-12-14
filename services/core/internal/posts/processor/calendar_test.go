@@ -21,7 +21,7 @@ func TestGetCalendarMonth_Happy(t *testing.T) {
 
 	ctrl := gomock.NewController(t)
 	mockStore := NewMockPostStore(ctrl)
-	mockPublisher := NewMockEventPublisher(ctrl)
+	mockWriter := NewMockOutboxWriter(ctrl)
 
 	statusRows := []store.CalendarStatusRow{
 		{Day: "2026-04-05", StatusDraft: 1, StatusScheduled: 2},
@@ -45,7 +45,7 @@ func TestGetCalendarMonth_Happy(t *testing.T) {
 		Month:     4,
 	}).Return(platformRows, nil)
 
-	proc := New(mockStore, mockPublisher, logger)
+	proc := New(mockStore, mockWriter, logger)
 	result, err := proc.GetCalendarMonth(context.Background(), accountID, 2026, 4)
 
 	require.NoError(t, err)
@@ -80,9 +80,9 @@ func TestGetCalendarMonth_InvalidYear(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	mockStore := NewMockPostStore(ctrl)
 	// Store methods must NOT be called for invalid params.
-	mockPublisher := NewMockEventPublisher(ctrl)
+	mockWriter := NewMockOutboxWriter(ctrl)
 
-	proc := New(mockStore, mockPublisher, logger)
+	proc := New(mockStore, mockWriter, logger)
 	_, err := proc.GetCalendarMonth(context.Background(), accountID, 1900, 1)
 
 	require.Error(t, err)
@@ -96,9 +96,9 @@ func TestGetCalendarMonth_InvalidMonth(t *testing.T) {
 
 	ctrl := gomock.NewController(t)
 	mockStore := NewMockPostStore(ctrl)
-	mockPublisher := NewMockEventPublisher(ctrl)
+	mockWriter := NewMockOutboxWriter(ctrl)
 
-	proc := New(mockStore, mockPublisher, logger)
+	proc := New(mockStore, mockWriter, logger)
 	_, err := proc.GetCalendarMonth(context.Background(), accountID, 2026, 13)
 
 	require.Error(t, err)
@@ -112,12 +112,12 @@ func TestGetCalendarMonth_StoreError_Status(t *testing.T) {
 
 	ctrl := gomock.NewController(t)
 	mockStore := NewMockPostStore(ctrl)
-	mockPublisher := NewMockEventPublisher(ctrl)
+	mockWriter := NewMockOutboxWriter(ctrl)
 
 	mockStore.EXPECT().GetCalendarStatusCounts(gomock.Any(), gomock.Any()).
 		Return(nil, errors.New("db error"))
 
-	proc := New(mockStore, mockPublisher, logger)
+	proc := New(mockStore, mockWriter, logger)
 	_, err := proc.GetCalendarMonth(context.Background(), accountID, 2026, 4)
 
 	require.Error(t, err)
@@ -131,14 +131,14 @@ func TestGetCalendarMonth_EmptyMonth(t *testing.T) {
 
 	ctrl := gomock.NewController(t)
 	mockStore := NewMockPostStore(ctrl)
-	mockPublisher := NewMockEventPublisher(ctrl)
+	mockWriter := NewMockOutboxWriter(ctrl)
 
 	mockStore.EXPECT().GetCalendarStatusCounts(gomock.Any(), gomock.Any()).
 		Return([]store.CalendarStatusRow{}, nil)
 	mockStore.EXPECT().GetCalendarPlatformCounts(gomock.Any(), gomock.Any()).
 		Return([]store.CalendarPlatformRow{}, nil)
 
-	proc := New(mockStore, mockPublisher, logger)
+	proc := New(mockStore, mockWriter, logger)
 	result, err := proc.GetCalendarMonth(context.Background(), accountID, 2026, 4)
 
 	require.NoError(t, err)

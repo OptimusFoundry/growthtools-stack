@@ -85,6 +85,8 @@ func (h *Handler) handleError(c *gin.Context, err error) {
 		apierrors.BadRequest(c, "STORYBOOK_NOT_CONFIGURED", "Connect a GitHub repo with a Storybook URL configured before generating a showcase post.")
 	case errors.Is(err, processor.ErrNoComponentMatch):
 		apierrors.BadRequest(c, "SHOWCASE_NO_COMPONENT_MATCH", "The brief did not confidently match a single component. Try a more specific description.")
+	case errors.Is(err, processor.ErrCaptureRequestTooLarge):
+		apierrors.BadRequest(c, "SHOWCASE_REQUEST_TOO_LARGE", "The showcase request is too large. Pick a smaller component.")
 	case errors.Is(err, processor.ErrPublishFailed):
 		apierrors.ServiceUnavailable(c, "SHOWCASE_ENQUEUE_FAILED", "Failed to enqueue the showcase capture request. Please try again.", err)
 	default:

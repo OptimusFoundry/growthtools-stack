@@ -99,6 +99,9 @@ func TestDraftGenerator_GenerateDraftFromCommit_PoolsAllCaptures(t *testing.T) {
 			})
 	}
 
+	tx := newTxProbe(nil)
+	pd.EXPECT().GenerateTitle(gomock.Any(), gomock.Any()).Return("Generated title")
+	ds.EXPECT().BeginTx(gomock.Any()).DoAndReturn(tx.begin)
 	pd.EXPECT().SaveDraft(gomock.Any(), gomock.Any()).
 		DoAndReturn(func(_ context.Context, p postsProc.SaveDraftParams) (store.Post, error) {
 			// Planner kept only index 3 -> only that capture publishes.
@@ -106,11 +109,12 @@ func TestDraftGenerator_GenerateDraftFromCommit_PoolsAllCaptures(t *testing.T) {
 			return store.Post{ID: postID}, nil
 		})
 	ds.EXPECT().SetPostCaptureMediaIDs(gomock.Any(), postID, store.UUIDArray(ids)).Return(nil)
-	ds.EXPECT().UpdateGitHubCommitPostID(gomock.Any(), commitID, postID).Return(nil)
+	ds.EXPECT().UpdateGitHubCommitPostID(gomock.Any(), commitID, postID).Return(true, nil)
 
 	ai := &plannerStubAIClient{plannerJSON: `{"keep_indexes":[3],"mode":"single","thread_parts":0,"reason":"test"}`}
 	g := newTestDraftGenerator(t, ai, ds, pd, s3h, s3f)
 	require.NoError(t, g.GenerateDraftFromCommit(context.Background(), commitID))
+	assert.Equal(t, int32(1), tx.commits.Load(), "Commit calls")
 }
 
 func TestDraftGenerator_RegenerateDraftWithMedia(t *testing.T) {

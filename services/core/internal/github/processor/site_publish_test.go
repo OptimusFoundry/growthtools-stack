@@ -325,7 +325,7 @@ func TestGitHubProcessor_PublishBlogToSite(t *testing.T) {
 			mockClient := NewMockGitHubClient(ctrl)
 			tt.mocks(mockStore, mockClient)
 
-			proc := NewWithOAuth(mockStore, mockClient, NewMockEventPublisher(ctrl), testWebhookSecret, "client-id", "http://localhost", logger)
+			proc := NewWithOAuth(mockStore, mockClient, NewMockOutboxWriter(ctrl), testWebhookSecret, "client-id", "http://localhost", logger)
 
 			gotURL, err := proc.PublishBlogToSite(context.Background(), accountID, tt.post)
 
@@ -410,7 +410,7 @@ func TestGitHubProcessor_PublishBlogToSite_BranchNameShape(t *testing.T) {
 			mockClient.EXPECT().MergePullRequest(gomock.Any(), "gh-token", "acme", "site", 1).
 				Return(nil)
 
-			proc := NewWithOAuth(mockStore, mockClient, NewMockEventPublisher(ctrl), testWebhookSecret, "client-id", "http://localhost", logger)
+			proc := NewWithOAuth(mockStore, mockClient, NewMockOutboxWriter(ctrl), testWebhookSecret, "client-id", "http://localhost", logger)
 			prURL, err := proc.PublishBlogToSite(context.Background(), accountID, post)
 
 			require.NoError(t, err)
@@ -886,7 +886,7 @@ func TestGitHubProcessor_DeleteBlogFromSite(t *testing.T) {
 			mockClient := NewMockGitHubClient(ctrl)
 			tt.mocks(mockStore, mockClient)
 
-			proc := NewWithOAuth(mockStore, mockClient, NewMockEventPublisher(ctrl), testWebhookSecret, "client-id", "http://localhost", logger)
+			proc := NewWithOAuth(mockStore, mockClient, NewMockOutboxWriter(ctrl), testWebhookSecret, "client-id", "http://localhost", logger)
 
 			err := proc.DeleteBlogFromSite(context.Background(), accountID, tt.post)
 
@@ -968,7 +968,7 @@ func TestGitHubProcessor_DeleteBlogFromSite_BranchNameShape(t *testing.T) {
 			mockClient.EXPECT().MergePullRequest(gomock.Any(), "gh-token", "acme", "site", 1).
 				Return(nil)
 
-			proc := NewWithOAuth(mockStore, mockClient, NewMockEventPublisher(ctrl), testWebhookSecret, "client-id", "http://localhost", logger)
+			proc := NewWithOAuth(mockStore, mockClient, NewMockOutboxWriter(ctrl), testWebhookSecret, "client-id", "http://localhost", logger)
 			err := proc.DeleteBlogFromSite(context.Background(), accountID, post)
 
 			require.NoError(t, err)

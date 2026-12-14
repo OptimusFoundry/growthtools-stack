@@ -3,29 +3,23 @@ package workers
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
+	platformdb "meerkat/platform/db"
 	"meerkat/platform/observability"
 	"meerkat/services/core/internal/infra/store"
+	"meerkat/services/core/internal/outbox"
 	"meerkat/services/core/internal/platform/adapters"
 
 	"github.com/google/uuid"
 )
 
-// Topics that wire the async publish pipeline together. post.publish
-// stays as the external entry point — web + scheduler continue to
-// produce to it — the dispatcher consumes it and fans out.
-const (
-	TopicPlatformPublishRequested = "platform.publish.requested"
-	TopicPlatformPublishReady     = "platform.publish.ready"
-)
-
-// EventPublisher produces to the internal async-pipeline topics.
-// Matches the shape the Kafka producer already exposes elsewhere in
-// the codebase (draft generator, github processor).
-type EventPublisher interface {
-	Publish(ctx context.Context, topic, key string, payload any) error
+// OutboxWriter writes events to the outbox. The Writer in services/core/internal/outbox
+// satisfies it. In a context that carries a transaction, the insert joins it.
+type OutboxWriter interface {
+	Insert(ctx context.Context, events ...outbox.Event) error
 }
 
 // asyncEvent is the single shape passed along both internal topics.
@@ -37,11 +31,26 @@ type asyncEvent struct {
 	AccountID      uuid.UUID `json:"account_id"`
 }
 
+// Validate refuses an event with a nil ID.
+func (e asyncEvent) Validate() error {
+	if e.PlatformPostID == uuid.Nil {
+		return errors.New("platform_post_id is nil")
+	}
+	if e.PostID == uuid.Nil {
+		return errors.New("post_id is nil")
+	}
+	if e.AccountID == uuid.Nil {
+		return errors.New("account_id is nil")
+	}
+	return nil
+}
+
 // AsyncPublishStore is the combined store surface the async workers
 // need. A single interface keeps bootstrap wiring simple (one store
 // satisfies all of them) while letting each worker test against a
 // narrower mock if needed.
 type AsyncPublishStore interface {
+	BeginTx(ctx context.Context) (context.Context, *platformdb.Tx, error)
 	GetPostByID(ctx context.Context, accountID, id uuid.UUID) (store.Post, error)
 	GetPlatformPostsByPostID(ctx context.Context, postID uuid.UUID) ([]store.PlatformPost, error)
 	GetPlatformConnectionByAccountAndPlatform(ctx context.Context, accountID uuid.UUID, platform, platformUserID string) (store.PlatformConnection, error)

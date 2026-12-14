@@ -273,13 +273,16 @@ func TestStore_UpdateGitHubCommitPostID(t *testing.T) {
 	ctx := context.Background()
 
 	tests := []struct {
-		name    string
-		setup   func(t *testing.T) (uuid.UUID, uuid.UUID)
-		wantErr error
+		name string
+		// setup returns the commit ID and the IDs of the posts to link in order.
+		setup      func(t *testing.T) (uuid.UUID, []uuid.UUID)
+		wantLinked []bool
+		// wantKept is the index in the post list that the commit must keep, or -1 for none.
+		wantKept int
 	}{
 		{
-			name: "happy path links commit to post",
-			setup: func(t *testing.T) (uuid.UUID, uuid.UUID) {
+			name: "first link succeeds and a second link is refused",
+			setup: func(t *testing.T) (uuid.UUID, []uuid.UUID) {
 				t.Helper()
 				accountID := createTestAccount(t, s)
 				userID := createTestUser(t, s)
@@ -288,37 +291,50 @@ func TestStore_UpdateGitHubCommitPostID(t *testing.T) {
 				commit, _, err := s.InsertGitHubCommit(ctx, repo.ID, "sha"+uuid.New().String()[:20],
 					nil, nil, "msg", nil, nil, time.Now().UTC(), nil)
 				require.NoError(t, err)
-				post, err := s.CreatePost(ctx, CreatePostParams{
-					AccountID:   accountID,
-					Content:     "test post",
-					ContentType: ContentTypeText,
-					Status:      PostStatusDraft,
-					Source:      PostSourceManual,
-				})
-				require.NoError(t, err)
-				return commit.ID, post.ID
+				postIDs := make([]uuid.UUID, 0, 2)
+				for i := 0; i < 2; i++ {
+					post, err := s.CreatePost(ctx, CreatePostParams{
+						AccountID:   accountID,
+						Content:     "test post",
+						ContentType: ContentTypeText,
+						Status:      PostStatusDraft,
+						Source:      PostSourceManual,
+					})
+					require.NoError(t, err)
+					postIDs = append(postIDs, post.ID)
+				}
+				return commit.ID, postIDs
 			},
+			wantLinked: []bool{true, false},
+			wantKept:   0,
 		},
 		{
-			name: "not found for unknown commit",
-			setup: func(t *testing.T) (uuid.UUID, uuid.UUID) {
+			name: "unknown commit reports not linked without an error",
+			setup: func(t *testing.T) (uuid.UUID, []uuid.UUID) {
 				t.Helper()
-				return uuid.New(), uuid.New()
+				return uuid.New(), []uuid.UUID{uuid.New()}
 			},
-			wantErr: ErrNotFound,
+			wantLinked: []bool{false},
+			wantKept:   -1,
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			commitID, postID := tt.setup(t)
-			err := s.UpdateGitHubCommitPostID(ctx, commitID, postID)
-			if tt.wantErr != nil {
-				require.ErrorIs(t, err, tt.wantErr)
+			commitID, postIDs := tt.setup(t)
+			for i, postID := range postIDs {
+				linked, err := s.UpdateGitHubCommitPostID(ctx, commitID, postID)
+				require.NoError(t, err)
+				assert.Equal(t, tt.wantLinked[i], linked, "link %d", i)
+			}
+			if tt.wantKept < 0 {
 				return
 			}
+			got, err := s.GetGitHubCommitForDraft(ctx, commitID)
 			require.NoError(t, err)
+			require.NotNil(t, got.PostID)
+			assert.Equal(t, postIDs[tt.wantKept], *got.PostID)
 		})
 	}
 }
@@ -530,7 +546,9 @@ func TestStore_GetGitHubCommitForDraft(t *testing.T) {
 					Source:      PostSourceManual,
 				})
 				require.NoError(t, err)
-				require.NoError(t, s.UpdateGitHubCommitPostID(ctx, commit.ID, post.ID))
+				linked, err := s.UpdateGitHubCommitPostID(ctx, commit.ID, post.ID)
+				require.NoError(t, err)
+				require.True(t, linked)
 				return commit.ID
 			},
 			assert: func(t *testing.T, got GitHubCommitForDraft) {
@@ -750,7 +768,9 @@ func TestStore_GetGitHubCommitForBlog(t *testing.T) {
 					Keywords:  StringArray{},
 				})
 				require.NoError(t, err)
-				require.NoError(t, s.UpdateGitHubCommitBlogPostID(ctx, commit.ID, bp.ID))
+				linked, err := s.UpdateGitHubCommitBlogPostID(ctx, commit.ID, bp.ID)
+				require.NoError(t, err)
+				require.True(t, linked)
 				return commit.ID
 			},
 			assert: func(t *testing.T, got GitHubCommitForBlog) {
@@ -817,13 +837,15 @@ func TestStore_UpdateGitHubCommitBlogPostID(t *testing.T) {
 	ctx := context.Background()
 
 	tests := []struct {
-		name    string
-		setup   func(t *testing.T) (uuid.UUID, uuid.UUID) // commitID, blogPostID
-		wantErr error
+		name string
+		// setup returns the commit ID and the IDs of the blog posts to link in order.
+		setup      func(t *testing.T) (uuid.UUID, []uuid.UUID)
+		wantLinked []bool
+		wantKept   int // index of the blog post the commit keeps, or -1 for none
 	}{
 		{
-			name: "happy path links commit to blog post",
-			setup: func(t *testing.T) (uuid.UUID, uuid.UUID) {
+			name: "first link succeeds and a second link is refused",
+			setup: func(t *testing.T) (uuid.UUID, []uuid.UUID) {
 				t.Helper()
 				accountID := createTestAccount(t, s)
 				userID := createTestUser(t, s)
@@ -832,38 +854,51 @@ func TestStore_UpdateGitHubCommitBlogPostID(t *testing.T) {
 				commit, _, err := s.InsertGitHubCommit(ctx, repo.ID, "sha-b-"+uuid.New().String()[:16],
 					nil, nil, "msg", nil, nil, time.Now().UTC(), nil)
 				require.NoError(t, err)
-				bp, err := s.CreateBlogPost(ctx, CreateBlogPostParams{
-					AccountID: accountID,
-					Title:     "T",
-					Slug:      "t-" + uuid.New().String()[:8],
-					Content:   "# t",
-					Status:    BlogStatusDraft,
-					Keywords:  StringArray{},
-				})
-				require.NoError(t, err)
-				return commit.ID, bp.ID
+				blogPostIDs := make([]uuid.UUID, 0, 2)
+				for i := 0; i < 2; i++ {
+					bp, err := s.CreateBlogPost(ctx, CreateBlogPostParams{
+						AccountID: accountID,
+						Title:     "T",
+						Slug:      "t-" + uuid.New().String()[:8],
+						Content:   "# t",
+						Status:    BlogStatusDraft,
+						Keywords:  StringArray{},
+					})
+					require.NoError(t, err)
+					blogPostIDs = append(blogPostIDs, bp.ID)
+				}
+				return commit.ID, blogPostIDs
 			},
+			wantLinked: []bool{true, false},
+			wantKept:   0,
 		},
 		{
-			name: "not found for unknown commit",
-			setup: func(t *testing.T) (uuid.UUID, uuid.UUID) {
+			name: "unknown commit reports not linked without an error",
+			setup: func(t *testing.T) (uuid.UUID, []uuid.UUID) {
 				t.Helper()
-				return uuid.New(), uuid.New()
+				return uuid.New(), []uuid.UUID{uuid.New()}
 			},
-			wantErr: ErrNotFound,
+			wantLinked: []bool{false},
+			wantKept:   -1,
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			commitID, blogPostID := tt.setup(t)
-			err := s.UpdateGitHubCommitBlogPostID(ctx, commitID, blogPostID)
-			if tt.wantErr != nil {
-				require.ErrorIs(t, err, tt.wantErr)
+			commitID, blogPostIDs := tt.setup(t)
+			for i, blogPostID := range blogPostIDs {
+				linked, err := s.UpdateGitHubCommitBlogPostID(ctx, commitID, blogPostID)
+				require.NoError(t, err)
+				assert.Equal(t, tt.wantLinked[i], linked, "link %d", i)
+			}
+			if tt.wantKept < 0 {
 				return
 			}
+			got, err := s.GetGitHubCommitForBlog(ctx, commitID)
 			require.NoError(t, err)
+			require.NotNil(t, got.BlogPostID)
+			assert.Equal(t, blogPostIDs[tt.wantKept], *got.BlogPostID)
 		})
 	}
 }

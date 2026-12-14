@@ -9,6 +9,8 @@ import (
 
 	"meerkat/platform/observability"
 	"meerkat/services/core/internal/infra/store"
+	"meerkat/services/core/internal/infra/topics"
+	"meerkat/services/core/internal/outbox"
 	"meerkat/services/core/internal/platform/adapters"
 
 	"github.com/google/uuid"
@@ -45,6 +47,7 @@ func TestReadyReconciler_Advance(t *testing.T) {
 	}
 
 	freshRow := makeRow(time.Now())
+	readyTx := &fakeTx{}
 
 	defaultConn := store.PlatformConnection{
 		Platform:    "x",
@@ -55,15 +58,16 @@ func TestReadyReconciler_Advance(t *testing.T) {
 	tests := []struct {
 		name     string
 		row      store.RetryablePlatformPost
-		setup    func() (*mockAsyncStore, *mockEventPublisher, adapters.PlatformAdapter)
-		assertFn func(t *testing.T, s *mockAsyncStore, pub *mockEventPublisher)
+		setup    func() (*mockAsyncStore, *mockOutboxWriter, adapters.PlatformAdapter)
+		assertFn func(t *testing.T, s *mockAsyncStore, pub *mockOutboxWriter)
 	}{
 		{
 			name: "CheckReady returns ready=true marks media_ready and emits publish.ready",
 			row:  freshRow,
-			setup: func() (*mockAsyncStore, *mockEventPublisher, adapters.PlatformAdapter) {
+			setup: func() (*mockAsyncStore, *mockOutboxWriter, adapters.PlatformAdapter) {
 				s := &mockAsyncStore{
 					mockPublishStore: mockPublishStore{
+						beginTx: readyTx.begin,
 						listPlatformConnectionsByAccount: func(_ context.Context, _ uuid.UUID) ([]store.PlatformConnection, error) {
 							return []store.PlatformConnection{defaultConn}, nil
 						},
@@ -77,23 +81,33 @@ func TestReadyReconciler_Advance(t *testing.T) {
 						return true, h, nil
 					},
 				}
-				return s, &mockEventPublisher{}, adapter
+				return s, &mockOutboxWriter{}, adapter
 			},
-			assertFn: func(t *testing.T, s *mockAsyncStore, pub *mockEventPublisher) {
+			assertFn: func(t *testing.T, s *mockAsyncStore, pub *mockOutboxWriter) {
 				t.Helper()
 				require.Len(t, s.transitionCalls, 1)
 				call := s.transitionCalls[0]
 				assert.Equal(t, ppID, call.ID)
 				assert.Equal(t, store.PlatformPostStatusAwaitingMedia, call.From)
 				assert.Equal(t, store.PlatformPostStatusMediaReady, call.To)
-				require.Len(t, pub.publishCalls, 1)
-				assert.Equal(t, TopicPlatformPublishReady, pub.publishCalls[0].Topic)
+				require.Len(t, pub.events, 1)
+				event := pub.events[0]
+				assert.Equal(t, topics.PlatformPublishReady, event.Topic)
+				assert.Equal(t, "platform.publish.ready", event.Type)
+				assert.Equal(t, ppID.String(), event.Key)
+				assert.Equal(t, accountID, event.AccountID)
+				data := payloadOf(t, event)
+				assert.Equal(t, ppID.String(), data["platform_post_id"])
+				assert.Equal(t, postID.String(), data["post_id"])
+				assert.Equal(t, accountID.String(), data["account_id"])
+				assert.Equal(t, int32(1), readyTx.commits.Load(), "the transition and the event commit together")
+				assert.Equal(t, int32(0), readyTx.rollbacks.Load())
 			},
 		},
 		{
 			name: "lost claim sends no event",
 			row:  freshRow,
-			setup: func() (*mockAsyncStore, *mockEventPublisher, adapters.PlatformAdapter) {
+			setup: func() (*mockAsyncStore, *mockOutboxWriter, adapters.PlatformAdapter) {
 				s := &mockAsyncStore{
 					mockPublishStore: mockPublishStore{
 						listPlatformConnectionsByAccount: func(_ context.Context, _ uuid.UUID) ([]store.PlatformConnection, error) {
@@ -109,12 +123,12 @@ func TestReadyReconciler_Advance(t *testing.T) {
 						return true, h, nil
 					},
 				}
-				return s, &mockEventPublisher{}, adapter
+				return s, &mockOutboxWriter{}, adapter
 			},
-			assertFn: func(t *testing.T, s *mockAsyncStore, pub *mockEventPublisher) {
+			assertFn: func(t *testing.T, s *mockAsyncStore, pub *mockOutboxWriter) {
 				t.Helper()
 				assert.Len(t, s.transitionCalls, 1)
-				assert.Empty(t, pub.publishCalls, "no event")
+				assert.Empty(t, pub.events, "no event")
 				assert.Empty(t, s.failPlatformPostCalls, "no failed write")
 				assert.Empty(t, s.updatePostStatusCalls, "no change of the parent post status")
 			},
@@ -122,7 +136,7 @@ func TestReadyReconciler_Advance(t *testing.T) {
 		{
 			name: "handle update stays in awaiting_media",
 			row:  freshRow,
-			setup: func() (*mockAsyncStore, *mockEventPublisher, adapters.PlatformAdapter) {
+			setup: func() (*mockAsyncStore, *mockOutboxWriter, adapters.PlatformAdapter) {
 				s := &mockAsyncStore{
 					mockPublishStore: mockPublishStore{
 						listPlatformConnectionsByAccount: func(_ context.Context, _ uuid.UUID) ([]store.PlatformConnection, error) {
@@ -135,22 +149,22 @@ func TestReadyReconciler_Advance(t *testing.T) {
 						return false, json.RawMessage(`{"updated":true}`), nil
 					},
 				}
-				return s, &mockEventPublisher{}, adapter
+				return s, &mockOutboxWriter{}, adapter
 			},
-			assertFn: func(t *testing.T, s *mockAsyncStore, pub *mockEventPublisher) {
+			assertFn: func(t *testing.T, s *mockAsyncStore, pub *mockOutboxWriter) {
 				t.Helper()
 				require.Len(t, s.handleUpdateCalls, 1)
 				call := s.handleUpdateCalls[0]
 				assert.Equal(t, ppID, call.ID)
 				assert.JSONEq(t, `{"updated":true}`, string(call.Handle))
 				assert.Empty(t, s.transitionCalls)
-				assert.Empty(t, pub.publishCalls)
+				assert.Empty(t, pub.events)
 			},
 		},
 		{
 			name: "handle update error fails nothing and sends no event",
 			row:  freshRow,
-			setup: func() (*mockAsyncStore, *mockEventPublisher, adapters.PlatformAdapter) {
+			setup: func() (*mockAsyncStore, *mockOutboxWriter, adapters.PlatformAdapter) {
 				s := &mockAsyncStore{
 					mockPublishStore: mockPublishStore{
 						listPlatformConnectionsByAccount: func(_ context.Context, _ uuid.UUID) ([]store.PlatformConnection, error) {
@@ -166,20 +180,20 @@ func TestReadyReconciler_Advance(t *testing.T) {
 						return false, json.RawMessage(`{"updated":true}`), nil
 					},
 				}
-				return s, &mockEventPublisher{}, adapter
+				return s, &mockOutboxWriter{}, adapter
 			},
-			assertFn: func(t *testing.T, s *mockAsyncStore, pub *mockEventPublisher) {
+			assertFn: func(t *testing.T, s *mockAsyncStore, pub *mockOutboxWriter) {
 				t.Helper()
 				assert.Len(t, s.handleUpdateCalls, 1)
 				assert.Empty(t, s.failPlatformPostCalls, "no failed write")
 				assert.Empty(t, s.transitionCalls)
-				assert.Empty(t, pub.publishCalls, "no event")
+				assert.Empty(t, pub.events, "no event")
 			},
 		},
 		{
 			name: "handle update on a row that moved on fails nothing and sends no event",
 			row:  freshRow,
-			setup: func() (*mockAsyncStore, *mockEventPublisher, adapters.PlatformAdapter) {
+			setup: func() (*mockAsyncStore, *mockOutboxWriter, adapters.PlatformAdapter) {
 				s := &mockAsyncStore{
 					mockPublishStore: mockPublishStore{
 						listPlatformConnectionsByAccount: func(_ context.Context, _ uuid.UUID) ([]store.PlatformConnection, error) {
@@ -195,20 +209,20 @@ func TestReadyReconciler_Advance(t *testing.T) {
 						return false, json.RawMessage(`{"updated":true}`), nil
 					},
 				}
-				return s, &mockEventPublisher{}, adapter
+				return s, &mockOutboxWriter{}, adapter
 			},
-			assertFn: func(t *testing.T, s *mockAsyncStore, pub *mockEventPublisher) {
+			assertFn: func(t *testing.T, s *mockAsyncStore, pub *mockOutboxWriter) {
 				t.Helper()
 				assert.Len(t, s.handleUpdateCalls, 1)
 				assert.Empty(t, s.failPlatformPostCalls, "no failed write")
 				assert.Empty(t, s.transitionCalls)
-				assert.Empty(t, pub.publishCalls, "no event")
+				assert.Empty(t, pub.events, "no event")
 			},
 		},
 		{
 			name: "CheckReady returns error marks platform post failed with retry",
 			row:  freshRow,
-			setup: func() (*mockAsyncStore, *mockEventPublisher, adapters.PlatformAdapter) {
+			setup: func() (*mockAsyncStore, *mockOutboxWriter, adapters.PlatformAdapter) {
 				s := &mockAsyncStore{
 					mockPublishStore: mockPublishStore{
 						listPlatformConnectionsByAccount: func(_ context.Context, _ uuid.UUID) ([]store.PlatformConnection, error) {
@@ -224,9 +238,9 @@ func TestReadyReconciler_Advance(t *testing.T) {
 						return false, h, errors.New("media processing failed")
 					},
 				}
-				return s, &mockEventPublisher{}, adapter
+				return s, &mockOutboxWriter{}, adapter
 			},
-			assertFn: func(t *testing.T, s *mockAsyncStore, pub *mockEventPublisher) {
+			assertFn: func(t *testing.T, s *mockAsyncStore, pub *mockOutboxWriter) {
 				t.Helper()
 				require.Len(t, s.failPlatformPostCalls, 1)
 				call := s.failPlatformPostCalls[0]
@@ -240,7 +254,7 @@ func TestReadyReconciler_Advance(t *testing.T) {
 		{
 			name: "row past stuckAfter is failed",
 			row:  makeRow(time.Now().Add(-16 * time.Minute)),
-			setup: func() (*mockAsyncStore, *mockEventPublisher, adapters.PlatformAdapter) {
+			setup: func() (*mockAsyncStore, *mockOutboxWriter, adapters.PlatformAdapter) {
 				s := &mockAsyncStore{
 					mockPublishStore: mockPublishStore{
 						getPlatformPostsByPostID: func(_ context.Context, _ uuid.UUID) ([]store.PlatformPost, error) {
@@ -250,9 +264,9 @@ func TestReadyReconciler_Advance(t *testing.T) {
 						},
 					},
 				}
-				return s, &mockEventPublisher{}, &mockAsyncAdapter{}
+				return s, &mockOutboxWriter{}, &mockAsyncAdapter{}
 			},
-			assertFn: func(t *testing.T, s *mockAsyncStore, pub *mockEventPublisher) {
+			assertFn: func(t *testing.T, s *mockAsyncStore, pub *mockOutboxWriter) {
 				t.Helper()
 				require.Len(t, s.failPlatformPostCalls, 1)
 				call := s.failPlatformPostCalls[0]
@@ -275,7 +289,7 @@ func TestReadyReconciler_Advance(t *testing.T) {
 				},
 				AccountID: accountID,
 			},
-			setup: func() (*mockAsyncStore, *mockEventPublisher, adapters.PlatformAdapter) {
+			setup: func() (*mockAsyncStore, *mockOutboxWriter, adapters.PlatformAdapter) {
 				s := &mockAsyncStore{
 					mockPublishStore: mockPublishStore{
 						listPlatformConnectionsByAccount: func(_ context.Context, _ uuid.UUID) ([]store.PlatformConnection, error) {
@@ -286,9 +300,9 @@ func TestReadyReconciler_Advance(t *testing.T) {
 						},
 					},
 				}
-				return s, &mockEventPublisher{}, &mockAsyncAdapter{}
+				return s, &mockOutboxWriter{}, &mockAsyncAdapter{}
 			},
-			assertFn: func(t *testing.T, s *mockAsyncStore, pub *mockEventPublisher) {
+			assertFn: func(t *testing.T, s *mockAsyncStore, pub *mockOutboxWriter) {
 				t.Helper()
 				require.Len(t, s.failPlatformPostCalls, 1)
 				call := s.failPlatformPostCalls[0]
@@ -299,7 +313,7 @@ func TestReadyReconciler_Advance(t *testing.T) {
 		{
 			name: "adapter not found fails the row",
 			row:  freshRow,
-			setup: func() (*mockAsyncStore, *mockEventPublisher, adapters.PlatformAdapter) {
+			setup: func() (*mockAsyncStore, *mockOutboxWriter, adapters.PlatformAdapter) {
 				s := &mockAsyncStore{
 					mockPublishStore: mockPublishStore{
 						getPlatformPostsByPostID: func(_ context.Context, _ uuid.UUID) ([]store.PlatformPost, error) {
@@ -307,9 +321,9 @@ func TestReadyReconciler_Advance(t *testing.T) {
 						},
 					},
 				}
-				return s, &mockEventPublisher{}, nil // nil = no adapter registered
+				return s, &mockOutboxWriter{}, nil // nil = no adapter registered
 			},
-			assertFn: func(t *testing.T, s *mockAsyncStore, pub *mockEventPublisher) {
+			assertFn: func(t *testing.T, s *mockAsyncStore, pub *mockOutboxWriter) {
 				t.Helper()
 				require.Len(t, s.failPlatformPostCalls, 1)
 				call := s.failPlatformPostCalls[0]
@@ -320,7 +334,7 @@ func TestReadyReconciler_Advance(t *testing.T) {
 		{
 			name: "non-async adapter fails the row",
 			row:  freshRow,
-			setup: func() (*mockAsyncStore, *mockEventPublisher, adapters.PlatformAdapter) {
+			setup: func() (*mockAsyncStore, *mockOutboxWriter, adapters.PlatformAdapter) {
 				s := &mockAsyncStore{
 					mockPublishStore: mockPublishStore{
 						getPlatformPostsByPostID: func(_ context.Context, _ uuid.UUID) ([]store.PlatformPost, error) {
@@ -329,9 +343,9 @@ func TestReadyReconciler_Advance(t *testing.T) {
 					},
 				}
 				// mockAdapter does not implement AsyncPlatformAdapter
-				return s, &mockEventPublisher{}, &mockAdapter{}
+				return s, &mockOutboxWriter{}, &mockAdapter{}
 			},
-			assertFn: func(t *testing.T, s *mockAsyncStore, pub *mockEventPublisher) {
+			assertFn: func(t *testing.T, s *mockAsyncStore, pub *mockOutboxWriter) {
 				t.Helper()
 				require.Len(t, s.failPlatformPostCalls, 1)
 				call := s.failPlatformPostCalls[0]
@@ -342,7 +356,7 @@ func TestReadyReconciler_Advance(t *testing.T) {
 		{
 			name: "connection not found fails the row",
 			row:  freshRow,
-			setup: func() (*mockAsyncStore, *mockEventPublisher, adapters.PlatformAdapter) {
+			setup: func() (*mockAsyncStore, *mockOutboxWriter, adapters.PlatformAdapter) {
 				s := &mockAsyncStore{
 					mockPublishStore: mockPublishStore{
 						listPlatformConnectionsByAccount: func(_ context.Context, _ uuid.UUID) ([]store.PlatformConnection, error) {
@@ -353,9 +367,9 @@ func TestReadyReconciler_Advance(t *testing.T) {
 						},
 					},
 				}
-				return s, &mockEventPublisher{}, &mockAsyncAdapter{}
+				return s, &mockOutboxWriter{}, &mockAsyncAdapter{}
 			},
-			assertFn: func(t *testing.T, s *mockAsyncStore, pub *mockEventPublisher) {
+			assertFn: func(t *testing.T, s *mockAsyncStore, pub *mockOutboxWriter) {
 				t.Helper()
 				require.Len(t, s.failPlatformPostCalls, 1)
 				call := s.failPlatformPostCalls[0]
@@ -399,24 +413,24 @@ func TestReadyReconciler_AwaitingMediaLimit(t *testing.T) {
 	tests := []struct {
 		name     string
 		age      time.Duration
-		assertFn func(t *testing.T, s *mockAsyncStore, pub *mockEventPublisher, adapter *mockAsyncAdapter)
+		assertFn func(t *testing.T, s *mockAsyncStore, pub *mockOutboxWriter, adapter *mockAsyncAdapter)
 	}{
 		{
 			name: "row at 14 minutes keeps polling and is not failed",
 			age:  14 * time.Minute,
-			assertFn: func(t *testing.T, s *mockAsyncStore, pub *mockEventPublisher, adapter *mockAsyncAdapter) {
+			assertFn: func(t *testing.T, s *mockAsyncStore, pub *mockOutboxWriter, adapter *mockAsyncAdapter) {
 				t.Helper()
 				require.Len(t, s.handleUpdateCalls, 1)
 				assert.Equal(t, platformPostID, s.handleUpdateCalls[0].ID)
 				assert.JSONEq(t, string(newHandle), string(s.handleUpdateCalls[0].Handle))
 				assert.Empty(t, s.failPlatformPostCalls)
-				assert.Empty(t, pub.publishCalls)
+				assert.Empty(t, pub.events)
 			},
 		},
 		{
 			name: "row at 16 minutes is failed without a CheckReady call",
 			age:  16 * time.Minute,
-			assertFn: func(t *testing.T, s *mockAsyncStore, pub *mockEventPublisher, adapter *mockAsyncAdapter) {
+			assertFn: func(t *testing.T, s *mockAsyncStore, pub *mockOutboxWriter, adapter *mockAsyncAdapter) {
 				t.Helper()
 				require.Len(t, s.failPlatformPostCalls, 1)
 				call := s.failPlatformPostCalls[0]
@@ -439,7 +453,7 @@ func TestReadyReconciler_AwaitingMediaLimit(t *testing.T) {
 					},
 				},
 			}
-			pub := &mockEventPublisher{}
+			pub := &mockOutboxWriter{}
 			adapter := &mockAsyncAdapter{
 				checkReadyFn: func(context.Context, json.RawMessage, store.PlatformConnection) (bool, json.RawMessage, error) {
 					return false, newHandle, nil
@@ -496,7 +510,7 @@ func TestReadyReconciler_PollsKeepAge(t *testing.T) {
 					},
 				},
 			}
-			pub := &mockEventPublisher{}
+			pub := &mockOutboxWriter{}
 			next := 0
 			adapter := &mockAsyncAdapter{
 				checkReadyFn: func(context.Context, json.RawMessage, store.PlatformConnection) (bool, json.RawMessage, error) {
@@ -530,7 +544,85 @@ func TestReadyReconciler_PollsKeepAge(t *testing.T) {
 			}
 			assert.Empty(t, s.transitionCalls)
 			assert.Empty(t, s.failPlatformPostCalls)
-			assert.Empty(t, pub.publishCalls)
+			assert.Empty(t, pub.events)
+		})
+	}
+}
+
+func TestReadyReconciler_AdvanceInsertFailure(t *testing.T) {
+	t.Parallel()
+
+	logger := observability.NewLogger()
+	accountID := uuid.New()
+	postID := uuid.New()
+	platformPostID := uuid.New()
+	handle := json.RawMessage(`{"items":[]}`)
+	connection := store.PlatformConnection{Platform: "x", AccessToken: "tok", AccountID: accountID}
+	errOutboxDown := errors.New("outbox insert failed")
+
+	tests := []struct {
+		name          string
+		insertErr     error
+		beginErr      error
+		wantCommits   int32
+		wantRollbacks int32
+		wantInserts   int
+	}{
+		{
+			name:          "insert failure rolls back the transition and fails nothing",
+			insertErr:     errOutboxDown,
+			wantRollbacks: 1,
+			wantInserts:   1,
+		},
+		{
+			name:     "begin failure sends no event and fails nothing",
+			beginErr: errors.New("begin failed"),
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			txCounter := &fakeTx{beginErr: tt.beginErr}
+			s := &mockAsyncStore{
+				mockPublishStore: mockPublishStore{
+					beginTx: txCounter.begin,
+					listPlatformConnectionsByAccount: func(context.Context, uuid.UUID) ([]store.PlatformConnection, error) {
+						return []store.PlatformConnection{connection}, nil
+					},
+				},
+			}
+			writer := &mockOutboxWriter{
+				insertFn: func(context.Context, ...outbox.Event) error { return tt.insertErr },
+			}
+			adapter := &mockAsyncAdapter{
+				checkReadyFn: func(_ context.Context, h json.RawMessage, _ store.PlatformConnection) (bool, json.RawMessage, error) {
+					return true, h, nil
+				},
+			}
+			registry := adapters.NewAdapterRegistry(map[string]adapters.PlatformAdapter{"x": adapter})
+			reconciler := NewReadyReconciler(s, writer, registry, &mockTokenRefresher{}, logger)
+			row := store.RetryablePlatformPost{
+				PlatformPost: store.PlatformPost{
+					ID:          platformPostID,
+					PostID:      postID,
+					Platform:    "x",
+					Status:      store.PlatformPostStatusAwaitingMedia,
+					MaxAttempts: 3,
+					MediaHandle: &handle,
+					UpdatedAt:   time.Now(),
+				},
+				AccountID: accountID,
+			}
+
+			reconciler.advance(context.Background(), row)
+
+			assert.Empty(t, s.failPlatformPostCalls, "the row stays awaiting_media, no failed write")
+			assert.Empty(t, writer.events, "no event")
+			assert.Equal(t, tt.wantInserts, writer.insertCalls, "inserts attempted")
+			assert.Equal(t, tt.wantCommits, txCounter.commits.Load(), "commits")
+			assert.Equal(t, tt.wantRollbacks, txCounter.rollbacks.Load(), "rollbacks")
 		})
 	}
 }
@@ -547,7 +639,7 @@ func TestReadyReconciler_Tick(t *testing.T) {
 				return nil, nil
 			},
 		}
-		reconciler := NewReadyReconciler(s, &mockEventPublisher{}, adapters.NewAdapterRegistry(nil), &mockTokenRefresher{}, logger)
+		reconciler := NewReadyReconciler(s, &mockOutboxWriter{}, adapters.NewAdapterRegistry(nil), &mockTokenRefresher{}, logger)
 		err := reconciler.tick(context.Background())
 		require.NoError(t, err)
 		assert.Len(t, s.updatePlatformPostStatusCalls, 0)
@@ -561,7 +653,7 @@ func TestReadyReconciler_Tick(t *testing.T) {
 				return nil, errListAwaitingMedia
 			},
 		}
-		reconciler := NewReadyReconciler(s, &mockEventPublisher{}, adapters.NewAdapterRegistry(nil), &mockTokenRefresher{}, logger)
+		reconciler := NewReadyReconciler(s, &mockOutboxWriter{}, adapters.NewAdapterRegistry(nil), &mockTokenRefresher{}, logger)
 		err := reconciler.tick(context.Background())
 		require.ErrorIs(t, err, errListAwaitingMedia)
 	})

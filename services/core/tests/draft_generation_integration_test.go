@@ -17,6 +17,7 @@ import (
 	"meerkat/services/core/internal/ai/socialposts"
 	githubprocessor "meerkat/services/core/internal/github/processor"
 	"meerkat/services/core/internal/infra/store"
+	"meerkat/services/core/internal/outbox"
 	postsprocessor "meerkat/services/core/internal/posts/processor"
 
 	"github.com/google/uuid"
@@ -136,8 +137,8 @@ func TestDraftGeneration_PathA(t *testing.T) {
 			fakeS3Head := &fakeS3Head{}
 
 			// Create a real posts processor (not mocked) for the integration test
-			eventPublisher := &fakeEventPublisher{}
-			postsProc := postsprocessor.New(c.Store, eventPublisher, logger)
+			writer := outbox.NewWriter(c.Store, logger)
+			postsProc := postsprocessor.New(c.Store, writer, logger)
 
 			// Construct the DraftGenerator
 			draftGen := githubprocessor.NewDraftGenerator(
@@ -201,11 +202,4 @@ func (f *fakeS3Head) HeadObject(ctx context.Context, key string) (int64, string,
 		contentType = "video/mp4"
 	}
 	return 1024, contentType, nil
-}
-
-// fakeEventPublisher implements the EventPublisher interface
-type fakeEventPublisher struct{}
-
-func (f *fakeEventPublisher) Publish(ctx context.Context, topic string, key string, value interface{}) error {
-	return nil
 }

@@ -12,6 +12,7 @@ package processor
 import (
 	context "context"
 	io "io"
+	db "meerkat/platform/db"
 	store "meerkat/services/core/internal/infra/store"
 	processor "meerkat/services/core/internal/posts/processor"
 	reflect "reflect"
@@ -42,6 +43,22 @@ func NewMockDraftStore(ctrl *gomock.Controller) *MockDraftStore {
 // EXPECT returns an object that allows the caller to indicate expected use.
 func (m *MockDraftStore) EXPECT() *MockDraftStoreMockRecorder {
 	return m.recorder
+}
+
+// BeginTx mocks base method.
+func (m *MockDraftStore) BeginTx(ctx context.Context) (context.Context, *db.Tx, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "BeginTx", ctx)
+	ret0, _ := ret[0].(context.Context)
+	ret1, _ := ret[1].(*db.Tx)
+	ret2, _ := ret[2].(error)
+	return ret0, ret1, ret2
+}
+
+// BeginTx indicates an expected call of BeginTx.
+func (mr *MockDraftStoreMockRecorder) BeginTx(ctx any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "BeginTx", reflect.TypeOf((*MockDraftStore)(nil).BeginTx), ctx)
 }
 
 // CreateMedia mocks base method.
@@ -179,11 +196,12 @@ func (mr *MockDraftStoreMockRecorder) SetPostCaptureMediaIDs(ctx, postID, ids an
 }
 
 // UpdateGitHubCommitPostID mocks base method.
-func (m *MockDraftStore) UpdateGitHubCommitPostID(ctx context.Context, commitID, postID uuid.UUID) error {
+func (m *MockDraftStore) UpdateGitHubCommitPostID(ctx context.Context, commitID, postID uuid.UUID) (bool, error) {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "UpdateGitHubCommitPostID", ctx, commitID, postID)
-	ret0, _ := ret[0].(error)
-	return ret0
+	ret0, _ := ret[0].(bool)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
 }
 
 // UpdateGitHubCommitPostID indicates an expected call of UpdateGitHubCommitPostID.
@@ -207,11 +225,12 @@ func (mr *MockDraftStoreMockRecorder) UpdateShowcaseJobFailed(ctx, jobID, errMsg
 }
 
 // UpdateShowcaseJobPostID mocks base method.
-func (m *MockDraftStore) UpdateShowcaseJobPostID(ctx context.Context, jobID, postID uuid.UUID) error {
+func (m *MockDraftStore) UpdateShowcaseJobPostID(ctx context.Context, jobID, postID uuid.UUID) (bool, error) {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "UpdateShowcaseJobPostID", ctx, jobID, postID)
-	ret0, _ := ret[0].(error)
-	return ret0
+	ret0, _ := ret[0].(bool)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
 }
 
 // UpdateShowcaseJobPostID indicates an expected call of UpdateShowcaseJobPostID.
@@ -242,6 +261,20 @@ func NewMockPostsDrafter(ctrl *gomock.Controller) *MockPostsDrafter {
 // EXPECT returns an object that allows the caller to indicate expected use.
 func (m *MockPostsDrafter) EXPECT() *MockPostsDrafterMockRecorder {
 	return m.recorder
+}
+
+// GenerateTitle mocks base method.
+func (m *MockPostsDrafter) GenerateTitle(ctx context.Context, content string) string {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "GenerateTitle", ctx, content)
+	ret0, _ := ret[0].(string)
+	return ret0
+}
+
+// GenerateTitle indicates an expected call of GenerateTitle.
+func (mr *MockPostsDrafterMockRecorder) GenerateTitle(ctx, content any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GenerateTitle", reflect.TypeOf((*MockPostsDrafter)(nil).GenerateTitle), ctx, content)
 }
 
 // SaveDraft mocks base method.

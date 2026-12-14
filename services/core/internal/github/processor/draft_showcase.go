@@ -53,7 +53,7 @@ func (g *DraftGenerator) GenerateDraftFromShowcaseJob(ctx context.Context, jobID
 	job, err := g.store.GetShowcaseJobForDraft(ctx, jobID)
 	if err != nil {
 		g.logger.Error(ctx, "failed to load showcase job for draft generation", err)
-		return ErrDraftGenerationFailed
+		return markTransient(ErrDraftGenerationFailed, err)
 	}
 
 	if job.PostID != nil {
@@ -246,8 +246,20 @@ func (g *DraftGenerator) GenerateDraftFromShowcaseJob(ctx context.Context, jobID
 	}
 
 	platforms := assemblePlatformDrafts(result.Platforms, targets, mediaIDs)
-	post, err := g.posts.SaveDraft(ctx, postsProc.SaveDraftParams{
+
+	// The title is an AI call, so it runs before the transaction opens.
+	title := g.posts.GenerateTitle(ctx, result.BaseContent)
+
+	txCtx, tx, err := g.store.BeginTx(ctx)
+	if err != nil {
+		g.logger.Error(ctx, "failed to begin showcase draft transaction", err)
+		return g.failShowcaseJob(ctx, jobID, err)
+	}
+	defer tx.Rollback()
+
+	post, err := g.posts.SaveDraft(txCtx, postsProc.SaveDraftParams{
 		AccountID:   job.AccountID,
+		Title:       &title,
 		Content:     result.BaseContent,
 		ContentType: contentType,
 		MediaIDs:    store.UUIDArray(mediaIDs),
@@ -258,13 +270,27 @@ func (g *DraftGenerator) GenerateDraftFromShowcaseJob(ctx context.Context, jobID
 	})
 	if err != nil {
 		g.logger.Error(ctx, "failed to save draft from showcase job", err)
+		_ = tx.Rollback() // the failure is recorded after the rollback, on the plain context
 		return g.failShowcaseJob(ctx, jobID, err)
 	}
 
-	if err := g.store.UpdateShowcaseJobPostID(ctx, jobID, post.ID); err != nil {
-		// Draft is already persisted — log but don't surface as a hard
-		// failure, the post is visible to the user either way.
+	linked, err := g.store.UpdateShowcaseJobPostID(txCtx, jobID, post.ID)
+	if err != nil {
 		g.logger.Error(ctx, "failed to link showcase job to drafted post", err)
+		_ = tx.Rollback()
+		return g.failShowcaseJob(ctx, jobID, err)
+	}
+	if !linked {
+		if rbErr := tx.Rollback(); rbErr != nil {
+			g.logger.Error(ctx, "failed to roll back showcase draft transaction", rbErr)
+		}
+		g.logger.Info(ctx, "showcase job already linked to a post; rolled back second draft")
+		return ErrDraftGuardTripped
+	}
+
+	if err := tx.Commit(); err != nil {
+		g.logger.Error(ctx, "failed to commit showcase draft transaction", err)
+		return g.failShowcaseJob(ctx, jobID, err)
 	}
 
 	return nil

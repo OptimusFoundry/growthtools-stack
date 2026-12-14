@@ -11,6 +11,7 @@ package processor
 
 import (
 	context "context"
+	db "meerkat/platform/db"
 	store "meerkat/services/core/internal/infra/store"
 	reflect "reflect"
 
@@ -40,6 +41,22 @@ func NewMockBlogDraftStore(ctrl *gomock.Controller) *MockBlogDraftStore {
 // EXPECT returns an object that allows the caller to indicate expected use.
 func (m *MockBlogDraftStore) EXPECT() *MockBlogDraftStoreMockRecorder {
 	return m.recorder
+}
+
+// BeginTx mocks base method.
+func (m *MockBlogDraftStore) BeginTx(ctx context.Context) (context.Context, *db.Tx, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "BeginTx", ctx)
+	ret0, _ := ret[0].(context.Context)
+	ret1, _ := ret[1].(*db.Tx)
+	ret2, _ := ret[2].(error)
+	return ret0, ret1, ret2
+}
+
+// BeginTx indicates an expected call of BeginTx.
+func (mr *MockBlogDraftStoreMockRecorder) BeginTx(ctx any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "BeginTx", reflect.TypeOf((*MockBlogDraftStore)(nil).BeginTx), ctx)
 }
 
 // CreateBlogPost mocks base method.
@@ -88,11 +105,12 @@ func (mr *MockBlogDraftStoreMockRecorder) GetGitHubCommitForBlog(ctx, commitID a
 }
 
 // UpdateGitHubCommitBlogPostID mocks base method.
-func (m *MockBlogDraftStore) UpdateGitHubCommitBlogPostID(ctx context.Context, commitID, blogPostID uuid.UUID) error {
+func (m *MockBlogDraftStore) UpdateGitHubCommitBlogPostID(ctx context.Context, commitID, blogPostID uuid.UUID) (bool, error) {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "UpdateGitHubCommitBlogPostID", ctx, commitID, blogPostID)
-	ret0, _ := ret[0].(error)
-	return ret0
+	ret0, _ := ret[0].(bool)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
 }
 
 // UpdateGitHubCommitBlogPostID indicates an expected call of UpdateGitHubCommitBlogPostID.

@@ -258,58 +258,88 @@ func TestStore_UpdateShowcaseJobPostID(t *testing.T) {
 	s := SetupTestStore(t)
 	ctx := context.Background()
 
+	createJobAndPosts := func(t *testing.T) (uuid.UUID, uuid.UUID, []uuid.UUID) {
+		t.Helper()
+		accountID := createTestAccount(t, s)
+		created, err := s.CreateShowcaseJob(ctx, CreateShowcaseJobParams{
+			AccountID:     accountID,
+			Brief:         "brief",
+			ComponentName: "Comp",
+			StoryIDs:      []string{"comp--default"},
+		})
+		require.NoError(t, err)
+		postIDs := make([]uuid.UUID, 0, 2)
+		for i := 0; i < 2; i++ {
+			post, err := s.CreatePost(ctx, CreatePostParams{
+				AccountID:   accountID,
+				Content:     "showcase post",
+				ContentType: ContentTypeText,
+				Status:      PostStatusDraft,
+				Source:      PostSourceManual,
+			})
+			require.NoError(t, err)
+			postIDs = append(postIDs, post.ID)
+		}
+		return accountID, created.ID, postIDs
+	}
+
 	tests := []struct {
-		name    string
-		setup   func(t *testing.T) (uuid.UUID, uuid.UUID) // jobID, postID
-		wantErr error
+		name string
+		// setup returns the job ID and the IDs of the posts to link in order.
+		setup      func(t *testing.T) (uuid.UUID, []uuid.UUID)
+		wantLinked []bool
+		wantKept   int // index of the post the job keeps, or -1 for none
 	}{
 		{
-			name: "happy path links job to post and transitions to done",
-			setup: func(t *testing.T) (uuid.UUID, uuid.UUID) {
+			name: "first link succeeds, job is done, and a second link is refused",
+			setup: func(t *testing.T) (uuid.UUID, []uuid.UUID) {
 				t.Helper()
-				accountID := createTestAccount(t, s)
-				created, err := s.CreateShowcaseJob(ctx, CreateShowcaseJobParams{
-					AccountID:     accountID,
-					Brief:         "brief",
-					ComponentName: "Comp",
-					StoryIDs:      []string{"comp--default"},
-				})
-				require.NoError(t, err)
-				post, err := s.CreatePost(ctx, CreatePostParams{
-					AccountID:   accountID,
-					Content:     "showcase post",
-					ContentType: ContentTypeText,
-					Status:      PostStatusDraft,
-					Source:      PostSourceManual,
-				})
-				require.NoError(t, err)
-				return created.ID, post.ID
+				_, jobID, postIDs := createJobAndPosts(t)
+				return jobID, postIDs
 			},
+			wantLinked: []bool{true, false},
+			wantKept:   0,
 		},
 		{
-			name: "not found for unknown job id",
-			setup: func(t *testing.T) (uuid.UUID, uuid.UUID) {
+			name: "unknown job reports not linked without an error",
+			setup: func(t *testing.T) (uuid.UUID, []uuid.UUID) {
 				t.Helper()
-				return uuid.New(), uuid.New()
+				return uuid.New(), []uuid.UUID{uuid.New()}
 			},
-			wantErr: ErrNotFound,
+			wantLinked: []bool{false},
+			wantKept:   -1,
+		},
+		{
+			name: "deleted job reports not linked without an error",
+			setup: func(t *testing.T) (uuid.UUID, []uuid.UUID) {
+				t.Helper()
+				_, jobID, postIDs := createJobAndPosts(t)
+				_, err := s.GetDB().ExecContext(ctx,
+					`UPDATE showcase_jobs SET deleted_at = CURRENT_TIMESTAMP WHERE id = $1`, jobID)
+				require.NoError(t, err)
+				return jobID, postIDs[:1]
+			},
+			wantLinked: []bool{false},
+			wantKept:   -1,
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			jobID, postID := tt.setup(t)
-			err := s.UpdateShowcaseJobPostID(ctx, jobID, postID)
-			if tt.wantErr != nil {
-				require.ErrorIs(t, err, tt.wantErr)
+			jobID, postIDs := tt.setup(t)
+			for i, postID := range postIDs {
+				linked, err := s.UpdateShowcaseJobPostID(ctx, jobID, postID)
+				require.NoError(t, err)
+				assert.Equal(t, tt.wantLinked[i], linked, "link %d", i)
+			}
+			if tt.wantKept < 0 {
 				return
 			}
-			require.NoError(t, err)
 			got, err := s.GetShowcaseJobForDraft(ctx, jobID)
 			require.NoError(t, err)
 			require.NotNil(t, got.PostID)
-			assert.Equal(t, postID, *got.PostID)
+			assert.Equal(t, postIDs[tt.wantKept], *got.PostID)
 			assert.Equal(t, "done", got.Status)
 		})
 	}
