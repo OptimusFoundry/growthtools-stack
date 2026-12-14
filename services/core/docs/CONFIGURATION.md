@@ -72,7 +72,14 @@ go build ./...               # Verify all packages compile
 go test -race -short ./...   # Fast check before pushing
 ```
 
-The image holds `api`, `workers` and `dev` in `./bin/`. Its default command is `./bin/dev`, because production has one task that runs both roles.
+The image holds `api`, `workers` and `dev` in `./bin/`. Its default command is `./bin/api`. Production runs two ECS services from the same image:
+
+| ECS service | Command | Log group |
+|---|---|---|
+| `api_service` | `./bin/api` | `api-logs` |
+| `meerkat-workers` | `./bin/workers` | `/meerkat/workers` |
+
+Terraform in the `infra` repo sets the command of each service. The workflow `meerkat-server.yml` deploys both services after the migrations. The database migrator also logs to `api-logs`, with the stream prefix `migrator`.
 
 ## Docker & Docker Compose
 

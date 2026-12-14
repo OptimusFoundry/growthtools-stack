@@ -47,6 +47,6 @@ WORKDIR /root/
 
 COPY --from=builder /app/bin/ ./bin/
 
-# Production has one task, so the default command runs both roles until the
-# deploy runs two services.
-CMD ["./bin/dev"]
+# Each ECS service sets its own command. A task with no command runs only the
+# API, so it does not start a second set of background work.
+CMD ["./bin/api"]
