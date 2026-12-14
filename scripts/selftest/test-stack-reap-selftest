@@ -1,0 +1,138 @@
+#!/usr/bin/env python3
+"""Selftest for scripts/env/test-stack-reap (stdlib unittest).
+
+Runs the real script with a fake `docker` first on PATH. The fake reads its containers from a JSON
+file and logs every `rm`, so no case touches a real Docker daemon.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from datetime import datetime, timedelta, timezone
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+REAP = os.path.join(ROOT, "scripts", "env", "test-stack-reap")
+
+FAKE_DOCKER = r'''
+import json, os, sys
+state = json.load(open(os.environ["FAKE_DOCKER_STATE"]))
+args = sys.argv[1:]
+cmd = args[0]
+if cmd == "ps":
+    label = args[args.index("--filter") + 1][len("label="):]
+    want = label.split("=", 1)[1] if "=" in label else None
+    project = "com.docker.compose.project"
+    print("\n".join(c["Id"] for c in state if want is None or c["Config"]["Labels"].get(project) == want))
+elif cmd == "inspect":
+    print(json.dumps([c for c in state if c["Id"] in args[1:]]))
+elif cmd == "exec":
+    sessions = next(c for c in state if c["Id"] == args[1]).get("sessions")
+    if sessions is None:
+        sys.exit("psql: connection refused")
+    print(sessions)
+elif cmd == "rm":
+    with open(os.environ["FAKE_DOCKER_LOG"], "a") as log:
+        log.write(" ".join(a for a in args[1:] if not a.startswith("-")) + "\n")
+'''
+
+
+def container(cid: str, project: str, service: str, *, running: bool = True, hours: float = 5,
+              workdir: str = "", sessions=0) -> dict:
+    started = (datetime.now(timezone.utc) - timedelta(hours=hours)).strftime("%Y-%m-%dT%H:%M:%S.123456789Z")
+    return {
+        "Id": cid,
+        "Config": {"Labels": {"com.docker.compose.project": project,
+                              "com.docker.compose.project.config_files": "/x/docker-compose.test.yml",
+                              "com.docker.compose.project.working_dir": workdir,
+                              "com.docker.compose.service": service},
+                   "Env": ["POSTGRES_USER=postgres"]},
+        "State": {"Running": running, "StartedAt": started},
+        "sessions": sessions,
+    }
+
+
+def stack(project: str, **kw) -> list:
+    sessions = kw.pop("sessions", 0)
+    return [container(f"{project}-db", project, "db", sessions=sessions, **kw),
+            container(f"{project}-kafka", project, "kafka", **kw)]
+
+
+class TestReap(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="reap-selftest-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.bin = os.path.join(self.tmp, "bin")
+        os.makedirs(self.bin)
+        fake = os.path.join(self.bin, "docker")
+        with open(fake, "w", encoding="utf-8") as f:
+            f.write(f"#!{sys.executable}\n{FAKE_DOCKER}")
+        os.chmod(fake, 0o755)
+        self.state = os.path.join(self.tmp, "state.json")
+        self.log = os.path.join(self.tmp, "rm.log")
+
+    def reap(self, containers: list, *args: str, path: str | None = None):
+        with open(self.state, "w", encoding="utf-8") as f:
+            json.dump(containers, f)
+        env = dict(os.environ, FAKE_DOCKER_STATE=self.state, FAKE_DOCKER_LOG=self.log, GATE_STALE_HOURS="2",
+                   PATH=path if path is not None else self.bin + os.pathsep + os.environ.get("PATH", ""))
+        p = subprocess.run([sys.executable, REAP, *args], capture_output=True, text=True, env=env, timeout=60)
+        removed = []
+        if os.path.exists(self.log):
+            with open(self.log, encoding="utf-8") as f:
+                removed = f.read().split()
+        return p.returncode, p.stderr, removed
+
+    def test_old_stack_with_an_open_session_stays_up(self):
+        code, err, removed = self.reap(stack("busy", sessions=2))
+        self.assertEqual(code, 0, err)
+        self.assertEqual(removed, [])
+        self.assertIn("keeping busy — up 5.0h, but in use: 2 open database session(s)", err)
+
+    def test_old_idle_stack_is_removed(self):
+        code, err, removed = self.reap(stack("idle", sessions=0))
+        self.assertEqual(code, 0, err)
+        self.assertEqual(removed, ["idle-db", "idle-kafka"])
+
+    def test_unreadable_sessions_count_as_in_use(self):
+        code, err, removed = self.reap(stack("unknown", sessions=None))
+        self.assertEqual(code, 0, err)
+        self.assertEqual(removed, [])
+        self.assertIn("could not be read", err)
+
+    def test_gone_worktree_with_an_open_session_stays_up(self):
+        gone = os.path.join(self.tmp, "deleted-worktree")
+        _, err, removed = self.reap(stack("orphan", hours=0.1, workdir=gone, sessions=1))
+        self.assertEqual(removed, [])
+        self.assertIn("in use: 1 open database session(s)", err)
+
+    def test_stopped_stack_is_removed_without_a_session_check(self):
+        _, _, removed = self.reap(stack("stopped", running=False, sessions=None))
+        self.assertEqual(removed, ["stopped-db", "stopped-kafka"])
+
+    def test_fresh_stack_and_kept_project_are_left_alone(self):
+        _, _, removed = self.reap(stack("fresh", hours=0.5) + stack("own"), "--keep", "own")
+        self.assertEqual(removed, [])
+
+    def test_mixed_machine_removes_only_the_idle_stack(self):
+        _, _, removed = self.reap(stack("busy", sessions=3) + stack("idle"))
+        self.assertEqual(removed, ["idle-db", "idle-kafka"])
+
+    def test_dry_run_removes_nothing(self):
+        _, err, removed = self.reap(stack("idle"), "--dry-run")
+        self.assertEqual(removed, [])
+        self.assertIn("would remove idle", err)
+
+    def test_missing_docker_skips_and_exits_zero(self):
+        code, err, removed = self.reap([], path=self.tmp)
+        self.assertEqual((code, removed), (0, []))
+        self.assertIn("skipped", err)
+
+
+if __name__ == "__main__":
+    unittest.main()

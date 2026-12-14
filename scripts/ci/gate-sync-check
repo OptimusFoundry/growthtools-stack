@@ -1,0 +1,308 @@
+#!/usr/bin/env python3
+"""Fail if the gate steps in .harness/gate.json have drifted from the CI workflows they copy.
+
+scripts/gate exists so agents stop rebuilding the gate from memory. That holds only while its
+steps match what CI runs; otherwise the local gate under-tests, and green means less than it says.
+
+Each scope in gate.json names the workflow it copies ("workflow"). This compares the scope's steps
+with that workflow's `run:` lines, in both directions. Multi-line `run: |` blocks are read line by
+line: an earlier version skipped them, and CI's store and integration tests went unmodelled. A
+gate step CI does not run is drift, unless gate.json lists its label in "local_only".
+
+gate.json's "sync" block holds the product's rules: "setup" (a regex for CI lines that are setup,
+not checks), "checks" (a regex for the CI lines the gate models; default: every non-setup line) and
+"rewrite" ([pattern, replacement] pairs that make CI and gate commands comparable).
+
+A scope may set "serial": true (a boolean) to keep scripts/gate from running its steps in
+parallel. Step order is not part of the comparison, so "serial" changes nothing here; a value that
+is not a boolean is drift. scripts/gate --changed and --integ narrow the steps only at run time.
+gate.json keeps CI's `./...` steps, so they need no parity rule.
+
+    scripts/ci/gate-sync-check             # check the repo
+    scripts/ci/gate-sync-check --selftest  # prove the parser on fixtures
+
+Exit 0 in sync, 1 drifted (or a selftest case failed), 2 when gate.json is missing.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+CONFIG = os.path.join(".harness", "gate.json")
+DEFAULT_SETUP = r"^(npm (install|ci)\b|npx playwright install\b|docker\b|set [-+]a\b|\.\s|source\s)"
+
+
+def run_lines(text: str) -> list[str]:
+    """Every shell line of every `run:` step, single-line or block scalar."""
+    lines = text.splitlines()
+    out = []
+    i = 0
+    while i < len(lines):
+        m = re.match(r"^(\s*)(?:-\s+)?run:\s*(.*)$", lines[i])
+        i += 1
+        if not m:
+            continue
+        indent, value = len(m.group(1)), m.group(2).strip()
+        if not value:
+            continue  # a `defaults: run:` mapping, not a step
+        if value[0] not in "|>":
+            out.append(value)
+            continue
+        while i < len(lines):
+            line = lines[i]
+            if line.strip() and len(line) - len(line.lstrip()) <= indent:
+                break
+            out.append(line.strip())
+            i += 1
+    return [l for l in out if l and not l.startswith("#")]
+
+
+def normaliser(config: dict):
+    rules = [(re.compile(p), r) for p, r in config.get("sync", {}).get("rewrite", [])]
+
+    def normalise(cmd: str) -> str:
+        # A step run from a subfolder reaches repo scripts through ../; compare from the root.
+        cmd = re.sub(r"^((?:python3 )?)(?:\.\./)+(?=scripts/)", r"\1", " ".join(cmd.split()))
+        for pattern, repl in rules:
+            cmd = pattern.sub(repl, cmd)
+        return cmd
+    return normalise
+
+
+def ci_commands(text: str, config: dict) -> set[str]:
+    sync = config.get("sync", {})
+    setup = re.compile(sync.get("setup", DEFAULT_SETUP))
+    checks = re.compile(sync["checks"]) if sync.get("checks") else None
+    normalise = normaliser(config)
+    out = set()
+    for cmd in run_lines(text):
+        cmd = normalise(cmd)
+        if setup.match(cmd):
+            continue
+        if checks is None or checks.match(cmd):
+            out.add(cmd)
+    return out
+
+
+def compare(config: dict, workflows: dict[str, str]) -> tuple[bool, list[str]]:
+    normalise = normaliser(config)
+    allowed = set(config.get("local_only", []))
+    by_workflow: dict[str, list[str]] = {}
+    known = set()
+    for name, scope in config["scopes"].items():
+        known.update(f"{name}:{step['name']}" for step in scope["steps"])
+        if scope.get("workflow"):
+            by_workflow.setdefault(scope["workflow"], []).append(name)
+    drift, report = False, []
+    for label in sorted(allowed - known):
+        report.append(f"  DRIFT  local_only names {label}, which is not a gate step")
+        drift = True
+    for name, scope in config["scopes"].items():
+        if not scope.get("workflow"):
+            report.append(f"  DRIFT  scope {name} names no workflow")
+            drift = True
+        if "serial" in scope and not isinstance(scope["serial"], bool):
+            report.append(f"  DRIFT  scope {name} sets serial to {scope['serial']!r}; use true or false")
+            drift = True
+    for wf, scopes in by_workflow.items():
+        if wf not in workflows:
+            report.append(f"  DRIFT  {wf} is missing")
+            drift = True
+            continue
+        ci = ci_commands(workflows[wf], config)
+        mine = {normalise(" ".join(step["run"])): f"{s}:{step['name']}"
+                for s in scopes for step in config["scopes"][s]["steps"]}
+        report.append(f"{' + '.join(scopes)}: gate has {len(mine)}, {wf} has {len(ci)}")
+        for c in sorted(ci - set(mine)):
+            report.append(f"  DRIFT  in CI but not in the gate: {c}")
+            drift = True
+        for c in sorted(set(mine) - ci):
+            if mine[c] in allowed:
+                report.append(f"  NOTE   local-only by design ({mine[c]} in local_only): {c}")
+            else:
+                # An unmarked extra is either drift or an unrecorded decision; both need a person.
+                report.append(f"  DRIFT  in the gate but not in {wf}, and not in local_only: {c}")
+                drift = True
+    return drift, report
+
+
+def read(path: str) -> str | None:
+    try:
+        with open(os.path.join(ROOT, path), encoding="utf-8") as f:
+            return f.read()
+    except OSError:
+        return None
+
+
+WF = ".github/workflows/server.yml"
+SHARD = "scripts/ci/test-shard"
+FIXTURE_SYNC = {
+    "setup": r"^(go mod download|go test -c\b|go run \./tests/cmd/stubs|docker\b|set [-+]a\b|\.\s)",
+    "checks": r"^(go|npm|npx|scripts/ci/|python3 scripts/ci/)",
+    "rewrite": [
+        [r"\$\((?:\.\./)*scripts/ci/test-shard (?!--)[^()]*\)", "./..."],
+        [r"^scripts/ci/test-shard (--(?:integration|runner)-exec) (?:\$\{\{[^}]*\}\}|\d+) \d+ -- (.+)$",
+         r"scripts/ci/test-shard \1 -- \2"],
+    ],
+}
+FIXTURE_CI = """jobs:
+  unit:
+    steps:
+      - name: Install
+        run: go mod download
+      - name: Unit
+        run: go test -race -short ./...
+  integ:
+    steps:
+      - name: Stack
+        run: |
+          docker compose -f docker-compose.test.yml up -d --wait db
+          docker compose -f docker-compose.test.yml up migrate
+      - name: Store tests
+        run: |
+          set -a; . ./env.test; set +a
+          go test -race ./internal/store/...
+      - name: Logs
+        if: failure()
+        run: docker compose logs || true
+"""
+
+
+def fixture(*extra_steps, store=True, local_only=()) -> dict:
+    scopes = {"backend": {"workflow": WF, "steps": [
+        {"name": "test", "run": ["go", "test", "-race", "-short", "./..."], "dir": "server"},
+        *[{"name": n, "run": r, "dir": "server"} for n, r in extra_steps]]}}
+    if store:
+        scopes["backend-db"] = {"workflow": WF, "full_of": "backend", "steps": [
+            {"name": "store", "run": ["go", "test", "-race", "./internal/store/..."], "dir": "server"}]}
+    return {"scopes": scopes, "sync": FIXTURE_SYNC, "local_only": list(local_only)}
+
+
+def selftest() -> int:
+    failures = 0
+
+    def check(name, ok, detail=""):
+        nonlocal failures
+        failures += not ok
+        print(f"{'ok  ' if ok else 'FAIL'} {name}" + ("" if ok else f"\n     {detail}"))
+
+    cmds = ci_commands(FIXTURE_CI, fixture())
+    check("block-scalar run lines are read", "go test -race ./internal/store/..." in cmds, cmds)
+    check("setup lines (docker, set -a, go mod download) are ignored",
+          cmds == {"go test -race -short ./...", "go test -race ./internal/store/..."}, cmds)
+    check("without a checks regex, every non-setup line counts",
+          "docker compose logs || true" not in ci_commands(FIXTURE_CI, {"scopes": {}})
+          and "go mod download" in ci_commands(FIXTURE_CI, {"scopes": {}}))
+    sharded = FIXTURE_CI.replace("go test -race -short ./...",
+                                 f"go test -race -short $(../../{SHARD} ${{{{ matrix.shard }}}} 4)")
+    check("a rewrite turns a sharded unit step into the gate's ./... step",
+          "go test -race -short ./..." in ci_commands(sharded, fixture()))
+    drift, report = compare(fixture(), {WF: sharded})
+    check("sharded CI matches the single-run gate", not drift, report)
+    drift, report = compare(fixture(), {WF: sharded.replace("-short", "")})
+    check("a sharded step that drops a flag still drifts", drift, report)
+    integ = ("integration", [f"../../{SHARD}", "--integration-exec", "0", "1", "--", "-race", "-tags=integration", "-p", "1"])
+    exec_line = f"../../{SHARD} --integration-exec ${{{{ matrix.shard }}}} 3 -- -race -tags=integration -p 1"
+    integ_ci = sharded + f"""      - name: Integration
+        run: {exec_line}
+"""
+    check("the exec rewrite drops the shard numbers",
+          f"{SHARD} --integration-exec -- -race -tags=integration -p 1" in ci_commands(integ_ci, fixture()))
+    drift, report = compare(fixture(integ), {WF: integ_ci})
+    check("a sharded exec step matches the gate's one-shard exec step", not drift, report)
+    runner_ci = integ_ci + f"""      - name: Runner
+        run: ../../{SHARD} --runner-exec ${{{{ matrix.shard }}}} 3 -- -race -tags=integration -p 1
+"""
+    drift, report = compare(fixture(integ), {WF: runner_ci})
+    check("a CI step the gate lacks drifts", drift and any("--runner-exec" in l for l in report), report)
+    runner = ("runner", [f"../../{SHARD}", "--runner-exec", "0", "1", "--", "-race", "-tags=integration", "-p", "1"])
+    drift, report = compare(fixture(integ, runner), {WF: runner_ci})
+    check("two exec modes each match their own gate step", not drift, report)
+    drift, report = compare(fixture(integ, runner), {WF: runner_ci.replace("--runner-exec", "--integration-exec")})
+    check("the exec modes are not interchangeable", drift, report)
+    drift, report = compare(fixture(integ), {WF: integ_ci.replace(" -p 1", "")})
+    check("a CI line without a flag the gate has drifts", drift, report)
+    drift, report = compare(fixture(integ), {WF: sharded + """      - name: Integration
+        run: go test -race -tags=integration -p 1 -run TestOnlyThis ./tests/...
+"""})
+    check("a hand-written -run is not rewritten away", drift, report)
+    drift, report = compare(fixture(integ), {WF: integ_ci.replace("      - name: Integration", """      - name: Stubs
+        run: go run ./tests/cmd/stubs /tmp/stubs
+      - name: Compile
+        run: go test -c -race -tags=integration -o "$RUNNER_TEMP/bin/" ./tests/...
+      - name: Integration""")})
+    check("setup lines from the product's setup regex are ignored", not drift, report)
+    drift, report = compare(fixture(store=False), {WF: FIXTURE_CI})
+    check("a gate missing CI's multi-line store step drifts",
+          drift and any("DRIFT" in l and "internal/store" in l for l in report), report)
+    drift, report = compare(fixture(), {WF: FIXTURE_CI})
+    check("two scopes together match one workflow", not drift, report)
+    lint = ("lint", ["go", "run", "lint"])
+    drift, report = compare(fixture(lint), {WF: FIXTURE_CI})
+    check("an unmarked local-only step drifts", drift and any("not in local_only" in l for l in report), report)
+    drift, report = compare(fixture(lint, local_only=["backend:lint"]), {WF: FIXTURE_CI})
+    check("a local_only step is a NOTE, not drift",
+          not drift and any("NOTE" in l and "backend:lint" in l for l in report), report)
+    drift, report = compare(fixture(local_only=["backend:nope"]), {WF: FIXTURE_CI})
+    check("local_only naming a missing step drifts", drift and any("backend:nope" in l for l in report), report)
+    script_ci = FIXTURE_CI + """      - name: Boundary
+        run: ../../scripts/ci/boundary
+      - name: Lint
+        run: python3 ../../scripts/ci/test-lint
+"""
+    scripts = (("boundary", ["../../scripts/ci/boundary"]), ("test-lint", ["python3", "../../scripts/ci/test-lint"]))
+    drift, report = compare(fixture(*scripts), {WF: script_ci})
+    check("repo scripts run from a subfolder match, with or without python3", not drift, report)
+    drift, report = compare(fixture(), {WF: script_ci})
+    check("a CI script step the gate lacks drifts",
+          drift and any("DRIFT  in CI but not in the gate: scripts/ci/boundary" in l for l in report), report)
+    drift, report = compare(fixture(), {})
+    check("a missing workflow drifts", drift and any(f"{WF} is missing" in l for l in report), report)
+    no_wf = fixture()
+    del no_wf["scopes"]["backend"]["workflow"]
+    drift, report = compare(no_wf, {WF: FIXTURE_CI})
+    check("a scope without a workflow drifts", drift and any("names no workflow" in l for l in report), report)
+    serial = fixture()
+    serial["scopes"]["backend"]["serial"] = True
+    drift, report = compare(serial, {WF: FIXTURE_CI})
+    check('"serial": true does not change the comparison', not drift, report)
+    serial["scopes"]["backend"]["serial"] = "yes"
+    drift, report = compare(serial, {WF: FIXTURE_CI})
+    check("a serial value that is not a boolean drifts", drift and any("serial" in l for l in report), report)
+    print(f"\n{failures} failure(s)")
+    return 1 if failures else 0
+
+
+def main(argv) -> int:
+    if argv == ["--selftest"]:
+        return selftest()
+    if argv:
+        print("usage: scripts/ci/gate-sync-check [--selftest]", file=sys.stderr)
+        return 2
+    raw = read(CONFIG)
+    if raw is None:
+        print(f"gate-sync-check: {CONFIG} not found", file=sys.stderr)
+        return 2
+    try:
+        config = json.loads(raw)
+    except ValueError as exc:
+        print(f"gate-sync-check: {CONFIG} is not valid JSON: {exc}", file=sys.stderr)
+        return 2
+    workflows = {s["workflow"]: read(s["workflow"]) for s in config.get("scopes", {}).values() if s.get("workflow")}
+    drift, report = compare(config, {wf: text for wf, text in workflows.items() if text is not None})
+    print("\n".join(report))
+    if drift:
+        print("\ngate-sync-check: FAILED — the gate no longer matches CI.")
+        print(f"  Add the missing step to {CONFIG}, remove it from CI, or, for a deliberately")
+        print("  local-only step, add its label to local_only.")
+        return 1
+    print("\ngate-sync-check: in sync.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -1,0 +1,193 @@
+#!/usr/bin/env python3
+"""Record a content-fingerprinted QA review stamp for the current branch's product changes.
+
+    scripts/review-stamp [--base REF] --reviewers code-reviewer,test-auditor [--verdict PASS|APPROVE|'PASS (APPROVE)']
+    scripts/review-stamp --range START..END --reviewers code-reviewer,test-auditor
+    scripts/review-stamp --uncovered [--base REF]
+
+Verifies that the verdict is PASS, APPROVE or PASS (APPROVE) (stored as APPROVE), that both required reviewers (code-reviewer and test-auditor)
+are present, that no product file has uncommitted changes, and that product files changed on the
+branch. It then writes a `qa` stamp into the shared ship stamp directory, so `scripts/ship` can verify
+it from any checkout or worktree. Stdlib only.
+
+--range records that the reviewers approved the committed diff START..END, for example one slice's
+commit while later slices still build. It needs no clean tree. --uncovered lists the product commits
+that no range stamp covers and prints the range to review next; it exits 0 when nothing is left and 3 when
+commits remain.
+scripts/ship accepts either a whole-branch stamp or range stamps that cover every product commit.
+
+The diff base is `git merge-base HEAD origin/main` (main if origin/main is missing), or --base REF.
+scripts/gate and scripts/ship use the same default. The stamp includes the merge-base commit, so a
+merge of the base into the branch, or a rebase onto it, makes the stamp stop matching. For a PR that targets another branch, pass
+`--base origin/<branch>`, because ship diffs against the PR's base branch.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+
+_LIB_DIR = os.path.join(os.path.dirname(os.path.realpath(__file__)), "lib")
+if _LIB_DIR not in sys.path:
+    sys.path.insert(0, _LIB_DIR)
+import gitutil  # noqa: E402
+import ship_stamp  # noqa: E402
+
+
+
+PASSING_VERDICTS = ("PASS", "APPROVE", "PASS (APPROVE)")  # the last is code-reviewer's literal first line
+
+def parse_reviewers(values: list[str]) -> set[str]:
+    reviewers: set[str] = set()
+    for item in values:
+        for part in item.split(","):
+            name = part.strip()
+            if name:
+                reviewers.add(name)
+    return reviewers
+
+
+def repo_root() -> str | None:
+    roots = gitutil.git_lines(os.getcwd(), "rev-parse", "--show-toplevel")
+    if not roots:
+        print("review-stamp: not inside a git repository", file=sys.stderr)
+        return None
+    return roots[0]
+
+
+def print_uncovered(base: str | None) -> int:
+    root = repo_root()
+    if root is None:
+        return 1
+    try:
+        merge_base, missing = ship_stamp.uncovered_commits(root, "HEAD", base)
+    except ship_stamp.StampError as exc:
+        print(f"review-stamp: {exc}", file=sys.stderr)
+        return 1
+    if not missing:
+        print("review-stamp: every product commit is covered by a review")
+        return 0
+    first = missing[0]
+    parent = gitutil.git_lines(root, "rev-parse", "--verify", "--quiet", f"{first}^")
+    start = parent[0] if parent else merge_base
+    for sha in missing:
+        subject = (gitutil.git_lines(root, "log", "-1", "--format=%s", sha) or [""])[0]
+        print(f"unreviewed {sha[:12]} {subject}")
+    print(f"next range: {start}..HEAD")
+    return 3
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="review-stamp",
+        description="Write a content-fingerprinted QA review stamp for changed product files.",
+    )
+    parser.add_argument(
+        "--base",
+        default=None,
+        help="Base ref for the merge-base diff (default: origin/main, else main); "
+        "use origin/<branch> for a PR that does not target main",
+    )
+    parser.add_argument(
+        "--reviewers",
+        action="append",
+        default=[],
+        help="Comma-separated list of reviewers (must include code-reviewer and test-auditor)",
+    )
+    parser.add_argument(
+        "--verdict",
+        default="APPROVE",
+        help="Review verdict (must be PASS, APPROVE or PASS (APPROVE); stored as APPROVE)",
+    )
+    parser.add_argument("--range", dest="range_", default=None, metavar="START..END",
+                        help="Stamp a reviewed commit range instead of the whole branch")
+    parser.add_argument("--uncovered", action="store_true",
+                        help="List product commits no range stamp covers, and the range to review next")
+    args = parser.parse_args(argv)
+
+    if args.uncovered:
+        return print_uncovered(args.base)
+
+    # The reviewers return PASS (APPROVE) or FAIL (REQUEST CHANGES); accept either passing word and
+    # store APPROVE, which scripts/ship and ship_stamp read.
+    if " ".join(args.verdict.split()).upper() not in PASSING_VERDICTS:
+        print(
+            f"review-stamp: refusing to stamp with verdict {args.verdict!r}; verdict must be PASS, APPROVE or PASS (APPROVE)",
+            file=sys.stderr,
+        )
+        return 1
+    args.verdict = "APPROVE"
+
+    reviewers = parse_reviewers(args.reviewers)
+    missing = sorted(ship_stamp.REQUIRED_REVIEWERS - reviewers)
+    if missing:
+        required = ", ".join(sorted(ship_stamp.REQUIRED_REVIEWERS))
+        print(
+            f"review-stamp: missing required reviewer(s): {', '.join(missing)} (required: {required})",
+            file=sys.stderr,
+        )
+        return 1
+
+    root = repo_root()
+    if root is None:
+        return 1
+
+    if args.range_:
+        start, sep, end = args.range_.partition("..")
+        if not sep or not start or not end or end.startswith("."):
+            print(f"review-stamp: --range takes START..END, got {args.range_!r}", file=sys.stderr)
+            return 1
+        try:
+            path = ship_stamp.write_range_stamp(
+                root, start, end, {"reviewers": sorted(reviewers), "verdict": "APPROVE"})
+        except ship_stamp.StampError as exc:
+            print(f"review-stamp: {exc}", file=sys.stderr)
+            return 1
+        except Exception as exc:  # noqa: BLE001
+            print(f"review-stamp: failed to write range stamp: {exc!r}", file=sys.stderr)
+            return 1
+        print(f"review-stamp: wrote qa range stamp {start}..{end} ({path})")
+        return 0
+
+    base_used = args.base or "origin/main"
+    try:
+        dirty = [p for p in ship_stamp.dirty_paths(root) if ship_stamp.in_scope(p, "product")]
+        if dirty:
+            shown = ", ".join(dirty[:5]) + (f" and {len(dirty) - 5} more" if len(dirty) > 5 else "")
+            print(
+                f"review-stamp: refusing to stamp uncommitted product changes: {shown}; "
+                "commit them (the reviewers must see the committed code), then run review-stamp again",
+                file=sys.stderr,
+            )
+            return 1
+        fps = ship_stamp.fingerprints_working_tree(root, args.base)
+    except ship_stamp.StampError as exc:
+        print(f"review-stamp: {exc} (base {base_used})", file=sys.stderr)
+        return 1
+    except Exception as exc:  # noqa: BLE001 - any stamp failure is a clean refusal, not a traceback
+        print(f"review-stamp: cannot compute the fingerprint against {base_used}: {exc!r}", file=sys.stderr)
+        return 1
+
+    product_fp = fps["product"]
+    if product_fp is None:
+        print("review-stamp: no changed product files to stamp", file=sys.stderr)
+        return 1
+
+    try:
+        stamp_path = ship_stamp.write_stamp(
+            root,
+            "qa",
+            product_fp,
+            {"reviewers": sorted(reviewers), "verdict": "APPROVE"},
+        )
+    except Exception as exc:  # noqa: BLE001
+        print(f"review-stamp: failed to write stamp: {exc}", file=sys.stderr)
+        return 1
+
+    print(f"review-stamp: wrote qa stamp {product_fp[:12]} ({stamp_path})")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

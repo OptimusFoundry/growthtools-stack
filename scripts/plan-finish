@@ -1,0 +1,80 @@
+#!/usr/bin/env python3
+"""Run the finish steps of one plan in order, and stop at the first step that fails.
+
+  plan-finish <slug> [--dry-run] [--out PATH] [--ignore PREFIX]...
+
+The steps, for the fragments under docs/plans/.fragments/<slug>/:
+
+  1. scripts/plan-dag --fragments <slug> --check
+  2. scripts/plan-lint --fragments <slug>
+  3. scripts/plan-assemble <slug> [--dry-run] --out <plan path> [--ignore PREFIX]...
+  4. scripts/plan-lint <plan path>            (skipped with --dry-run, which creates no plan)
+
+It prints one line for each step: `ok`, `FAIL` or `skip`, the step and its exit code. On a failure
+it prints the output of that step and exits with the step number (1 to 4). Exit 0 means that every
+step passed; the last line is then `PLAN <plan path>`. Stdlib only.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime
+import subprocess
+import sys
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+SCRIPTS = Path(__file__).resolve().parent
+
+
+def step(number: int, name: str, argv: list[str]) -> int:
+    proc = subprocess.run([sys.executable, *argv], capture_output=True, text=True)
+    out = (proc.stdout + proc.stderr).rstrip()
+    if proc.returncode != 0:
+        print(f"FAIL {number}. {name} (exit {proc.returncode})")
+        print(out)
+        return number
+    print(f"ok   {number}. {name}")
+    warnings = [ln for ln in out.splitlines() if ln.lstrip().upper().startswith("WARN")]
+    for line in warnings:
+        print(f"     {line.strip()}")
+    return 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Run plan-dag, plan-lint, plan-assemble and plan-lint for one plan.")
+    ap.add_argument("slug")
+    ap.add_argument("--dry-run", action="store_true", help="check every ticket with Aijira, create nothing")
+    ap.add_argument("--out", help="plan path (default docs/plans/<today>-<slug>.md)")
+    ap.add_argument("--ignore", action="append", default=[], metavar="PREFIX",
+                    help="skip paths under PREFIX in the scope check of plan-assemble (repeatable)")
+    args = ap.parse_args()
+    plan = args.out or f"docs/plans/{datetime.date.today().isoformat()}-{args.slug}.md"
+
+    failed = step(1, "plan-dag --check", [str(SCRIPTS / "plan-dag"), "--fragments", args.slug, "--check"])
+    if failed:
+        return failed
+    failed = step(2, "plan-lint --fragments", [str(SCRIPTS / "plan-lint"), "--fragments", args.slug])
+    if failed:
+        return failed
+    assemble = [str(SCRIPTS / "plan-assemble"), args.slug, "--out", plan]
+    if args.dry_run:
+        assemble.append("--dry-run")
+    for prefix in args.ignore:
+        assemble += ["--ignore", prefix]
+    failed = step(3, "plan-assemble" + (" --dry-run" if args.dry_run else ""), assemble)
+    if failed:
+        return failed
+    if args.dry_run:
+        print("skip 4. plan-lint <plan> (a dry run writes no plan)")
+        print("DRY RUN passed")
+        return 0
+    failed = step(4, "plan-lint <plan>", [str(SCRIPTS / "plan-lint"), plan])
+    if failed:
+        return failed
+    print(f"PLAN {plan}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

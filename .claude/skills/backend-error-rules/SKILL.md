@@ -1,31 +1,26 @@
 ---
 name: backend-error-rules
-description: Use when adding, editing, or reviewing any error path in base-server — a new domain `ErrXxx` variable, a processor's error logging, a handler's `handleError` switch, or request-binding validation. Covers the six error-handling rules — the two-tier log strategy, package-level domain errors, one `handleError` switch per handler, `ValidationError` for binding failures, the three-part change every new mapping needs, and the `apierrors` status-code reference.
+description: Gives the six error-handling rules for the Go services under services/. They cover the two-tier log strategy, domain error variables, the `handleError` switch, binding validation and the `apierrors` status codes. Use when a task adds, edits or reviews an error path in a Go service under services/. This includes a new domain `ErrXxx` variable, the error logs of a processor, the `handleError` switch of a handler and request-binding validation.
 ---
 
-# Error Handling Rules (base-server)
+# Error handling rules (Go services)
 
-Six rules, one line each. Each carries a depth pointer — follow it when you need the worked
-example, not before. The code lives in the doc; this file is the checklist.
+These rules apply to each error path in `services/<svc>/`, from the processor to the HTTP response. Each rule is one line. The arrow at the end of a rule points to the doc section that holds the worked example. When you need the example or the full reason, read that section.
 
-- **E-1** Two-tier: processor logs full context at Error level (root cause); handler maps via
-  `apierrors` at Info level — never log the same failure twice.
-  → `base-server/docs/ERROR-HANDLING.md#two-tier-strategy`
-- **E-2** Domain errors are package-level `ErrXxx` vars in the processor package; map
-  `store.ErrNotFound` → a domain `ErrXxx`.
-  → `base-server/docs/ERROR-HANDLING.md#error-definition`
-- **E-3** Every handler has one `handleError(c, err)` switch, processor `ErrXxx` → `apierrors.*`;
-  never raw `c.JSON` with an error.
-  → `base-server/docs/ERROR-HANDLING.md#handler-layer`
-- **E-4** Binding failures → `apierrors.ValidationError(c, err)`.
-  → `base-server/docs/ERROR-HANDLING.md#validation-errors`
-- **E-5** New error mapping = `ErrXxx` + a `handleError` case + a test hitting that case — always
-  all three.
-  → `base-server/docs/ERROR-HANDLING.md#adding-new-error-mappings`
-- **E-6** `apierrors` reference: `BadRequest`/`ValidationError`→400, `Unauthorized`→401,
-  `Forbidden`→403, `NotFound`→404, `Conflict`→409, `InternalError`→500,
-  `ServiceUnavailable`→503.
-  → `base-server/docs/ERROR-HANDLING.md#available-apierrors-functions`
+## Rules
 
-Cite the rule ID when you flag a violation — `E-3: raw c.JSON on an error path` is reviewable;
-"error handling issue" is not.
+- **E-1** Log each failure one time, in two tiers. The processor logs the full context at Error level, because it knows the root cause. The handler maps the error through `apierrors` at Info level. A second log of the same failure hides the root cause among duplicate lines. `→ services/core/docs/ERROR-HANDLING.md#two-tier-strategy`
+- **E-2** Declare each domain error as a package-level `ErrXxx` variable in the processor package. Map `store.ErrNotFound` to a domain `ErrXxx`, so that the handler does not depend on store errors. `→ services/core/docs/ERROR-HANDLING.md#error-definition`
+- **E-3** Give each handler one `handleError(c, err)` switch that maps each processor `ErrXxx` to an `apierrors` function. Do not send an error with a raw `c.JSON` call, because the response then skips the shared error shape. `→ services/core/docs/ERROR-HANDLING.md#handler-layer`
+- **E-4** If request binding fails, return `apierrors.ValidationError(c, err)`. `→ services/core/docs/ERROR-HANDLING.md#validation-errors`
+- **E-5** A new error mapping has three parts: the `ErrXxx` variable, a `handleError` case and a test that reaches that case. Add all three, because a missing case returns 500 and a missing test leaves the case unchecked. `→ services/core/docs/ERROR-HANDLING.md#adding-new-error-mappings`
+- **E-6** The `apierrors` functions give these status codes. `BadRequest` and `ValidationError` give 400. `Unauthorized` gives 401, `Forbidden` gives 403 and `NotFound` gives 404. `Conflict` gives 409, `InternalError` gives 500 and `ServiceUnavailable` gives 503. `→ services/core/docs/ERROR-HANDLING.md#available-apierrors-functions`
+
+## Gotchas
+
+- If the processor wraps an `ErrXxx` with `%w`, a plain `case ErrXxx:` in `switch err` does not match. Use `errors.Is` in each case. Otherwise the error reaches the default case and returns 500.
+- An unmapped `store.ErrNotFound` that reaches `handleError` also falls to the default case. The client then gets 500 for a missing record, not 404.
+
+## Findings
+
+When you flag a violation, cite the rule ID, for example `E-3: raw c.JSON on an error path`. A reviewer can check a finding that names a rule ID. A finding such as "error handling issue" names no rule, so a reviewer cannot check it.

@@ -1,0 +1,497 @@
+#!/usr/bin/env python3
+"""Join the planning research files of one plan and report what does not fit.
+
+The files are under docs/plans/.research/<slug>/ and follow
+.claude/skills/feature-flow/references/research-templates.md.
+
+  plan-flow-check <slug>                    run every stage whose files exist
+  plan-flow-check <slug> --stage scout      merge the scout files: domains, boundaries, questions
+  plan-flow-check <slug> --stage research   join Data out to Data in across the domain files, and
+                                            list each `Go deeper` row that has no file yet
+  plan-flow-check <slug> --stage flow       check flow.md: edge ends, acceptance map
+  plan-flow-check <slug> --stage split      check split.md against flow.md: coverage, batches, sizes
+  plan-flow-check <slug> --file NAME        check the headings of one research file (its author
+                                            runs this before it sets `Status: done`)
+  plan-flow-check <slug> --emit-head E-A    print the `## Tickets` and `## Slices` tables of one epic
+  plan-flow-check <slug> --emit-cards-json E-A   print the tickets of one epic as JSON for
+                                            `scripts/plan-dag --cards-json`
+  plan-flow-check <slug> --doc docs/briefs/x.md   also check that every AC of the document is mapped
+
+Exit 0: no error. Exit 1: one or more ERROR lines. Exit 2: bad arguments or no research folder.
+A mismatch between two domain files is a CONFLICT line, not an error: plan-writer settles it.
+Stdlib only.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+
+BATCH_MAX = 4
+SLICE_WARN = 12
+EPIC_WARN = 25
+SKELETON_HEADER = "| Ticket | Epic | Layer | Depends-on | AC refs | Status |"
+AC_RE = re.compile(r"\bAC\d+\b")
+ID_RE = re.compile(r"\b[NE]\d+\b")
+
+
+def repo_root(arg: str | None) -> Path:
+    if arg:
+        return Path(arg).resolve()
+    try:
+        out = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True, check=True)
+        return Path(out.stdout.strip())
+    except (subprocess.CalledProcessError, FileNotFoundError):
+        return Path(__file__).resolve().parent.parent
+
+
+def sections(text: str) -> dict[str, str]:
+    """Level-2 heading -> body. Headings inside code fences do not count."""
+    out: dict[str, list[str]] = {}
+    current = None
+    fenced = False
+    for line in text.splitlines():
+        if line.lstrip().startswith("```"):
+            fenced = not fenced
+        if not fenced and line.startswith("## "):
+            current = line[3:].strip().lower()
+            out[current] = []
+        elif current is not None:
+            out[current].append(line)
+    return {k: "\n".join(v) for k, v in out.items()}
+
+
+def table(body: str) -> list[dict[str, str]]:
+    """Rows of the first pipe table in a section body, keyed by lower-case header."""
+    rows: list[dict[str, str]] = []
+    header: list[str] | None = None
+    for line in body.splitlines():
+        line = line.strip()
+        if not line.startswith("|"):
+            if header is not None and rows:
+                break
+            continue
+        cells = [c.strip() for c in line.strip("|").split("|")]
+        if header is None:
+            header = [c.lower() for c in cells]
+            continue
+        if all(set(c) <= set("-: ") for c in cells):
+            continue
+        if cells and cells[0].lower() in ("none", ""):
+            continue
+        rows.append(dict(zip(header, cells)))
+    return rows
+
+
+def title_name(text: str, fallback: str) -> str:
+    """The name after `# Domain:` in the title line, so that several files can share one domain."""
+    m = re.search(r"^#\s*Domain:\s*(.+?)\s*$", text, re.M)
+    return norm(m.group(1)) if m else norm(fallback)
+
+
+def status(text: str) -> str:
+    m = re.search(r"^Status:\s*(\S+)", text, re.M)
+    return m.group(1).lower() if m else "missing"
+
+
+def norm(value: str) -> str:
+    return re.sub(r"[\s`]+", " ", value.lower()).strip()
+
+
+def field_set(value: str) -> frozenset[str]:
+    return frozenset(norm(p) for p in value.split(",") if p.strip())
+
+
+class Report:
+    def __init__(self) -> None:
+        self.errors = 0
+
+    def error(self, msg: str) -> None:
+        self.errors += 1
+        print(f"ERROR {msg}")
+
+    @staticmethod
+    def warn(msg: str) -> None:
+        print(f"WARN {msg}")
+
+    @staticmethod
+    def conflict(msg: str) -> None:
+        print(f"CONFLICT {msg}")
+
+    @staticmethod
+    def head(msg: str) -> None:
+        print(f"\n## {msg}")
+
+
+def load(folder: Path, pattern: str, rep: Report, need: tuple[str, ...]) -> dict[str, dict[str, str]]:
+    files: dict[str, dict[str, str]] = {}
+    for path in sorted(folder.glob(pattern)):
+        text = path.read_text(encoding="utf-8")
+        st = status(text)
+        if st != "done":
+            rep.error(f"{path.name}: Status is `{st}`, not `done`")
+        secs = sections(text)
+        for name in need:
+            if name not in secs:
+                rep.error(f"{path.name}: no `## {name.capitalize()}` section")
+        secs["__title__"] = title_name(text, path.stem.split("-", 1)[-1])
+        files[path.name] = secs
+    return files
+
+
+def questions(files: dict[str, dict[str, str]]) -> list[tuple[str, dict[str, str]]]:
+    out = []
+    for name, secs in files.items():
+        for row in table(secs.get("questions for the user", "")):
+            out.append((name, row))
+    return out
+
+
+def print_questions(files: dict[str, dict[str, str]], rep: Report) -> None:
+    rows = questions(files)
+    rep.head(f"Questions for the user ({len(rows)})")
+    for name, row in rows:
+        print(f"- {name} {row.get('id', '?')}: {row.get('question', '')} | blocks: {row.get('blocks', '')}")
+
+
+def stage_scout(folder: Path, rep: Report) -> bool:
+    files = load(folder, "scout-*.md", rep, ("summary", "domains touched", "research questions"))
+    if not files:
+        return False
+    rep.head("Domains touched")
+    seen: dict[str, list[str]] = {}
+    for name, secs in files.items():
+        for row in table(secs.get("domains touched", "")):
+            seen.setdefault(row.get("domain", "?"), []).append(
+                f"{row.get('size', '?')} | {row.get('why the work touches it', '')} ({name})")
+    for domain in sorted(seen):
+        for line in seen[domain]:
+            print(f"- {domain}: {line}")
+    rep.head("Boundaries")
+    pairs: dict[tuple[str, str, str], list[str]] = {}
+    for name, secs in files.items():
+        for row in table(secs.get("boundaries", "")):
+            key = (norm(row.get("from", "")), norm(row.get("to", "")), norm(row.get("data name", "")))
+            pairs.setdefault(key, []).append(f"{name} {row.get('id', '?')}")
+    for (src, dst, data), where in sorted(pairs.items()):
+        print(f"- {src} to {dst}: {data} ({', '.join(where)})")
+    rep.head("Research questions")
+    for name, secs in files.items():
+        for row in table(secs.get("research questions", "")):
+            print(f"- {name} {row.get('id', '?')} [{row.get('domain or boundary', '?')}]: "
+                  f"{row.get('question', '')} | start at: {row.get('start at', '')}")
+    print_questions(files, rep)
+    return True
+
+
+def stage_research(folder: Path, rep: Report) -> bool:
+    domains = load(folder, "domain-*.md", rep, ("summary", "changes", "data in", "data out"))
+    bounds = load(folder, "boundary-*.md", rep, ("summary", "flows", "rules"))
+    blast = load(folder, "blast-radius*.md", rep, ("summary", "callers"))
+    if not domains and not bounds and not blast:
+        return False
+    # One entry for each row: (from, to, data name, file, row). A name is `domain` or
+    # `domain/subdomain`; `core` matches `core/runs`, because one file can be coarser than the other.
+    outs: list[tuple[str, str, str, str, dict[str, str]]] = []
+    ins: list[tuple[str, str, str, str, dict[str, str]]] = []
+    for name, secs in domains.items():
+        me = secs["__title__"]
+        for row in table(secs.get("data out", "")):
+            outs.append((me, norm(row.get("to", "")), norm(row.get("data name", "")), name, row))
+        for row in table(secs.get("data in", "")):
+            ins.append((norm(row.get("from", "")), me, norm(row.get("data name", "")), name, row))
+
+    def same(a: str, b: str) -> bool:
+        return a == b or a.startswith(b + "/") or b.startswith(a + "/")
+
+    rep.head("Data that crosses domains and subdomains")
+    matched_in: set[int] = set()
+    for src, dst, data, name, row in sorted(outs, key=lambda o: o[:4]):
+        hits = [k for k, i in enumerate(ins) if i[2] == data and same(i[0], src) and same(i[1], dst)]
+        if not hits:
+            rep.conflict(f"{src} to {dst}: {data}: {name} {row.get('id', '?')} sends it, "
+                         f"but no file of `{dst}` has a Data in row for it")
+            continue
+        for k in hits:
+            matched_in.add(k)
+            other = ins[k]
+            fa, fb = field_set(row.get("fields and types", "")), field_set(other[4].get("fields and types", ""))
+            if fa == fb:
+                print(f"- OK {src} to {dst}: {data}")
+            else:
+                rep.conflict(f"{src} to {dst}: {data}: fields differ. {name} {row.get('id', '?')} has "
+                             f"[{', '.join(sorted(fa - fb)) or 'nothing extra'}] extra; {other[3]} "
+                             f"{other[4].get('id', '?')} has [{', '.join(sorted(fb - fa)) or 'nothing extra'}] extra")
+    for k, (src, dst, data, name, row) in enumerate(ins):
+        if k not in matched_in:
+            rep.conflict(f"{src} to {dst}: {data}: {name} {row.get('id', '?')} needs it, "
+                         f"but no file of `{src}` has a Data out row for it")
+    crossing = {o[2] for o in outs} | {i[2] for i in ins}
+    have = {secs["__title__"] for secs in domains.values()}
+    deeper = [(name, row) for name, secs in domains.items() for row in table(secs.get("go deeper", ""))]
+    still = [(name, row) for name, row in deeper if norm(row.get("part", "")) not in have]
+    rep.head(f"Go deeper ({len(still)} open of {len(deeper)})")
+    for name, row in still:
+        print(f"- OPEN {row.get('part', '?')}: {row.get('why', '')} | start at: {row.get('start at', '')} "
+              f"({name} {row.get('id', '?')})")
+    for name, secs in bounds.items():
+        for row in table(secs.get("flows", "")):
+            if norm(row.get("data name", "")) not in crossing:
+                rep.conflict(f"{name} {row.get('id', '?')}: flow `{row.get('data name', '')}` is in no domain file")
+        for row in table(secs.get("rules", "")):
+            if not row.get("value", "").strip():
+                rep.conflict(f"{name}: rule `{row.get('rule', '?')}` has no value")
+    print_questions({**domains, **bounds}, rep)
+    return True
+
+
+def flow_tables(folder: Path, rep: Report):
+    path = folder / "flow.md"
+    if not path.exists():
+        return None
+    secs = sections(path.read_text(encoding="utf-8"))
+    for name in ("whole flow", "nodes", "edges", "acceptance map"):
+        if name not in secs:
+            rep.error(f"flow.md: no `## {name.capitalize()}` section")
+    nodes = {r.get("id", ""): r for r in table(secs.get("nodes", ""))}
+    edges = {r.get("id", ""): r for r in table(secs.get("edges", ""))}
+    acmap = {r.get("ac", ""): r.get("nodes and edges", "") for r in table(secs.get("acceptance map", ""))}
+    opens = table(secs.get("open questions", ""))
+    version = re.search(r"^Version:\s*(\d+)", path.read_text(encoding="utf-8"), re.M)
+    return nodes, edges, acmap, opens, (version.group(1) if version else "?")
+
+
+def doc_acs(root: Path, doc: str | None) -> list[str]:
+    if not doc:
+        return []
+    path = (root / doc) if not Path(doc).is_absolute() else Path(doc)
+    if not path.exists():
+        return []
+    return sorted(set(AC_RE.findall(path.read_text(encoding="utf-8"))), key=lambda a: int(a[2:]))
+
+
+def stage_flow(folder: Path, rep: Report, root: Path, doc: str | None) -> bool:
+    got = flow_tables(folder, rep)
+    if got is None:
+        return False
+    nodes, edges, acmap, opens, _ = got
+    rep.head(f"Flow map: {len(nodes)} nodes, {len(edges)} edges")
+    for eid, row in edges.items():
+        for end in ("from", "to"):
+            if row.get(end, "") not in nodes:
+                rep.error(f"flow.md: edge {eid} names `{row.get(end, '')}` in `{end}`, which is no node")
+        if not row.get("data name", "").strip():
+            rep.error(f"flow.md: edge {eid} names no data")
+    known = set(nodes) | set(edges)
+    for ac, refs in acmap.items():
+        for ref in ID_RE.findall(refs):
+            if ref not in known:
+                rep.error(f"flow.md: {ac} names `{ref}`, which is no node or edge")
+        if not ID_RE.findall(refs):
+            rep.error(f"flow.md: {ac} maps to no node or edge")
+    for ac in doc_acs(root, doc):
+        if ac not in acmap:
+            rep.error(f"flow.md: {ac} of {doc} is not in the acceptance map")
+    for row in opens:
+        print(f"- open question {row.get('id', '?')}: {row.get('question', '')} | blocks: {row.get('blocks', '')}")
+    return True
+
+
+def split_tables(folder: Path, rep: Report):
+    path = folder / "split.md"
+    if not path.exists():
+        return None
+    text = path.read_text(encoding="utf-8")
+    secs = sections(text)
+    for name in ("epics", "tickets"):
+        if name not in secs:
+            rep.error(f"split.md: no `## {name.capitalize()}` section")
+    version = re.search(r"^Flow map version:\s*(\d+)", text, re.M)
+    return table(secs.get("epics", "")), table(secs.get("tickets", "")), (version.group(1) if version else "?")
+
+
+def stage_split(folder: Path, rep: Report) -> bool:
+    got = split_tables(folder, rep)
+    if got is None:
+        return False
+    epics, tickets, split_version = got
+    flow = flow_tables(folder, rep)
+    rep.head(f"Split: {len(epics)} epics, {len(tickets)} tickets")
+    epic_ids = {e.get("epic", "") for e in epics}
+    ids = [t.get("id", "") for t in tickets]
+    for tid in sorted({i for i in ids if ids.count(i) > 1}):
+        rep.error(f"split.md: ticket ID {tid} appears more than once")
+    per_epic: dict[str, int] = {}
+    per_slice: dict[tuple[str, str], int] = {}
+    per_batch: dict[str, int] = {}
+    built: set[str] = set()
+    ac_refs: set[str] = set()
+    for t in tickets:
+        tid = t.get("id", "?")
+        if t.get("epic", "") not in epic_ids:
+            rep.error(f"split.md: ticket {tid} names epic `{t.get('epic', '')}`, which is not in `## Epics`")
+        per_epic[t.get("epic", "")] = per_epic.get(t.get("epic", ""), 0) + 1
+        per_slice[(t.get("epic", ""), t.get("slice", ""))] = per_slice.get((t.get("epic", ""), t.get("slice", "")), 0) + 1
+        per_batch[t.get("batch", "")] = per_batch.get(t.get("batch", ""), 0) + 1
+        refs = ID_RE.findall(t.get("builds", ""))
+        if not refs:
+            rep.error(f"split.md: ticket {tid} builds no node or edge of the flow map")
+        built.update(refs)
+        ac_refs.update(AC_RE.findall(t.get("ac refs", "")))
+        if not t.get("sources", "").strip():
+            rep.error(f"split.md: ticket {tid} names no source section")
+    for batch, count in sorted(per_batch.items()):
+        if count > BATCH_MAX:
+            rep.error(f"split.md: batch {batch} has {count} tickets; a card writer takes at most {BATCH_MAX}")
+    for (epic, sl), count in sorted(per_slice.items()):
+        if count > SLICE_WARN:
+            rep.warn(f"split.md: slice {sl} of {epic} has {count} cards; a supervisor builds at most {SLICE_WARN} well")
+    for epic, count in sorted(per_epic.items()):
+        if count > EPIC_WARN:
+            rep.warn(f"split.md: epic {epic} has {count} cards; plan-lint warns above {EPIC_WARN} and rejects above 40")
+    if flow is not None:
+        nodes, edges, acmap, _, flow_version = flow
+        if split_version != flow_version:
+            rep.error(f"split.md: written for flow map version {split_version}, but flow.md is version {flow_version}")
+        for ref in sorted(built - set(nodes) - set(edges)):
+            rep.error(f"split.md: a ticket builds `{ref}`, which is no node or edge of flow.md")
+        for nid, row in nodes.items():
+            if norm(row.get("state", "")) != "existing" and nid not in built:
+                rep.error(f"split.md: no ticket builds node {nid} ({row.get('component', '')})")
+        for eid, row in edges.items():
+            ends = [norm(nodes.get(row.get(e, ""), {}).get("state", "")) for e in ("from", "to")]
+            if ends != ["existing", "existing"] and eid not in built:
+                rep.error(f"split.md: no ticket builds edge {eid} ({row.get('data name', '')})")
+        for ac in acmap:
+            if ac and ac not in ac_refs:
+                rep.error(f"split.md: no ticket cites {ac}")
+    return True
+
+
+def emit_head(folder: Path, rep: Report, epic: str) -> int:
+    got = split_tables(folder, rep)
+    if got is None:
+        print("ERROR no split.md", file=sys.stderr)
+        return 2
+    epics, tickets, _ = got
+    row = next((e for e in epics if e.get("epic", "") == epic), None)
+    if row is None:
+        print(f"ERROR epic `{epic}` is not in `## Epics`", file=sys.stderr)
+        return 2
+    key = row.get("key", "")
+    mine = [t for t in tickets if t.get("epic", "") == epic]
+    print("## Tickets")
+    print(SKELETON_HEADER)
+    print("|--------|------|-------|-----------|---------|--------|")
+    for t in mine:
+        deps = t.get("depends-on", "").strip()
+        deps = "—" if deps.lower() in ("", "none", "-") else deps
+        print(f"| {t.get('id', '')} | {key} | {t.get('layer', '')} | {deps} | "
+              f"{t.get('ac refs', '').replace(' ', '')} | Todo |")
+    print("\n## Slices")
+    print("| Slice | Goal | Tickets |")
+    print("|---|---|---|")
+    order: list[str] = []
+    for t in mine:
+        if t.get("slice", "") not in order:
+            order.append(t.get("slice", ""))
+    for sl in order:
+        members = ", ".join(t.get("id", "") for t in mine if t.get("slice", "") == sl)
+        print(f"| {sl} | <goal> | {members} |")
+    return 0
+
+
+def emit_cards_json(folder: Path, rep: Report, epic: str) -> int:
+    got = split_tables(folder, rep)
+    if got is None:
+        print("ERROR no split.md", file=sys.stderr)
+        return 2
+    _, tickets, _ = got
+    mine = [t for t in tickets if t.get("epic", "") == epic]
+    if not mine:
+        print(f"ERROR epic `{epic}` has no ticket in split.md", file=sys.stderr)
+        return 2
+    ids = {t.get("id", "") for t in mine}
+    cards = [{"id": t.get("id", ""),
+              "packages": [p for p in re.split(r"[,\s]+", t.get("packages", "").replace("`", "")) if p],
+              "depends_on": [d for d in re.findall(r"[A-Za-z]+\d+", t.get("depends-on", "")) if d in ids]}
+             for t in mine]
+    print(json.dumps(cards, indent=2))
+    return 0
+
+
+NEED = {"scout-": ("summary", "domains touched", "boundaries", "research questions", "questions for the user"),
+        "domain-": ("summary", "current state", "changes", "data in", "data out", "storage",
+                    "tests and fixtures", "flow", "go deeper", "exemplars", "questions for the user"),
+        "boundary-": ("summary", "flows", "rules", "failure cases", "deploy order", "sequence"),
+        "blast-radius": ("summary", "symbols", "callers", "fakes and fixtures", "build and ci")}
+
+
+def check_file(folder: Path, rep: Report, name: str) -> int:
+    path = folder / name
+    if not path.is_file():
+        print(f"ERROR no such file: {path}", file=sys.stderr)
+        return 2
+    need = next((v for k, v in NEED.items() if name.startswith(k)), None)
+    if need is None:
+        print(f"ERROR `{name}` is not a scout, domain, boundary or blast-radius file", file=sys.stderr)
+        return 2
+    text = path.read_text(encoding="utf-8")
+    secs = sections(text)
+    if status(text) == "missing":
+        rep.error(f"{name}: no `Status:` line")
+    for sec in need:
+        if sec not in secs:
+            rep.error(f"{name}: no `## {sec.capitalize()}` section")
+        elif not secs[sec].strip():
+            rep.error(f"{name}: `## {sec.capitalize()}` is empty; write `none` if it has nothing")
+    print(f"plan-flow-check: {name}: {rep.errors} error(s)")
+    return 1 if rep.errors else 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Join and check the planning research files of one plan.")
+    ap.add_argument("slug")
+    ap.add_argument("--stage", choices=("scout", "research", "flow", "split"))
+    ap.add_argument("--file", metavar="NAME", help="check the headings of one research file")
+    ap.add_argument("--emit-head", metavar="EPIC", help="print the Tickets and Slices tables of one epic of split.md")
+    ap.add_argument("--emit-cards-json", metavar="EPIC",
+                    help="print the tickets of one epic as JSON for scripts/plan-dag --cards-json")
+    ap.add_argument("--doc", help="the PRD or brief path, to check that every AC is in the acceptance map")
+    ap.add_argument("--root", help="repository root (default: git toplevel)")
+    args = ap.parse_args()
+    root = repo_root(args.root)
+    folder = root / "docs" / "plans" / ".research" / args.slug
+    if not folder.is_dir():
+        print(f"ERROR no research folder: {folder}", file=sys.stderr)
+        return 2
+    rep = Report()
+    if args.file:
+        return check_file(folder, rep, args.file)
+    if args.emit_head:
+        return emit_head(folder, rep, args.emit_head)
+    if args.emit_cards_json:
+        return emit_cards_json(folder, rep, args.emit_cards_json)
+    stages = {"scout": lambda: stage_scout(folder, rep), "research": lambda: stage_research(folder, rep),
+              "flow": lambda: stage_flow(folder, rep, root, args.doc), "split": lambda: stage_split(folder, rep)}
+    ran = False
+    for name, run in stages.items():
+        if args.stage in (None, name):
+            found = run()
+            ran = ran or found
+            if args.stage == name and not found:
+                rep.error(f"no files for stage `{name}` in {folder}")
+    if not ran and args.stage is None:
+        rep.error(f"no research files in {folder}")
+    print(f"\nplan-flow-check: {rep.errors} error(s)")
+    return 1 if rep.errors else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

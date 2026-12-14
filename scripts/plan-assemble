@@ -1,0 +1,549 @@
+#!/usr/bin/env python3
+"""Assemble a tech plan from the fragments plan-writer and its plan-researchers wrote in parallel.
+
+plan-writer writes `docs/plans/.fragments/<slug>/_head.md` — title, header, ticket table, shared
+contract / Epic Blueprint. Each plan-researcher writes the `## <ID> — <title>` sections for the
+tickets assigned to its layer into `<layer>.md` in the same directory.
+
+The head's `**Epic:**` must be an item key (`ACM-3`): the tickets are created in Aijira with one
+batch call, every one Ready, and the written plan ends with a `## Tickets` key list instead of
+ticket sections.
+
+A ticket body is a card (see .claude/skills/feature-flow/references/plan-card-format.md).
+In a `## Slices` table of the head, each skeleton ID (`B1`) is replaced by its ticket key.
+
+Planning v2 (lean cards):
+  - Does NOT paste `## Mirror code` into tickets (keeps `path#Symbol` pointers in `mirrors[]` and
+    `## Mirrors`, still warning if a named symbol cannot be extracted).
+  - Does NOT copy-paste `## Contract` subsections into every ticket (keeps Blueprint section
+    pointers + `contract_version`, still verifying every `Contract refs:` target exists in `_head.md`).
+  - Emits structured Aijira v3 fields (`shape`, `slice`, `packages`, `extra_files`, `mirrors`,
+    `contract_version`) alongside `## Package` and `## Files` so current `scripts/card-start` and
+    builders keep working seamlessly, with graceful fallback on pre-v3 Aijira servers.
+  - Syncs the Epic Blueprint via `PATCH /api/agent/items/:key/blueprint` when supported by the server.
+
+Usage: scripts/plan-assemble <slug> [--out docs/plans/<file>.md] [--keep] [--dry-run] [--ignore PREFIX ...]
+Prints the written plan path on stdout. Exit 0 ok, 1 usage (or a head without an item-key epic),
+2 fragment set inconsistent (a table ticket without a section, a section without a row, a
+duplicate, an unknown rule ID, or an `--out` that already lists keys), 3 Aijira refused, 5 Aijira
+unreachable, 8 other server error (also a batch response with no key for a ref: nothing is written and
+the fragments are kept). Stdlib only.
+Before any Aijira call, exit 2 also when a file outside docs/plans/ changed after `_head.md` was written.
+`--ignore PREFIX` (repeatable) skips the folder or file PREFIX in that check, for a layer that builds
+in the same worktree during planning. PREFIX is a repo-relative path; an empty PREFIX, `.` or a path
+outside the repo exits 1.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime
+import posixpath
+import re
+import shutil
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "scripts" / "lib"))
+import aijira_client as client  # noqa: E402
+import ticket_corpus as corpus  # noqa: E402
+
+FRAGMENTS = ROOT / "docs" / "plans" / ".fragments"
+HEAD = "_head.md"
+TITLE_RE = re.compile(r"^##\s+[A-Z]{1,3}\d{1,3}\s*—\s*(.+?)\s*$")
+SUBHEAD_RE = re.compile(r"^###(?=\s)")
+TICKETS_HEADING = "## Tickets"
+VALIDATE_WORKERS = 8
+BACKTICK_RE = re.compile(r"`([^`]+)`")
+V3_CARD_FIELDS = ("shape", "slice", "packages", "extra_files", "mirrors", "contract_version")
+
+
+# Paths that planning tools write; a product need not git-ignore them.
+HARNESS_STATE = ("docs/plans/", ".claude/state/", ".claude/logs/")
+
+
+def ignore_prefix(raw: str) -> str | None:
+    """The normalized repo-relative --ignore path (`./webapp/` -> `webapp`), or None when it names
+    the whole repo or a path outside it."""
+    p = posixpath.normpath(raw.strip()) if raw.strip() else "."
+    if p in (".", "..") or p.startswith("../") or p.startswith("/"):
+        return None
+    return p
+
+
+def skipped(rel: str, ignore: tuple[str, ...]) -> bool:
+    """True for harness state, a __pycache__ folder, and a path that is or is under an --ignore path."""
+    if rel.startswith(HARNESS_STATE) or rel.startswith("__pycache__/") or "/__pycache__/" in rel:
+        return True
+    return any(rel == p or rel.startswith(p + "/") for p in ignore)
+
+
+def changed_outside(root: Path, head_path: Path, ignore: tuple[str, ...] = ()) -> list[str]:
+    """Paths git reports as changed, outside docs/plans/ and the harness state paths, whose mtime is later than `head_path`'s.
+
+    Git omits ignored files, so tool state such as `.claude/state/` never appears. A deleted path
+    has no mtime and is skipped. Fails open: with no git or no repo, nothing is reported."""
+    try:
+        res = subprocess.run(["git", "-C", str(root), "status", "--porcelain", "--untracked-files=all", "-z"],
+                             capture_output=True, text=True, timeout=30)
+        top = subprocess.run(["git", "-C", str(root), "rev-parse", "--show-toplevel"],
+                             capture_output=True, text=True, timeout=30)
+        head_mtime = head_path.stat().st_mtime_ns
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(f"plan-assemble: scope check skipped: {exc}", file=sys.stderr)
+        return []
+    if res.returncode != 0 or top.returncode != 0:
+        cause = (res.stderr or top.stderr).strip() or "git exited non-zero"
+        print(f"plan-assemble: scope check skipped: {cause}", file=sys.stderr)
+        return []
+    base = Path(top.stdout.strip())
+    entries = res.stdout.split("\0")
+    found, i = [], 0
+    while i < len(entries):
+        entry = entries[i]
+        i += 1
+        if len(entry) < 4:
+            continue
+        if entry[0] in "RC":
+            i += 1  # the next entry is the old path of a rename or copy
+        rel = entry[3:]
+        if skipped(rel, ignore):
+            continue
+        try:
+            # lstat: a new symlink to an older file is still a new change.
+            if (base / rel).lstat().st_mtime_ns > head_mtime:
+                found.append(rel)
+        except OSError:
+            continue
+    return found
+
+
+def out_path(args) -> Path:
+    out = Path(args.out) if args.out else ROOT / "docs" / "plans" / f"{datetime.date.today():%Y-%m-%d}-{args.slug}.md"
+    return out if out.is_absolute() else ROOT / out
+
+
+def split_sections(text: str, source: str, into: dict, errors: list) -> None:
+    current, buf = None, []
+    lines = text.splitlines() + ["## END"]
+    flags = corpus.fence_flags(lines[:-1]) + [False]
+    for line, fenced in zip(lines, flags):
+        if not fenced and corpus.SECTION_END_RE.match(line):
+            if current:
+                if current in into:
+                    errors.append(f"{current} is written in both {into[current][0]} and {source}")
+                else:
+                    into[current] = (source, "\n".join(buf).strip("\n"))
+            m = corpus.TICKET_SECTION_RE.match(line)
+            current, buf = (m.group(1) if m else None), [line]
+            if not m and line != "## END" and line.strip():
+                errors.append(f"{source}: heading `{line.strip()}` is not a `## <ID> — <title>` ticket section")
+        elif current:
+            buf.append(line)
+
+
+def promote(section):
+    """(title, rules, body) from a v2 ticket section: `###` sub-headings become `##`, and the
+    `**Rules:**` metadata line before the first sub-heading moves into `rules`, as does a `Rules:`
+    line of rule IDs anywhere else in the body."""
+
+    def declared_elsewhere(line):
+        m = corpus.RULES_LINE_RE.match(line.strip())
+        return bool(m) and corpus.is_rule_decl(corpus.split_rule_ids(m.group(1)))
+
+    lines = section.splitlines()
+    match = TITLE_RE.match(lines[0])
+    title = match.group(1) if match else lines[0].lstrip("# ")
+    out, rules, seen_sub = [], [], False
+    for line, fenced in zip(lines[1:], corpus.fence_flags(lines[1:])):
+        if not fenced and SUBHEAD_RE.match(line):
+            seen_sub = True
+            line = line[1:]
+        elif not fenced and not seen_sub and line.startswith("**Rules:**"):
+            rules.append(line)
+            continue
+        elif not fenced and declared_elsewhere(line):
+            rules.append("**Rules:** " + corpus.RULES_LINE_RE.match(line.strip()).group(1))
+            continue
+        out.append(line)
+    return title, "\n".join(rules), "\n".join(out).strip("\n")
+
+
+def head_without_tickets(head):
+    out, skipping = [], False
+    lines = head.splitlines()
+    for line, fenced in zip(lines, corpus.fence_flags(lines)):
+        if not fenced and corpus.SECTION_END_RE.match(line):
+            skipping = line.strip() == TICKETS_HEADING
+        if not skipping:
+            out.append(line)
+    return "\n".join(out).rstrip("\n")
+
+
+def slices_to_keys(head, keys):
+    """`head` with each skeleton ID in the `## Slices` table rows replaced by its ticket key."""
+    lines = head.splitlines()
+    inside = False
+    for i, (line, fenced) in enumerate(zip(lines, corpus.fence_flags(lines))):
+        if not fenced and corpus.SECTION_END_RE.match(line):
+            inside = line.strip().lower() == "## slices"
+        elif inside and not fenced and line.strip().startswith("|"):
+            lines[i] = re.sub(r"(?<![\w-])[A-Z]{1,3}\d{1,3}(?![\w-])", lambda m: keys.get(m.group(0), m.group(0)), line)
+    return "\n".join(lines)
+
+
+def slice_map_from_head(head_text: str) -> dict[str, str]:
+    """Map skeleton ID -> slice name from the head's `## Slices` table."""
+    heads = corpus.md_sections(head_text)
+    sec = next((h for h in heads if h["level"] == 2 and h["title"].strip().lower() == "slices"), None)
+    if sec is None:
+        return {}
+    lines = head_text.splitlines()[sec["start"] + 1 : sec["end"]]
+    mapping: dict[str, str] = {}
+    for i, line in enumerate(lines):
+        stripped = line.strip()
+        if not stripped.startswith("|") or corpus.SEPARATOR_RE.match(stripped):
+            continue
+        if i + 1 < len(lines) and corpus.SEPARATOR_RE.match(lines[i + 1].strip()):
+            continue
+        cells = corpus.split_row_cells(line)
+        if not cells:
+            continue
+        slice_name = cells[0].strip()
+        for tid in re.findall(r"(?<![\w-])[A-Z]{1,3}\d{1,3}(?![\w-])", " ".join(cells[1:])):
+            mapping.setdefault(tid, slice_name)
+    return mapping
+
+
+def extract_structured_card_fields(body: str, slice_name: str, contract_version: int) -> tuple[dict, list[str]]:
+    """Extract structured v3 fields (`shape`, `slice`, `packages`, `extra_files`, `mirrors`,
+    `contract_version`) from a promoted card body, and warn on any mirror symbol that cannot be
+    extracted (without pasting `## Mirror code`)."""
+    parsed = corpus.parse_card(body)
+    sections = parsed["sections"]
+
+    packages: list[str] = []
+    for line in sections.get("Package", "").splitlines():
+        val = re.sub(r"^[-*]\s+", "", line.strip())
+        m = BACKTICK_RE.search(val)
+        pkg = (m.group(1) if m else val).strip().strip("/")
+        if pkg and pkg not in packages:
+            packages.append(pkg)
+
+    all_files: list[str] = []
+    for line in sections.get("Files", "").splitlines():
+        val = re.sub(r"^[-*]\s+", "", line.strip())
+        val = re.sub(r"\s*\([^)]*\)\s*$", "", val).strip().strip("`").strip()
+        for p in corpus.expand_braces(val) if val else []:
+            p = p.lstrip("/")
+            if p and p not in all_files:
+                all_files.append(p)
+
+    # extra_files holds shared files outside the card's owned package directories (plus any explicit ## Extra files).
+    extra_files: list[str] = []
+    for line in sections.get("Extra files", "").splitlines():
+        val = re.sub(r"^[-*]\s+", "", line.strip()).strip("`").lstrip("/")
+        if val and val not in extra_files:
+            extra_files.append(val)
+    for fp in all_files:
+        if packages and not any(fp == pkg or fp.startswith(pkg + "/") for pkg in packages):
+            if fp not in extra_files:
+                extra_files.append(fp)
+
+    mirrors_text = sections.get("Mirrors", "")
+    mirrors: list[str] = []
+    mirror_warns: list[str] = []
+    seen_specs: set[str] = set()
+    for spec, _path, _sym in corpus.mirror_specs(mirrors_text):
+        if spec in seen_specs:
+            continue
+        seen_specs.add(spec)
+        mirrors.append(spec)
+        try:
+            corpus.extract_symbol(ROOT, spec)
+        except corpus.MirrorError as exc:
+            mirror_warns.append(f"mirror `{spec}`: {exc}")
+
+    fields: dict = {}
+    if parsed.get("shape"):
+        fields["shape"] = parsed["shape"]
+    if slice_name:
+        fields["slice"] = slice_name
+    if packages:
+        fields["packages"] = packages
+    if extra_files:
+        fields["extra_files"] = extra_files
+    if mirrors:
+        fields["mirrors"] = mirrors
+    if contract_version > 0:
+        fields["contract_version"] = contract_version
+    return fields, mirror_warns
+
+
+def _blueprint_needs_sync(detail: dict, head_text: str) -> bool:
+    cur_ver = detail.get("blueprint_version")
+    if not isinstance(cur_ver, int) or cur_ver < 0:
+        return False
+    return (detail.get("blueprint") or "") != head_text
+
+
+def sync_epic_blueprint(epic: str, detail: dict, head_text: str) -> int:
+    """Sync the Epic Blueprint to Aijira v3 when supported and changed, preserving existing
+    structured `acs[]` and `slices[]`. Returns the resulting blueprint_version (or 0 on pre-v3)."""
+    cur_ver = detail.get("blueprint_version")
+    if not isinstance(cur_ver, int) or cur_ver < 0:
+        return 0
+    if not _blueprint_needs_sync(detail, head_text):
+        return cur_ver
+    payload: dict = {
+        "blueprint": head_text,
+        "blueprint_version": cur_ver,
+        "acs": detail.get("acs") if isinstance(detail.get("acs"), list) else [],
+        "slices": detail.get("slices") if isinstance(detail.get("slices"), list) else [],
+    }
+    try:
+        _, resp = client.request("PATCH", f"/api/agent/items/{epic}/blueprint", payload, agent=True)
+    except client.ApiError as exc:
+        if exc.code in (1, 3):
+            return cur_ver
+        print(f"WARN  blueprint sync skipped for {epic}: {exc.message}", file=sys.stderr)
+        return cur_ver
+    item = (resp.get("item") if isinstance(resp, dict) else None) or resp or {}
+    new_ver = item.get("blueprint_version") if isinstance(item, dict) else None
+    return new_ver if isinstance(new_ver, int) else cur_ver
+
+
+def strip_v3_fields(item: dict) -> dict:
+    return {k: v for k, v in item.items() if k not in V3_CARD_FIELDS}
+
+
+def print_api_error(exc):
+    errors = (exc.details or {}).get("errors") if exc.api_code == "BATCH_FAILED" else None
+    if not isinstance(errors, list):
+        print(f"plan-assemble: {exc.message}", file=sys.stderr)
+        return
+    for err in errors:
+        err = err if isinstance(err, dict) else {}
+        print(f"ERROR {err.get('ref', '?')} {err.get('code', '')}: {err.get('message', '')}", file=sys.stderr)
+        for v in err.get("violations") or []:
+            print(f"  {violation_line(v)}", file=sys.stderr)
+        if err.get("keys"):
+            print(f"  keys: {', '.join(str(k) for k in err['keys'])}", file=sys.stderr)
+
+
+def violation_line(v):
+    v = v if isinstance(v, dict) else {}
+    where = f" [{v['section']}]" if v.get("section") else ""
+    return f"{v.get('severity', 'error')} {v.get('rule', '?')}{where}: {v.get('message', '')}"
+
+
+def refused(exc):
+    return exc.code if exc.code in (5, 8) else 3
+
+
+def assemble(args, frag_dir, head_path, head, epic, out) -> int:
+    rows, table_warns = corpus.parse_plan_tables(head_path, ROOT)
+    errors = [f"{w.source}: {w.kind} — {w.detail}" for w in table_warns if w.kind != "tableless plan"]
+    sections: dict[str, tuple[str, str]] = {}
+    for frag in sorted(p for p in frag_dir.glob("*.md") if p.name != HEAD):
+        split_sections(frag.read_text(encoding="utf-8"), frag.name, sections, errors)
+    order = [r.local for r in rows]
+    for tid in order:
+        if tid not in sections:
+            errors.append(f"{tid} is in the ticket table but no fragment writes its section")
+    for tid in sections:
+        if tid not in order:
+            errors.append(f"{tid} has a section ({sections[tid][0]}) but no row in the ticket table")
+    for row in rows:
+        if row.epic != epic:
+            errors.append(f"{row.local} Epic cell `{row.epic}` does not match header `{epic}`")
+    if out.is_file() and corpus.plan_ticket_keys(out.read_text(encoding="utf-8")):
+        errors.append(f"{out.relative_to(ROOT) if out.is_relative_to(ROOT) else out} already lists ticket keys; "
+                      "the tickets exist, so re-running would create them twice")
+    if errors:
+        print("\n".join(f"ERROR {e}" for e in errors), file=sys.stderr)
+        return 2
+
+    registry = corpus.load_rule_registry(ROOT)
+    head_text = head_without_tickets(head)
+    slice_map = slice_map_from_head(head_text)
+
+    # Prepare items before contacting Aijira so local errors fail fast (exit 2).
+    prepared_rows = []
+    titles = {}
+    for row in rows:
+        title, rules_text, body = promote(sections[row.local][1])
+        rules = list(dict.fromkeys(corpus.parse_rule_decl(rules_text)))
+        missing = corpus.validate_contract_refs(body, head_text)
+        errors += [f"{row.local} Contract refs: `{ref}` names nothing in the plan head" for ref in missing]
+        _, unknown = corpus.resolve_rules(rules, registry)
+        errors += [f"{row.local} Rules: UNKNOWN {miss}" for miss in unknown]
+        local_deps, key_deps, dep_warns = corpus.parse_deps_v2(row.deps_cell)
+        for w in dep_warns:
+            print(f"WARN  {row.local} {w.detail}", file=sys.stderr)
+        titles[row.local] = title
+        prepared_rows.append((row, title, body, rules, local_deps + key_deps))
+    if errors:
+        print("\n".join(f"ERROR {e}" for e in errors), file=sys.stderr)
+        return 2
+
+    try:
+        _, detail = client.request("GET", f"/api/public/items/{epic}")
+    except client.ApiError as exc:
+        print(f"plan-assemble: epic {epic}: {exc.message}", file=sys.stderr)
+        return refused(exc)
+    detail = detail if isinstance(detail, dict) else {}
+    if detail.get("kind") != "epic" or detail.get("status") == "canceled" or not detail.get("product"):
+        print(f"plan-assemble: {epic} is not an open epic (kind {detail.get('kind')}, status {detail.get('status')})",
+              file=sys.stderr)
+        return 3
+    product = detail["product"]
+
+    cur_bp_ver = detail.get("blueprint_version")
+    bp_changed = _blueprint_needs_sync(detail, head_text)
+    if isinstance(cur_bp_ver, int) and cur_bp_ver >= 0:
+        contract_version = (cur_bp_ver + 1) if (bp_changed and not args.dry_run) else cur_bp_ver
+    else:
+        contract_version = 0
+
+    items = []
+    for row, title, body, rules, deps in prepared_rows:
+        structured, mirror_warns = extract_structured_card_fields(
+            body, slice_map.get(row.local, ""), contract_version
+        )
+        for w in mirror_warns:
+            print(f"WARN  {row.local} {w}", file=sys.stderr)
+        item_payload = {
+            "ref": row.local, "kind": "task", "title": title, "body": body, "layer": row.layer,
+            "parent": epic, "depends_on": deps, "rules": rules,
+            "ac_refs": corpus.AC_REF_RE.findall(row.ac_refs), "status": "ready",
+        }
+        item_payload.update(structured)
+        items.append(item_payload)
+
+    if args.dry_run:
+        def validate(item):
+            payload = {k: v for k, v in item.items() if k not in ("ref", "depends_on")}
+            try:
+                return client.request("POST", f"/api/agent/products/{product}/items/validate", payload, agent=True)[1]
+            except client.ApiError as exc:
+                if exc.code == 1 and exc.api_code != "RULES_FAILED":
+                    try:
+                        return client.request(
+                            "POST",
+                            f"/api/agent/products/{product}/items/validate",
+                            strip_v3_fields(payload),
+                            agent=True,
+                        )[1]
+                    except client.ApiError as exc2:
+                        return exc2
+                return exc
+
+        with ThreadPoolExecutor(max_workers=VALIDATE_WORKERS) as pool:
+            results = list(pool.map(validate, items))
+        failed = False
+        for item, res in zip(items, results):
+            if isinstance(res, client.ApiError):
+                print(f"plan-assemble: {item['ref']}: {res.message}", file=sys.stderr)
+                return refused(res)
+            res = res if isinstance(res, dict) else {}
+            failed |= not res.get("ok")
+            for v in (res.get("violations") or []) + (res.get("warnings") or []):
+                print(f"{item['ref']} {violation_line(v)}")
+        print(f"plan-assemble: dry run, {len(items)} ticket(s) checked, nothing created or written")
+        return 3 if failed else 0
+
+    try:
+        _, res = client.request("POST", f"/api/agent/products/{product}/items/batch", {"items": items}, agent=True)
+    except client.ApiError as exc:
+        if exc.code == 1 and exc.api_code not in ("BATCH_FAILED", "RULES_FAILED"):
+            # Pre-v3 server may reject unknown v3 fields on /items/batch; retry with v2 payload.
+            try:
+                _, res = client.request(
+                    "POST",
+                    f"/api/agent/products/{product}/items/batch",
+                    {"items": [strip_v3_fields(i) for i in items]},
+                    agent=True,
+                )
+            except client.ApiError as exc2:
+                print_api_error(exc2)
+                return refused(exc2)
+        else:
+            print_api_error(exc)
+            return refused(exc)
+
+    keys = {str(i.get("ref")): str(i["key"]) for i in (res or {}).get("items") or []
+            if isinstance(i, dict) and i.get("key")}
+    for w in (res or {}).get("warnings") or []:
+        for v in (w or {}).get("violations") or []:
+            print(f"WARN  {w.get('ref', '?')} {violation_line(v)}", file=sys.stderr)
+    lacking = [ref for ref in order if ref not in keys]
+    if lacking:
+        print(f"plan-assemble: the batch response has no key for {', '.join(lacking)}; "
+              f"nothing written, fragments kept. The tickets it did create:", file=sys.stderr)
+        for ref in order:
+            if ref in keys:
+                print(f"  {ref} → {keys[ref]}", file=sys.stderr)
+        return 8
+    # Sync Epic Blueprint only AFTER POST /items/batch succeeds so a failed batch never mutates the epic.
+    if bp_changed:
+        sync_epic_blueprint(epic, detail, head_text)
+    listing = [f"{n}. {keys[ref]} — {titles[ref]}" for n, ref in enumerate(order, 1)]
+    text = slices_to_keys(head_text, keys) + f"\n\n{TICKETS_HEADING}\n\n" + "\n".join(listing) + "\n"
+    try:
+        out.write_text(text, encoding="utf-8")
+    except OSError as exc:
+        print(f"plan-assemble: cannot write {out}: {exc.strerror or exc}; the tickets exist:", file=sys.stderr)
+        for ref in order:
+            print(f"  {ref} → {keys[ref]}", file=sys.stderr)
+        return 2
+    if not args.keep:
+        shutil.rmtree(frag_dir)
+    print(out.relative_to(ROOT) if out.is_relative_to(ROOT) else out)
+    return 0
+
+
+def main(argv) -> int:
+    parser = argparse.ArgumentParser(prog="plan-assemble")
+    parser.add_argument("slug")
+    parser.add_argument("--out", help="plan path (default docs/plans/<today>-<slug>.md)")
+    parser.add_argument("--keep", action="store_true", help="keep the fragment directory")
+    parser.add_argument("--dry-run", action="store_true", help="check every ticket with Aijira, create nothing")
+    parser.add_argument("--ignore", action="append", default=[], metavar="PREFIX",
+                        help="skip paths under PREFIX in the scope check (repeatable)")
+    args = parser.parse_args(argv)
+
+    frag_dir = FRAGMENTS / args.slug
+    head_path = frag_dir / HEAD
+    if not head_path.is_file():
+        print(f"plan-assemble: {head_path.relative_to(ROOT)} not found", file=sys.stderr)
+        return 1
+    head = head_path.read_text(encoding="utf-8").rstrip("\n")
+    epic = corpus.plan_header_epic(head)
+    if not epic or corpus.V1_EPIC_RE.match(epic) or not corpus.ITEM_KEY_RE.match(epic):
+        print(f"plan-assemble: {HEAD} `**Epic:**` must be an Aijira item key such as `ACM-3`, got {epic or 'nothing'}",
+              file=sys.stderr)
+        return 1
+    ignore = tuple(ignore_prefix(p) for p in args.ignore)
+    if None in ignore:
+        bad = next(p for p, n in zip(args.ignore, ignore) if n is None)
+        print(f"plan-assemble: --ignore {bad!r} must name a folder or file inside the repo, "
+              "not the repo root", file=sys.stderr)
+        return 1
+    outside = changed_outside(ROOT, head_path, ignore)
+    if outside:
+        print(f"plan-assemble: {len(outside)} file(s) changed during planning outside docs/plans/; a researcher wrote "
+              "out of scope, or another task shares this checkout:", file=sys.stderr)
+        for rel in outside[:8]:
+            print(f"  {rel}", file=sys.stderr)
+        if len(outside) > 8:
+            print(f"  ... and {len(outside) - 8} more", file=sys.stderr)
+        return 2
+    return assemble(args, frag_dir, head_path, head, epic, out_path(args))
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

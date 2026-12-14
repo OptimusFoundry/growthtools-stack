@@ -1,0 +1,136 @@
+#!/usr/bin/env python3
+"""ledger — read and change the review ledger of one lane (see scripts/lib/review_ledger.py).
+
+    scripts/ledger add PATH --by NAME [--round N]            findings on stdin, one for each line:
+                                                             severity | file:line | rule | text
+    scripts/ledger add PATH --by NAME [--round N] --severity critical --at FILE:LINE [--rule ID] TEXT
+    scripts/ledger sign PATH --by NAME [--round N]
+    scripts/ledger fixed PATH ID [ID ...]
+    scripts/ledger dispute PATH ID REASON ...
+    scripts/ledger verify PATH ID [ID ...]
+    scripts/ledger reopen PATH ID [ID ...]
+    scripts/ledger follow-up PATH ID [ID ...]
+    scripts/ledger list PATH [--open] [--by NAME]
+    scripts/ledger status PATH
+
+An auditor runs `add` for its findings and then `sign`, also when it found nothing. The builder
+runs `fixed` for each row that it changed, or `dispute` with its reason for a row that it does not
+agree with. An auditor of a later round runs `verify` or `reopen` for each fixed or disputed row,
+and `add` for a new critical finding in the lines that the fix changed. Each command that changes
+the ledger holds its lock from the read to the write, so two auditors can write at one time.
+`follow-up` settles a row without a fix; the supervisor's caller decides that, not a builder.
+
+`list --open` prints the rows that still need work. `status` prints one summary line.
+Exit 0 ok; for `status`, exit 1 when a critical row is not settled; 2 usage or file error.
+Stdlib only.
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "lib"))
+import review_ledger as rl  # noqa: E402
+
+USAGE = __doc__.split("\n\n")[1]
+MOVES = {"fixed": "fixed", "verify": "verified", "reopen": "reopened", "follow-up": "follow-up"}
+
+
+def take(args: list, flag: str, default=None):
+    """Remove `flag VALUE` from args and return VALUE."""
+    if flag not in args:
+        return default
+    i = args.index(flag)
+    if i + 1 >= len(args):
+        raise rl.LedgerError(f"{flag} needs a value")
+    value = args[i + 1]
+    del args[i:i + 2]
+    return value
+
+
+def round_of(args: list) -> int:
+    value = take(args, "--round", "1")
+    if not value.isdigit() or int(value) < 1:
+        raise rl.LedgerError("--round needs a number from 1")
+    return int(value)
+
+
+def fmt(row: dict) -> str:
+    return (f"{row['id']} {row['severity']} {row['status']} {row['at']} [{row['rule']}] "
+            f"{row['finding']} (by {row['by']}, round {row['round']})")
+
+
+def main(argv: list) -> int:
+    if len(argv) < 2 or argv[0] not in ("add", "sign", "dispute", "list", "status", *MOVES):
+        print(USAGE, file=sys.stderr)
+        return 2
+    command, path, args = argv[0], argv[1], list(argv[2:])
+    try:
+        if command in ("list", "status"):
+            return run(command, path, args)
+        with rl.locked(path):
+            return run(command, path, args)
+    except rl.LedgerError as exc:
+        print(f"ledger: {exc}", file=sys.stderr)
+        return 2
+    except OSError as exc:
+        print(f"ledger: {path}: {exc}", file=sys.stderr)
+        return 2
+
+
+def run(command: str, path: str, args: list) -> int:
+    ledger = rl.load(path)
+    if command == "add":
+        by, rnd = take(args, "--by"), round_of(args)
+        if not by:
+            raise rl.LedgerError("add needs --by NAME")
+        severity, at, rule = take(args, "--severity"), take(args, "--at", ""), take(args, "--rule", "")
+        if severity:
+            ids = [rl.add(ledger, by, rnd, severity.lower(), at, rule, " ".join(args))]
+        else:
+            if args:
+                raise rl.LedgerError("give one finding with --severity, or the findings on stdin")
+            ids = [rl.add(ledger, by, rnd, *rl.parse_line(line)) for line in sys.stdin if line.strip()]
+        rl.save(path, ledger)
+        print(f"ledger: added {' '.join(ids) or 'nothing'}")
+    elif command == "sign":
+        by, rnd = take(args, "--by"), round_of(args)
+        if not by or args:
+            raise rl.LedgerError("sign needs --by NAME [--round N]")
+        rl.sign(ledger, by, rnd)
+        rl.save(path, ledger)
+        print(f"ledger: signed by {by}, round {rnd}")
+    elif command == "dispute":
+        if len(args) < 2:
+            raise rl.LedgerError("dispute needs one row ID and the reason")
+        rl.dispute(ledger, args[0], " ".join(args[1:]))
+        rl.save(path, ledger)
+        print(f"ledger: {args[0]} disputed")
+    elif command in MOVES:
+        if not args:
+            raise rl.LedgerError(f"{command} needs one or more row IDs")
+        rl.set_status(ledger, args, MOVES[command])
+        rl.save(path, ledger)
+        print(f"ledger: {' '.join(args)} {MOVES[command]}")
+    elif command == "list":
+        by = take(args, "--by")
+        only_open = "--open" in args
+        rows = ledger["rows"]
+        if only_open:
+            rows = [r for r in rows if r["status"] not in rl.SETTLED]
+        if by:
+            rows = [r for r in rows if r["by"] == by]
+        for row in rows:
+            print(fmt(row))
+        if not rows:
+            print("ledger: no rows")
+    else:
+        blocking = rl.blocking(ledger)
+        print(f"ledger: {rl.summary(ledger)}; blocking: {len(blocking)}")
+        return 1 if blocking else 0
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

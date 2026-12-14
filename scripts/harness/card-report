@@ -1,0 +1,115 @@
+#!/usr/bin/env python3
+"""Summarize builder runs from the subagent ledger, per card Shape.
+
+event-ledger.py writes one row per `backend-builder` / `frontend-builder` stop to the main
+checkout's .claude/logs/subagents.jsonl, also from a linked worktree. Each row has the card, its
+Shape, the builder's searches (grep, rg, find, ls and LSP calls), its `scripts/check` runs and its
+outcome. A card whose builder searched a lot lacked
+information; this report lists those cards so plan-writer can add it.
+
+Usage: scripts/harness/card-report [--ledger PATH] [--since YYYY-MM-DD] [--arm A|B]
+Exit 0 on a report, 1 when no builder row matches, 2 on a usage error or an unreadable ledger.
+Stdlib only.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import re
+import statistics
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent.parent
+
+
+def main_checkout(root: Path) -> Path:
+    """The main checkout when `root` is a linked worktree, since event-ledger.py writes there."""
+    try:
+        proc = subprocess.run(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                              cwd=root, capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return root
+    common = Path(proc.stdout.strip())
+    return common.parent if proc.returncode == 0 and common.name == ".git" else root
+
+
+LEDGER = main_checkout(ROOT) / ".claude" / "logs" / "subagents.jsonl"
+BUILDERS = ("backend-builder", "frontend-builder")
+TOP = 10
+
+
+def load(path: Path, since: str, arm: str) -> list:
+    rows = []
+    with path.open(encoding="utf-8") as fh:
+        for line in fh:
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(row, dict) or row.get("agent_type") not in BUILDERS or "searches" not in row:
+                continue
+            if since and str(row.get("ts") or "")[:10] < since:
+                continue
+            if arm and row.get("arm") != arm:
+                continue
+            rows.append(row)
+    return rows
+
+
+def percentile(values: list, pct: int) -> float:
+    ordered = sorted(values)
+    return ordered[max(math.ceil(len(ordered) * pct / 100) - 1, 0)]
+
+
+def number(value: float) -> str:
+    return f"{value:g}"
+
+
+def report(rows: list) -> str:
+    by_shape: dict = {}
+    for row in rows:
+        by_shape.setdefault(row.get("shape") or "unknown", []).append(row)
+    lines = [f"{'shape':<18} {'runs':>5} {'cards':>5} {'searches med':>12} {'p90':>5} {'checks med':>10} {'gap/failed':>10}"]
+    for shape in sorted(by_shape):
+        group = by_shape[shape]
+        searches = [int(r.get("searches") or 0) for r in group]
+        checks = [int(r.get("check_runs") or 0) for r in group]
+        bad = sum(1 for r in group if r.get("outcome") in ("card_gap", "failed"))
+        cards = len({r.get("card") or r.get("agent_id") for r in group})
+        lines.append(f"{shape:<18} {len(group):>5} {cards:>5} {number(statistics.median(searches)):>12} "
+                     f"{number(percentile(searches, 90)):>5} {number(statistics.median(checks)):>10} "
+                     f"{bad / len(group):>10.0%}")
+    lines += ["", f"Cards with the most searches (top {TOP}):"]
+    for row in sorted(rows, key=lambda r: -int(r.get("searches") or 0))[:TOP]:
+        lines.append(f"  {row.get('card') or '(no card)':<12} {row.get('shape') or 'unknown':<18} "
+                     f"{int(row.get('searches') or 0):>4} searches ({int(row.get('lsp_calls') or 0)} LSP)  "
+                     f"{row.get('outcome') or 'unknown'}")
+    return "\n".join(lines)
+
+
+def main(argv) -> int:
+    parser = argparse.ArgumentParser(prog="card-report", description="Searches and outcomes per builder card, by Shape.")
+    parser.add_argument("--ledger", default=str(LEDGER), help="subagent ledger (default .claude/logs/subagents.jsonl)")
+    parser.add_argument("--since", default="", metavar="DATE", help="only rows on or after YYYY-MM-DD")
+    parser.add_argument("--arm", default="", choices=["", "A", "B"], help="only rows from one harness arm")
+    args = parser.parse_args(argv)
+    if args.since and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", args.since):
+        parser.error(f"--since must be YYYY-MM-DD, got `{args.since}`")
+    try:
+        rows = load(Path(args.ledger), args.since, args.arm)
+    except OSError as exc:
+        print(f"card-report: cannot read {args.ledger}: {exc.strerror or exc}", file=sys.stderr)
+        return 2
+    if not rows:
+        print("card-report: no builder rows match; rows need the `searches` field event-ledger.py adds", file=sys.stderr)
+        return 1
+    print(report(rows))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -1,0 +1,1029 @@
+#!/usr/bin/env python3
+"""Lint the integration tests under every service's tests/ (backend-testing-rules TS-4, TS-10).
+
+    scripts/ci/integration-test-lint [paths...]       # no paths: the default scan
+    scripts/ci/integration-test-lint --cross-helpers  # per ticket, root-test helpers used across domains
+    scripts/ci/integration-test-lint --selftest
+
+Checks, each reported as `path:LINE: <check>: <message>` (exit 1 if any):
+  names           ids (M8, AC28, S1, CHORE-047, and the product's vars.ticket_prefix plus a
+                  number, such as ABC-12) and demo style in Go names, `name:` rows, t.Run
+                  literals and file names; word rule from D-ACC item 6 of
+                  docs/plans/2026-10-14-integration-test-layout.md
+  fixture-naming  exported names in tests/fixtures must end in Fixture/FixtureBuilder; no
+                  one-letter or generic locals (f, w, e, g, h, res, out, raw) in domain tests
+  direct-seeding  Exec calls, INSERT/UPDATE/DELETE literals and state-changing calls on the
+                  shared store handle in domain tests
+  placement       every tests/<dir> with tests is a recognised domain with a main_test.go
+
+Default scan: for each service that .harness/config.json declares (scripts/lib/services.py),
+tests/<domain>/*_test.go plus all of tests/fixtures and tests/testkit. Root tests/*_test.go
+files and tests/testenv are not scanned. A PATH must be under a declared service's tests/. If
+the declaration and the services/*/go.mod directories disagree, this stops with exit 2 and
+names the fix. Go is read with a small tokenizer rather than go/ast, so this needs only
+Python 3.9 and runs in well under a second.
+
+Data beside this script:
+  integration-test-lint.allow            real terms that look like ids, plus a [fixture-types]
+                                         section; shared by every service
+  integration-test-lint.<svc>.domains    root test file -> domain, ticket, for one service;
+                                         services/core may use integration-test-lint.domains
+A service without a domains file gets every check except placement, and no --cross-helpers.
+"""
+
+from __future__ import annotations
+
+import fnmatch
+import re
+import sys
+import tempfile
+from pathlib import Path
+from typing import NamedTuple
+
+SCRIPTS = Path(__file__).resolve().parent
+ROOT = SCRIPTS.parent.parent
+sys.path.insert(0, str(SCRIPTS.parent / "lib"))
+import services  # noqa: E402
+
+ALLOW_FILE = SCRIPTS / "integration-test-lint.allow"
+# services/core's domains file, named before other services had integration tests.
+DOMAINS_FILE = SCRIPTS / "integration-test-lint.domains"
+
+# Every test lives in a tests/<domain> package, so root test files get the names and direct-seeding
+# checks and any *_test.go left in tests/ fails placement.
+ROOT_FILES_EXEMPT = False
+
+HELPER_DIRS = ("fixtures", "testkit")
+SKIPPED_DIRS = ("testenv",)
+NOT_DIR_DOMAINS = ("root", "demos")
+STAYS_TICKET = "B24"
+
+ID_WORDS = frozenset({"m", "ac", "s", "chore", "feat", "bug", "spike", "ep", "ch"})
+DEMO_WORDS = frozenset({"demo", "walkthrough", "crosscut"})
+BAD_LOCALS = frozenset({"f", "w", "e", "g", "h", "res", "out", "raw"})
+EXEC_CALLS = frozenset({"Exec", "ExecContext", "NamedExec"})
+MUTATOR = re.compile(r"^(Create|Insert|Update|Delete|Set|Add|Put)(?![a-z])")
+SQL_START = re.compile(r"^(insert\s+into|update\s+[\w.\"]+\s+set|delete\s+from)\b", re.I)
+TEST_PREFIX = re.compile(r"^(Test|Benchmark|Fuzz|Example)(?![a-z])")
+WORD = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|[0-9]+")
+PAIRS = {"(": ")", "[": "]", "{": "}"}
+
+
+class Tok(NamedTuple):
+    kind: str  # id, str, raw, rune, num, p
+    text: str
+    line: int
+    end: int
+
+
+class Decl(NamedTuple):
+    kind: str  # func, method, type, var, const, short
+    name: str
+    line: int
+    top: bool
+    recv: str
+
+
+class Config(NamedTuple):
+    terms: list
+    fixture_types: set
+    domains: set | None  # None: the service has no domains file, so placement is not checked
+    domains_name: str = DOMAINS_FILE.name
+    prefix: tuple = ()  # the words of the product's ticket prefix
+
+
+def tokenize(src: str) -> list[Tok]:
+    toks: list[Tok] = []
+    i, n, line = 0, len(src), 1
+    while i < n:
+        c = src[i]
+        if c == "\n":
+            line += 1
+            i += 1
+        elif c in " \t\r\f\v":
+            i += 1
+        elif src.startswith("//", i):
+            j = src.find("\n", i)
+            i = n if j < 0 else j
+        elif src.startswith("/*", i):
+            j = src.find("*/", i + 2)
+            j = n if j < 0 else j + 2
+            line += src.count("\n", i, j)
+            i = j
+        elif c in "\"'":
+            j = i + 1
+            while j < n and src[j] != c and src[j] != "\n":
+                j += 2 if src[j] == "\\" else 1
+            toks.append(Tok("str" if c == '"' else "rune", src[i + 1:j], line, line))
+            i = j + 1
+        elif c == "`":
+            j = src.find("`", i + 1)
+            j = n if j < 0 else j
+            text = src[i + 1:j]
+            span = text.count("\n")
+            toks.append(Tok("raw", text, line, line + span))
+            line += span
+            i = j + 1
+        elif c.isalpha() or c == "_":
+            j = i + 1
+            while j < n and (src[j].isalnum() or src[j] == "_"):
+                j += 1
+            toks.append(Tok("id", src[i:j], line, line))
+            i = j
+        elif c.isdigit() or (c == "." and i + 1 < n and src[i + 1].isdigit()):
+            j = i + 1
+            while j < n and (src[j].isalnum() or src[j] in "_."):
+                j += 1
+            toks.append(Tok("num", src[i:j], line, line))
+            i = j
+        elif src.startswith(":=", i):
+            toks.append(Tok("p", ":=", line, line))
+            i += 2
+        else:
+            toks.append(Tok("p", c, line, line))
+            i += 1
+    return toks
+
+
+def is_p(tok: Tok, text: str) -> bool:
+    return tok.kind == "p" and tok.text == text
+
+
+def closing(toks: list[Tok], i: int) -> int:
+    open_, close = toks[i].text, PAIRS[toks[i].text]
+    depth = 0
+    for j in range(i, len(toks)):
+        if toks[j].kind != "p":
+            continue
+        if toks[j].text == open_:
+            depth += 1
+        elif toks[j].text == close:
+            depth -= 1
+            if depth == 0:
+                return j
+    return -1
+
+
+def entry_names(toks: list[Tok], k: int, multi: bool) -> list[Tok]:
+    names: list[Tok] = []
+    while k < len(toks) and toks[k].kind == "id":
+        names.append(toks[k])
+        if multi and k + 1 < len(toks) and is_p(toks[k + 1], ","):
+            k += 2
+        else:
+            break
+    return names if multi else names[:1]
+
+
+def receiver_type(inner: list[Tok]) -> str:
+    ids: list[str] = []
+    for t in inner:
+        if is_p(t, "["):
+            break
+        if t.kind == "id":
+            ids.append(t.text)
+    return ids[-1] if ids else ""
+
+
+def func_decl(toks: list[Tok], i: int, top: bool) -> list[Decl]:
+    if i + 1 >= len(toks):
+        return []
+    nxt = toks[i + 1]
+    if nxt.kind == "id":
+        return [Decl("func", nxt.text, nxt.line, top, "")]
+    if is_p(nxt, "("):
+        close = closing(toks, i + 1)
+        if close < 0 or close + 2 >= len(toks):
+            return []
+        name = toks[close + 1]
+        if name.kind == "id" and is_p(toks[close + 2], "("):
+            return [Decl("method", name.text, name.line, top, receiver_type(toks[i + 2:close]))]
+    return []
+
+
+def kw_decls(toks: list[Tok], i: int, top: bool) -> list[Decl]:
+    kind = toks[i].text
+    multi = kind != "type"
+    j = i + 1
+    if j >= len(toks):
+        return []
+    found: list[Tok] = []
+    if is_p(toks[j], "("):
+        close = closing(toks, j)
+        if close < 0:
+            return []
+        nest, prev_end = 0, -1
+        for k in range(j + 1, close):
+            tk = toks[k]
+            if nest == 0 and tk.kind == "id" and tk.line > prev_end:
+                found += entry_names(toks, k, multi)
+            if tk.kind == "p" and tk.text in "([{":
+                nest += 1
+            elif tk.kind == "p" and tk.text in ")]}":
+                nest -= 1
+            prev_end = tk.end
+    elif toks[j].kind == "id":
+        found = entry_names(toks, j, multi)
+    return [Decl(kind, t.text, t.line, top, "") for t in found]
+
+
+def short_decls(toks: list[Tok], i: int) -> list[Decl]:
+    out: list[Decl] = []
+    j = i - 1
+    while j >= 0 and toks[j].kind == "id":
+        out.append(Decl("short", toks[j].text, toks[j].line, False, ""))
+        if j >= 1 and is_p(toks[j - 1], ","):
+            j -= 2
+        else:
+            break
+    return out
+
+
+def declarations(toks: list[Tok]) -> list[Decl]:
+    out: list[Decl] = []
+    depth = 0
+    for i, t in enumerate(toks):
+        if t.kind == "p":
+            if t.text == "{":
+                depth += 1
+            elif t.text == "}":
+                depth -= 1
+            elif t.text == ":=":
+                out += short_decls(toks, i)
+        elif t.kind == "id" and t.text == "func":
+            out += func_decl(toks, i, depth == 0)
+        elif t.kind == "id" and t.text in ("type", "var", "const"):
+            out += kw_decls(toks, i, depth == 0)
+    return out
+
+
+def words(name: str) -> list[str]:
+    return [w.lower() for w in WORD.findall(name)]
+
+
+def blank(ws: list[str], term: list[str]) -> list[str]:
+    # Blanked, not deleted, so removing a term never makes two unrelated words adjacent.
+    if not term:
+        return ws
+    out: list[str] = []
+    i = 0
+    while i < len(ws):
+        if ws[i:i + len(term)] == term:
+            out += [""] * len(term)
+            i += len(term)
+        else:
+            out.append(ws[i])
+            i += 1
+    return out
+
+
+def bad_word(name: str, terms: list, prefix: tuple = ()) -> str:
+    ws = words(name)
+    for term in terms:
+        ws = blank(ws, term)
+    for i, w in enumerate(ws):
+        if w in DEMO_WORDS:
+            return 'the demo-style word "%s"' % w
+        if w in ID_WORDS and i + 1 < len(ws) and ws[i + 1].isdigit():
+            return 'the id "%s%s"' % (w, ws[i + 1])
+        n = len(prefix)
+        if n and tuple(ws[i:i + n]) == prefix and i + n < len(ws) and ws[i + n].isdigit():
+            return 'the ticket id "%s%s"' % ("".join(prefix), ws[i + n])
+    return ""
+
+
+def shorten(name: str) -> str:
+    name = " ".join(name.split())
+    return name if len(name) <= 60 else name[:57] + "..."
+
+
+def name_items(toks: list[Tok], decls: list[Decl]) -> list:
+    items = [(d.name, d.line) for d in decls]
+    n = len(toks)
+    for i, t in enumerate(toks):
+        if t.kind == "id" and t.text == "name" and i + 2 < n and is_p(toks[i + 1], ":") and toks[i + 2].kind in ("str", "raw"):
+            items.append((toks[i + 2].text, toks[i + 2].line))
+        elif is_p(t, ".") and i + 3 < n and toks[i + 1].text == "Run" and is_p(toks[i + 2], "(") and toks[i + 3].kind in ("str", "raw"):
+            items.append((toks[i + 3].text, toks[i + 3].line))
+    return items
+
+
+def suffixed(name: str) -> bool:
+    return name.endswith("Fixture") or name.endswith("FixtureBuilder")
+
+
+def fixture_decl_errors(decls: list[Decl], fixture_types: set) -> list:
+    out = []
+    for d in decls:
+        if not d.top:
+            continue
+        exported = d.name[:1].isupper()
+        if d.kind == "func" and exported and not suffixed(d.name):
+            out.append((d.line, "exported func %s must end in Fixture or FixtureBuilder" % d.name))
+        elif d.kind == "type" and exported and not suffixed(d.name) and d.name not in fixture_types:
+            out.append((d.line, "exported type %s must end in Fixture or FixtureBuilder (enum and option types go in the allowlist)" % d.name))
+        elif d.kind == "method":
+            if not suffixed(d.recv) and d.recv not in fixture_types:
+                out.append((d.line, "method %s hangs off %s; method sets belong to *Fixture and *FixtureBuilder types" % (d.name, d.recv)))
+            if d.name == "Build" and not d.recv.endswith("FixtureBuilder"):
+                out.append((d.line, "Build must be a method of a *FixtureBuilder, not %s" % d.recv))
+    return out
+
+
+def is_handle_expr(rhs: list[Tok]) -> bool:
+    texts = [t.text for t in rhs]
+    if texts[-3:] == ["GlobalEnv", ".", "DB"] or texts[-4:] == [".", "AccountStore", "(", ")"]:
+        return True
+    k = 2 if len(rhs) > 2 and rhs[0].kind == "id" and is_p(rhs[1], ".") else 0
+    return k + 1 < len(rhs) and rhs[k].text == "SharedStore" and is_p(rhs[k + 1], "(") and closing(rhs, k + 1) == len(rhs) - 1
+
+
+def store_aliases(toks: list[Tok]) -> set:
+    aliases = set()
+    for j, t in enumerate(toks):
+        if not is_p(t, ":=") or j == 0 or toks[j - 1].kind != "id" or (j >= 2 and is_p(toks[j - 2], ",")):
+            continue
+        k = j + 1
+        while k < len(toks) and toks[k].line == t.line and not is_p(toks[k], ";") and not is_p(toks[k], "{"):
+            k += 1
+        rhs = toks[j + 1:k]
+        if rhs and is_handle_expr(rhs):
+            aliases.add(toks[j - 1].text)
+    return aliases
+
+
+def handle_end(toks: list[Tok], i: int) -> int:
+    t, n = toks[i], len(toks)
+    if t.kind == "id" and t.text == "GlobalEnv" and i + 2 < n and is_p(toks[i + 1], ".") and toks[i + 2].text == "DB":
+        return i + 3
+    if t.kind == "id" and t.text == "SharedStore" and i + 1 < n and is_p(toks[i + 1], "("):
+        close = closing(toks, i + 1)
+        return close + 1 if close >= 0 else -1
+    if is_p(t, ".") and i + 3 < n and toks[i + 1].text == "AccountStore" and is_p(toks[i + 2], "(") and is_p(toks[i + 3], ")"):
+        return i + 4
+    return -1
+
+
+def seeding_errors(toks: list[Tok]) -> list:
+    out = []
+    aliases = store_aliases(toks)
+    n = len(toks)
+    for i, t in enumerate(toks):
+        if is_p(t, ".") and i + 2 < n and toks[i + 1].kind == "id" and toks[i + 1].text in EXEC_CALLS and is_p(toks[i + 2], "("):
+            out.append((toks[i + 1].line, "%s call seeds or mutates state directly; build it with a fixture" % toks[i + 1].text))
+        elif t.kind in ("str", "raw"):
+            text = t.text.replace("\\n", " ").replace("\\t", " ").strip()
+            if SQL_START.match(text):
+                out.append((t.line, "SQL literal seeds or mutates state directly; build it with a fixture"))
+        end = handle_end(toks, i)
+        if end >= 0 and end + 2 < n and is_p(toks[end], ".") and toks[end + 1].kind == "id" and MUTATOR.match(toks[end + 1].text) and is_p(toks[end + 2], "("):
+            out.append((toks[end + 1].line, "%s on the shared store handle mutates state directly; build it with a fixture" % toks[end + 1].text))
+        if t.kind == "id" and t.text in aliases and not (i and is_p(toks[i - 1], ".")) and i + 3 < n and is_p(toks[i + 1], ".") and MUTATOR.match(toks[i + 2].text) and is_p(toks[i + 3], "("):
+            out.append((toks[i + 2].line, "%s on the shared store handle mutates state directly; build it with a fixture" % toks[i + 2].text))
+    return out
+
+
+def lint_source(src: str, shown: str, role: str, is_test: bool, cfg: Config) -> list:
+    toks = tokenize(src)
+    decls = declarations(toks)
+    out = []
+    base = shown.rsplit("/", 1)[-1]
+    stem = base[:-3] if base.endswith(".go") else base
+    for name, line in [(stem, 1)] + name_items(toks, decls):
+        hit = bad_word(name, cfg.terms, cfg.prefix)
+        if hit:
+            out.append((shown, line, "names", '"%s" has %s; name the behaviour under test' % (shorten(name), hit)))
+    if role == "fixtures":
+        for line, msg in fixture_decl_errors(decls, cfg.fixture_types):
+            out.append((shown, line, "fixture-naming", msg))
+    elif role == "domain" and is_test:
+        for d in decls:
+            if d.kind in ("var", "short") and d.name in BAD_LOCALS:
+                out.append((shown, d.line, "fixture-naming", 'local variable "%s" says nothing about what it holds; name it for the value (TS-10)' % d.name))
+        for line, msg in seeding_errors(toks):
+            out.append((shown, line, "direct-seeding", msg))
+    return out
+
+
+def shown_path(path: Path, base: Path) -> str:
+    try:
+        return path.resolve().relative_to(base.resolve()).as_posix()
+    except ValueError:
+        return str(path)
+
+
+def role_for(path: Path, tests_dir: Path) -> str:
+    try:
+        parts = path.resolve().relative_to(tests_dir.resolve()).parts
+    except ValueError:
+        for helper in HELPER_DIRS:
+            if helper in path.resolve().parent.parts:
+                return helper
+        return "domain"
+    if len(parts) <= 1:
+        return "root"
+    if parts[0] in SKIPPED_DIRS:
+        return "skip"
+    return parts[0] if parts[0] in HELPER_DIRS else "domain"
+
+
+def go_files(d: Path, cache: dict) -> list:
+    """Sorted *.go files under d; collect and placement share one walk per directory."""
+    if d not in cache:
+        cache[d] = sorted(d.rglob("*.go"))
+    return cache[d]
+
+
+def dir_files(d: Path, cache: dict) -> list:
+    if d.name in HELPER_DIRS:
+        return [(p, d.name) for p in go_files(d, cache)]
+    return [(p, "domain") for p in go_files(d, cache) if p.name.endswith("_test.go")]
+
+
+def collect(tests_dir: Path, paths, root_exempt: bool, cache: dict) -> list:
+    files: list = []
+    if paths is None or any(p.resolve() == tests_dir.resolve() for p in paths):
+        for d in sorted(tests_dir.iterdir()):
+            if d.is_dir() and not d.name.startswith(".") and d.name not in SKIPPED_DIRS:
+                files += dir_files(d, cache)
+        if not root_exempt:
+            files += [(p, "domain") for p in sorted(tests_dir.glob("*_test.go"))]
+        return files
+    for p in paths:
+        found = go_files(p, cache) if p.is_dir() else [p]
+        for q in found:
+            role = role_for(q, tests_dir)
+            if role == "skip" or (role == "root" and root_exempt):
+                continue
+            if role in HELPER_DIRS or q.name.endswith("_test.go") or not p.is_dir():
+                files.append((q, role if role != "root" else "domain"))
+    return files
+
+
+def top_dirs(tests_dir: Path, paths):
+    if paths is None:
+        return None
+    out = set()
+    for p in paths:
+        d = p if p.is_dir() else p.parent
+        try:
+            parts = d.resolve().relative_to(tests_dir.resolve()).parts
+        except ValueError:
+            continue
+        out.add(parts[0] if parts else ".")
+    return out
+
+
+def placement(tests_dir: Path, base: Path, domains: set, only, root_exempt: bool, cache: dict, domains_name: str) -> list:
+    out = []
+    for d in sorted(tests_dir.iterdir()):
+        if not d.is_dir() or d.name.startswith(".") or d.name in SKIPPED_DIRS:
+            continue
+        if only is not None and d.name not in only:
+            continue
+        tests = [p for p in go_files(d, cache) if p.name.endswith("_test.go")]
+        if d.name in HELPER_DIRS:
+            for t in tests:
+                out.append((shown_path(t, base), 1, "placement", "%s is a helper package and must not hold test files" % d.name))
+            continue
+        if not tests:
+            continue
+        if d.name not in domains:
+            out.append((shown_path(d, base), 1, "placement", "tests/%s is not a recognised domain (see %s)" % (d.name, domains_name)))
+        if not (d / "main_test.go").is_file():
+            out.append((shown_path(d, base), 1, "placement", "tests/%s has no main_test.go" % d.name))
+    if not root_exempt and (only is None or "." in only):
+        for t in sorted(tests_dir.glob("*_test.go")):
+            out.append((shown_path(t, base), 1, "placement", "*_test.go directly in tests/; move it into a domain package"))
+    return out
+
+
+def lint_tree(tests_dir: Path, base: Path, cfg: Config, paths=None, root_exempt: bool = ROOT_FILES_EXEMPT):
+    cache: dict = {}
+    files = collect(tests_dir, paths, root_exempt, cache)
+    out = []
+    for path, role in files:
+        src = path.read_text(encoding="utf-8", errors="replace")
+        out += lint_source(src, shown_path(path, base), role, path.name.endswith("_test.go"), cfg)
+    if cfg.domains is not None:
+        out += placement(tests_dir, base, cfg.domains, top_dirs(tests_dir, paths), root_exempt, cache, cfg.domains_name)
+    return sorted(set(out)), len(files)
+
+
+def report(violations: list, nfiles: int):
+    if violations:
+        return "\n".join("%s:%d: %s: %s" % v for v in violations), 1
+    return "integration-test-lint: ok (%d files)" % nfiles, 0
+
+
+def load_allow(path: Path):
+    terms: list = []
+    types: set = set()
+    section = ""
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if not line:
+            continue
+        if line.startswith("["):
+            section = line.strip("[] ")
+        elif section == "fixture-types":
+            types.add(line)
+        else:
+            terms.append(words(line))
+    terms.sort(key=len, reverse=True)
+    return terms, types
+
+
+def load_domains(path: Path) -> list:
+    rules = []
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if not line:
+            continue
+        parts = line.split()
+        if len(parts) != 3:
+            raise SystemExit("integration-test-lint: bad line in %s: %r" % (path.name, raw))
+        rules.append((parts[0], parts[1], parts[2]))
+    return rules
+
+
+def domain_names(rules: list) -> set:
+    return {d for _, d, _ in rules if d not in NOT_DIR_DOMAINS} | {"runner"}
+
+
+def domains_file(svc, data: Path = SCRIPTS):
+    """The service's domains file, or None when it has none."""
+    for cand in (data / ("integration-test-lint.%s.domains" % svc.name), data / DOMAINS_FILE.name):
+        if cand.is_file() and (cand.name != DOMAINS_FILE.name or svc.name == "core"):
+            return cand
+    return None
+
+
+def load_config(svc, data: Path = SCRIPTS, repo: Path = ROOT) -> Config:
+    allow = data / ALLOW_FILE.name
+    terms, types = load_allow(allow) if allow.is_file() else ([], set())
+    prefix = tuple(words(services.config_var(str(repo), "ticket_prefix") or ""))
+    rules = domains_file(svc, data)
+    if rules is None:
+        return Config(terms, types, None, prefix=prefix)
+    return Config(terms, types, domain_names(load_domains(rules)), rules.name, prefix)
+
+
+class StrayPath(Exception):
+    """A PATH that is not under a declared service's tests/."""
+
+
+def service_trees(repo: Path, paths):
+    """[(service, tests dir, its paths or None)] for every declared service that has a tests/ dir."""
+    trees = [(svc, repo / svc.tests) for svc in services.services(str(repo)) if (repo / svc.tests).is_dir()]
+    if paths is None:
+        return [(svc, tests, None) for svc, tests in trees]
+    picked: dict = {}
+    for p in paths:
+        try:
+            rel = p.resolve().relative_to(repo.resolve()).as_posix()
+        except ValueError:
+            raise StrayPath(str(p))
+        if not services.in_tests(str(repo), rel):
+            raise StrayPath(rel)
+        picked.setdefault(services.service_of(str(repo), rel), []).append(p)
+    return [(svc, tests, picked[svc]) for svc, tests in trees if svc in picked]
+
+
+def lint_services(repo: Path, paths=None, data: Path = SCRIPTS):
+    """Every declared service's tests, linted with that service's config: (violations, file count)."""
+    violations: list = []
+    nfiles = 0
+    for svc, tests, chosen in service_trees(repo, paths):
+        found, n = lint_tree(tests, repo, load_config(svc, data, repo), chosen)
+        violations += found
+        nfiles += n
+    return sorted(set(violations)), nfiles
+
+
+def lookup(rules: list, name: str):
+    for pattern, domain, ticket in rules:
+        if fnmatch.fnmatchcase(name, pattern):
+            return domain, ticket
+    return None
+
+
+def ticket_key(ticket: str) -> int:
+    return int(ticket[1:]) if re.fullmatch(r"B\d+", ticket) else 10**6
+
+
+def cross_helpers(tests_dir: Path, rules: list, warn, rules_name: str = DOMAINS_FILE.name) -> list:
+    place: dict = {}
+    toks: dict = {}
+    for path in sorted(tests_dir.glob("*_test.go")):
+        hit = lookup(rules, path.name)
+        if hit is None:
+            warn("integration-test-lint: %s is not in %s; treating it as root %s" % (path.name, rules_name, STAYS_TICKET))
+            hit = ("root", STAYS_TICKET)
+        place[path.name] = hit
+        toks[path.name] = tokenize(path.read_text(encoding="utf-8", errors="replace"))
+
+    definer: dict = {}
+    for fname, tk in toks.items():
+        for d in declarations(tk):
+            if d.top and d.kind in ("func", "type", "var", "const") and d.name not in ("_", "init") and not TEST_PREFIX.match(d.name):
+                definer.setdefault(d.name, fname)
+
+    users: dict = {}
+    for fname, tk in toks.items():
+        for i, t in enumerate(tk):
+            if t.kind == "id" and definer.get(t.text, fname) != fname and not (i and is_p(tk[i - 1], ".")):
+                users.setdefault(t.text, set()).add(fname)
+
+    groups: dict = {}
+    for helper, user_files in users.items():
+        home = definer[helper]
+        if all(place[u][0] == place[home][0] for u in user_files):
+            continue
+        ticket = min([place[home][1]] + [place[u][1] for u in user_files], key=ticket_key)
+        groups.setdefault(ticket, {}).setdefault(home, []).append(helper)
+
+    domain_of: dict = {}
+    for _, domain, ticket in rules:
+        domain_of.setdefault(ticket, domain)
+    lines: list = []
+    stays = 0
+    for ticket in sorted(groups, key=ticket_key):
+        by_file = groups[ticket]
+        count = sum(len(v) for v in by_file.values())
+        if ticket == STAYS_TICKET:
+            stays += count
+            continue
+        if lines:
+            lines.append("")
+        lines.append("## %s %s (%d)" % (ticket, domain_of.get(ticket, "?"), count))
+        for fname in sorted(by_file):
+            lines.append("%s: %s" % (fname, ", ".join(sorted(by_file[fname]))))
+    if lines:
+        lines.append("")
+    lines.append("# stays in root until B23/B24: %d helpers" % stays)
+    return lines
+
+
+def selftest() -> int:
+    fails: list = []
+    cfg = Config([words(t) for t in ("S3", "OAuth2", "SHA256", "Base64")], {"TierName", "OrgRole"}, {"auth", "runner"})
+    cfg.terms.sort(key=len, reverse=True)
+    main_go = "package %s\n\nfunc TestMain(m *testing.M) {}\n"
+
+    def build(tmp: str, files: dict) -> Path:
+        base = Path(tmp)
+        for rel, src in files.items():
+            path = base / "services" / "core" / "tests" / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(src, encoding="utf-8")
+        return base
+
+    def run(files: dict, root_exempt: bool = True, paths=None):
+        with tempfile.TemporaryDirectory(prefix="integration-test-lint-selftest-") as tmp:
+            base = build(tmp, files)
+            tests_dir = base / "services" / "core" / "tests"
+            chosen = None if paths is None else [tests_dir / p for p in paths]
+            return lint_tree(tests_dir, base, cfg, chosen, root_exempt)
+
+    def line_of(src: str, marker: str) -> int:
+        for no, text in enumerate(src.splitlines(), 1):
+            if marker in text:
+                return no
+        fails.append("selftest bug: marker %r not in source" % marker)
+        return 0
+
+    def expect(found: list, rel: str, src: str, marker: str, check: str, flagged: bool) -> None:
+        line = line_of(src, marker)
+        path = "services/core/tests/" + rel
+        got = any(v[0] == path and v[1] == line and v[2] == check for v in found)
+        if got != flagged:
+            fails.append("%s: %r %s %s" % (rel, marker, "was not flagged by" if flagged else "was flagged by", check))
+
+    toks = tokenize("a := `x\ny`\nb := '}'\n// c\nd /* e\n */ f \"}\"")
+    if [(t.text, t.line) for t in toks if t.kind == "id"] != [("a", 1), ("b", 3), ("d", 5), ("f", 6)]:
+        fails.append("tokenizer lines or comments are wrong: %s" % toks)
+    if sum(1 for t in toks if is_p(t, "}")) != 0:
+        fails.append("tokenizer counted a brace inside a literal")
+
+    # The .allow and .domains data files are the product's; the harness repo ships neither.
+    if ALLOW_FILE.is_file() and DOMAINS_FILE.is_file():
+        allow_terms, allow_types = load_allow(ALLOW_FILE)
+        for term in ("S3", "OAuth2", "SHA256", "Base64"):
+            if words(term) not in allow_terms:
+                fails.append("%s is missing from %s" % (term, ALLOW_FILE.name))
+        if not {"TierName", "OrgRole"} <= allow_types:
+            fails.append("[fixture-types] must list TierName and OrgRole")
+        rules = load_domains(DOMAINS_FILE)
+        for name, want in (("runner_pending_x_test.go", ("runner", "B24")), ("auth_test.go", ("auth", "B5"))):
+            if lookup(rules, name) != want:
+                fails.append("%s maps to %s, want %s" % (name, lookup(rules, name), want))
+    else:
+        print("SKIP the product data checks: %s or %s not present" % (ALLOW_FILE.name, DOMAINS_FILE.name))
+
+    names_src = """package auth
+
+func TestM8_ChainDemo(t *testing.T) {}
+func m8ProjectEventsDemo() {}
+var AC28 = 1
+func localValues() {
+	ac39 := 1
+	S1 := 2
+	_, _ = ac39, S1
+	t.Run("CHORE-047 closes the run", nil)
+	rows := []row{{name: "walkthrough of billing"}}
+	_ = rows
+}
+func TestS3Bucket(t *testing.T) {}
+var OAuth2Config = 1
+func SHA256Sum() {}
+const Base64Alphabet = "x"
+func S3AC28() {}
+func TestStatuses(t *testing.T) {
+	t.Run("400 invalid name", nil)
+	_ = row{name: "401 no token"}
+}
+"""
+    found, _ = run({"auth/main_test.go": main_go % "auth", "auth/names_test.go": names_src, "auth/m8_chain_test.go": "package auth\n", "auth/payment_demo_test.go": "package auth\n"})
+    for marker in ("TestM8_ChainDemo", "m8ProjectEventsDemo", "var AC28", "ac39 := 1", "S1 := 2", "CHORE-047", "walkthrough of billing", "S3AC28"):
+        expect(found, "auth/names_test.go", names_src, marker, "names", True)
+    for marker in ("TestS3Bucket", "OAuth2Config", "SHA256Sum", "Base64Alphabet", "400 invalid name", "401 no token"):
+        expect(found, "auth/names_test.go", names_src, marker, "names", False)
+    for rel in ("auth/m8_chain_test.go", "auth/payment_demo_test.go"):
+        expect(found, rel, "x", "x", "names", True)
+
+    fixtures_src = """package fixtures
+
+type UserFixture struct{}
+type Helper struct{}
+type TierName string
+const TierFree TierName = "free"
+var Exported = 1
+func NewUserFixture() int { return 1 }
+func MakeUser() int { return 1 }
+func unexported() {}
+func (u UserFixture) Do() {}
+func (h Helper) Do() {}
+func (b UserFixture) Build() {}
+type UserFixtureBuilder struct{}
+func (b *UserFixtureBuilder) Build() int { return 1 }
+"""
+    locals_src = """package auth
+
+func TestLocals(t *testing.T) {
+	f := 1
+	var w int
+	for _, e := range items {
+		_ = e
+	}
+	g, h := 1, 2
+	res := 1
+	out := 2
+	raw := 3
+	userFixture := 4
+}
+"""
+    found, _ = run({"auth/main_test.go": main_go % "auth", "fixtures/user.go": fixtures_src, "auth/locals_test.go": locals_src})
+    for marker in ("type Helper", "func MakeUser", "func (h Helper) Do", "func (b UserFixture) Build"):
+        expect(found, "fixtures/user.go", fixtures_src, marker, "fixture-naming", True)
+    for marker in ("type UserFixture ", "type TierName", "const TierFree", "var Exported", "NewUserFixture", "unexported", "func (u UserFixture) Do", "func (b *UserFixtureBuilder) Build"):
+        expect(found, "fixtures/user.go", fixtures_src, marker, "fixture-naming", False)
+    for marker in ("f := 1", "var w int", "range items", "g, h := 1, 2", "res := 1", "out := 2", "raw := 3"):
+        expect(found, "auth/locals_test.go", locals_src, marker, "fixture-naming", True)
+    expect(found, "auth/locals_test.go", locals_src, "userFixture := 4", "fixture-naming", False)
+    pair_line = line_of(locals_src, "g, h := 1, 2")
+    if len([v for v in found if v[0].endswith("locals_test.go") and v[1] == pair_line and v[2] == "fixture-naming"]) != 2:
+        fails.append("g, h := ... should report both g and h")
+
+    seeding_src = """package auth
+
+func TestSeeding(t *testing.T) {
+	database.Exec("select 1")
+	database.ExecContext(ctx, "select 1")
+	database.NamedExec("select 1", nil)
+	insertSQL := "INSERT INTO t VALUES (1)"
+	updateSQL := `
+		UPDATE accounts SET a = 1`
+	deleteSQL := "delete from t where 1 = 1"
+	testenv.GlobalEnv.DB.CreateThing(ctx)
+	db := testenv.GlobalEnv.DB
+	db.UpdateThing(ctx)
+	store := testkit.SharedStore(t)
+	store.AddMember(ctx)
+	acct := env.AccountStore().SetFoo()
+	testkit.SharedStore(t).PutThing(ctx)
+	testenv.GlobalEnv.DB.GetThing(ctx)
+	db.ListThings(ctx)
+	store.GetFoo()
+	_ = "update failed"
+	_ = "Settings"
+	_ = "SELECT 1"
+}
+"""
+    found, _ = run({"auth/main_test.go": main_go % "auth", "auth/seeding_test.go": seeding_src})
+    for marker in ("database.Exec(", "database.ExecContext(", "database.NamedExec(", "INSERT INTO", "updateSQL := `", "delete from", "GlobalEnv.DB.CreateThing", "db.UpdateThing", "store.AddMember", "SetFoo", "PutThing"):
+        expect(found, "auth/seeding_test.go", seeding_src, marker, "direct-seeding", True)
+    for marker in ("db := testenv", "store := testkit", "GlobalEnv.DB.GetThing", "db.ListThings", "store.GetFoo", '"update failed"', '"Settings"', '"SELECT 1"'):
+        expect(found, "auth/seeding_test.go", seeding_src, marker, "direct-seeding", False)
+
+    root_src = "package tests\n\nfunc TestM8Demo(t *testing.T) {\n\tdb.Exec(\"select 1\")\n}\n"
+    placement_files = {
+        "auth/main_test.go": main_go % "auth",
+        "auth/a_test.go": "package auth\n",
+        "runner/a_test.go": "package runner\n",
+        "rogue/main_test.go": main_go % "rogue",
+        "rogue/a_test.go": "package rogue\n",
+        "fixtures/bad_test.go": "package fixtures\n",
+        "testenv/stub_test.go": "package testenv\n",
+        "main_test.go": main_go % "tests",
+        "root_extra_test.go": root_src,
+    }
+    found, _ = run(placement_files)
+    got = {(v[0], v[2]) for v in found}
+    want = {
+        ("services/core/tests/runner", "placement"),
+        ("services/core/tests/rogue", "placement"),
+        ("services/core/tests/fixtures/bad_test.go", "placement"),
+    }
+    if got != want:
+        fails.append("placement with root exempt: got %s, want %s" % (sorted(got), sorted(want)))
+    msgs = " | ".join(v[3] for v in found)
+    if "no main_test.go" not in msgs or "not a recognised domain" not in msgs or "helper package" not in msgs:
+        fails.append("placement messages are wrong: %s" % msgs)
+    found, _ = run(placement_files, root_exempt=False)
+    got = {(v[0], v[2]) for v in found}
+    for item in (("services/core/tests/root_extra_test.go", "placement"), ("services/core/tests/main_test.go", "placement"), ("services/core/tests/root_extra_test.go", "names"), ("services/core/tests/root_extra_test.go", "direct-seeding")):
+        if item not in got:
+            fails.append("root files are not checked once the exemption is off: missing %s" % (item,))
+
+    passing = {
+        "auth/main_test.go": main_go % "auth",
+        "auth/api_widgets_test.go": """package auth
+
+func TestWidgetsAPI(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name   string
+		status int
+	}{
+		{name: "401 no token", status: 401},
+		{name: "403 viewer role", status: 403},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			userFixture := fixtures.NewUserFixture(t).Build()
+			_ = userFixture
+			_ = testenv.GlobalEnv.DB.GetThing(ctx)
+		})
+	}
+}
+""",
+        "runner/main_test.go": main_go % "runner",
+        "fixtures/widget.go": "package fixtures\n\ntype WidgetFixture struct{}\ntype WidgetFixtureBuilder struct{}\nfunc NewWidgetFixture() *WidgetFixtureBuilder { return nil }\nfunc (b *WidgetFixtureBuilder) Build() WidgetFixture { return WidgetFixture{} }\n",
+        "testkit/wait.go": "package testkit\n\nfunc WaitFor() {}\n",
+        "testenv/anything_test.go": "package testenv\n\nfunc TestM8Demo(t *testing.T) { db.Exec(\"x\") }\n",
+        "root_ok_test.go": root_src,
+    }
+    found, nfiles = run(passing)
+    text, code = report(found, nfiles)
+    if (text, code) != ("integration-test-lint: ok (5 files)", 0):
+        fails.append("passing tree should be ok (5 files), got %r exit %d" % (text, code))
+    found, nfiles = run(passing, paths=["auth/main_test.go"])
+    if report(found, nfiles) != ("integration-test-lint: ok (1 files)", 0):
+        fails.append("an explicit clean path should be ok (1 files), got %s" % (report(found, nfiles),))
+    found, nfiles = run({**passing, "auth/names_test.go": names_src}, paths=["auth/names_test.go"])
+    if report(found, nfiles)[1] != 1 or any(not v[0].endswith("names_test.go") for v in found):
+        fails.append("an explicit path should lint only that file")
+    found, nfiles = run({**passing, "testenv/bad.go": "package testenv\n\nvar AC28 = 1\n"}, paths=["testenv"])
+    if nfiles != 0 or found:
+        fails.append("an explicit testenv path must not be scanned")
+    text, code = report(run({"auth/names_test.go": names_src, "auth/main_test.go": main_go % "auth"})[0], 2)
+    if code != 1 or not text.startswith("services/core/tests/auth/names_test.go:3: names: "):
+        fails.append("violations should print file:line: check: message and exit 1, got %r" % text[:80])
+
+    helper_files = {
+        "a_test.go": "package x\n\nfunc TestA(t *testing.T) {\n\tnewPrjActor()\n\theaderValue()\n\t_ = prjConst\n\t_ = widget.prjUnused\n}\n\nvar aVar = 1\n",
+        "b_test.go": "package x\n\nfunc newPrjActor() {}\n\nfunc prjUnused() {}\n\nconst (\n\tprjConst = 1\n\tprjOther = 2\n)\n\ntype prjType struct{}\n\nfunc (p prjType) method() {}\n\nfunc TestB(t *testing.T) { _ = aVar }\n\nfunc TestMain(m *testing.M) {}\n",
+        "helpers_test.go": "package x\n\nfunc headerValue() string { return \"\" }\nfunc rootOnly() {}\nfunc init() {}\n",
+        "d_test.go": "package x\n\nfunc TestD(t *testing.T) { seedLogin() }\n",
+        "r_test.go": "package x\n\nfunc seedLogin() { rootOnly() }\nfunc TestR(t *testing.T) {}\n",
+        "e_test.go": "package x\n",
+    }
+    helper_rules = [
+        ("a_test.go", "webhooks", "B6"),
+        ("b_test.go", "projects", "B7"),
+        ("d_test.go", "demos", "B23"),
+        ("r_test.go", "runner", "B24"),
+        ("helpers_test.go", "root", "B24"),
+    ]
+    warned: list = []
+    with tempfile.TemporaryDirectory(prefix="integration-test-lint-selftest-") as tmp:
+        base = build(tmp, helper_files)
+        lines = cross_helpers(base / "services" / "core" / "tests", helper_rules, warned.append)
+    want_lines = [
+        "## B6 webhooks (4)",
+        "a_test.go: aVar",
+        "b_test.go: newPrjActor, prjConst",
+        "helpers_test.go: headerValue",
+        "",
+        "## B23 demos (1)",
+        "r_test.go: seedLogin",
+        "",
+        "# stays in root until B23/B24: 1 helpers",
+    ]
+    if lines != want_lines:
+        fails.append("--cross-helpers output is wrong:\n%s" % "\n".join(lines))
+    if len(warned) != 1 or "e_test.go" not in warned[0]:
+        fails.append("an unmapped root file should warn once, got %s" % warned)
+
+    # Every declared service is linted with its own config; placement needs the service's domains file.
+    with tempfile.TemporaryDirectory(prefix="integration-test-lint-selftest-") as tmp:
+        repo, data = Path(tmp) / "repo", Path(tmp) / "data"
+        tree = {
+            ".harness/config.json": '{"vars": {"go_services": "core edge"}}',
+            "services/core/go.mod": "module core\n",
+            "services/core/tests/rogue/a_test.go": "package rogue\n",
+            "services/edge/go.mod": "module edge\n",
+            "services/edge/tests/live/l_test.go": "package live\n\nfunc TestM8Demo(t *testing.T) {}\n",
+            "services/edge/tests/live/ok_test.go": "package live\n",
+            "services/edge/tests/live/key_test.go": "package live\n\nfunc TestCB984Create(t *testing.T) {}\n",
+            "services/edge/tests/live/word_test.go": "package live\n\nfunc TestCBCreate(t *testing.T) {}\n",
+        }
+        for rel, src in tree.items():
+            (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+            (repo / rel).write_text(src, encoding="utf-8")
+        data.mkdir()
+        (data / "integration-test-lint.domains").write_text("auth_test.go auth B5\n", encoding="utf-8")
+        found, _ = lint_services(repo, data=data)
+        got = {(v[0], v[2]) for v in found}
+        want = {("services/core/tests/rogue", "placement"), ("services/edge/tests/live/l_test.go", "names")}
+        if got != want:
+            fails.append("two services: got %s, want %s" % (sorted(got), sorted(want)))
+        found, _ = lint_services(repo, [repo / "services/edge/tests/live/l_test.go"], data)
+        got = {(v[0], v[2]) for v in found}
+        if got != {("services/edge/tests/live/l_test.go", "names")}:
+            fails.append("a path under edge should lint only edge's file, got %s" % sorted(got))
+        (repo / ".harness/config.json").write_text('{"vars": {"go_services": "core edge", "ticket_prefix": "CB"}}', encoding="utf-8")
+        found, _ = lint_services(repo, data=data)
+        got = {v[0].rsplit("/", 1)[1] for v in found if v[2] == "names"}
+        if got != {"l_test.go", "key_test.go"}:
+            fails.append("the product's ticket prefix plus a number is an id, got %s" % sorted(got))
+        (data / "integration-test-lint.edge.domains").write_text("live_test.go live B1\n", encoding="utf-8")
+        found, _ = lint_services(repo, data=data)
+        if ("services/edge/tests/live", "placement") not in {(v[0], v[2]) for v in found}:
+            fails.append("edge's own domains file should turn on placement for edge")
+        try:
+            lint_services(repo, [repo / "services/edge/go.mod"], data)
+            fails.append("a path outside every service's tests/ should be refused")
+        except StrayPath:
+            pass
+        (repo / "services/extra").mkdir()
+        (repo / "services/extra/go.mod").write_text("module extra\n", encoding="utf-8")
+        services.services.cache_clear()
+        try:
+            lint_services(repo, data=data)
+            fails.append("an undeclared service should stop the lint")
+        except services.LayoutError as err:
+            if "services/extra has a go.mod" not in str(err):
+                fails.append("the layout error should name services/extra, got %s" % err)
+
+    if fails:
+        print("\n".join("FAIL " + f for f in fails))
+        return 1
+    print("integration-test-lint selftest: ok")
+    return 0
+
+
+def main(argv: list) -> int:
+    flags = [a for a in argv if a.startswith("--")]
+    paths = [Path(a).resolve() for a in argv if not a.startswith("--")]
+    if set(flags) - {"--cross-helpers", "--selftest"}:
+        print(__doc__, file=sys.stderr)
+        return 2
+    if "--selftest" in flags:
+        return selftest()
+    try:
+        if "--cross-helpers" in flags:
+            trees = [(svc, tests, domains_file(svc)) for svc, tests, _ in service_trees(ROOT, None)]
+            trees = [t for t in trees if t[2] is not None]
+            for svc, tests, rules in trees:
+                if len(trees) > 1:
+                    print("# %s" % svc.tests)
+                for line in cross_helpers(tests, load_domains(rules), lambda msg: print(msg, file=sys.stderr), rules.name):
+                    print(line)
+            return 0
+        violations, nfiles = lint_services(ROOT, paths or None)
+    except services.LayoutError as err:
+        print("integration-test-lint: the Go services in .harness/config.json do not match services/*/go.mod:", file=sys.stderr)
+        print("\n".join("    %s" % line for line in err.problems), file=sys.stderr)
+        return 2
+    except StrayPath as err:
+        print("integration-test-lint: %s is not under a declared service's tests/" % err, file=sys.stderr)
+        return 2
+    text, code = report(violations, nfiles)
+    print(text)
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -1,189 +1,149 @@
 ---
 name: shared-repo-tooling
-description: Build or modify repo-level tooling in this monorepo — Python scripts under scripts/, PreToolUse/commit hooks under .claude/hooks/ and .githooks/, and harness config under .claude/. Use when work targets tooling rather than base-server (Go) or webapp (React), which have their own specialized agents. Covers the ticket CLI, the agent-routing guard, and anything that reads .claude/agents/routing.yml.
+description: Builds and changes repo-level tooling in this monorepo. The tooling is the Python scripts under `scripts/`, the hooks under `.claude/hooks/` and `.githooks/`, and the harness config under `.claude/`. Covers the ticket CLI, the agent-routing guard and every reader of `.claude/agents/routing.yml`. Use when work targets tooling, not `services/core` (Go) or `webapp` (React), which have their own agents.
 context: fork
 agent: general-purpose
 ---
 
-# Repo Tooling
+# Repo tooling
 
-You are building tooling that the development harness itself depends on. It is infrastructure: when
-it breaks, it breaks silently and every downstream dispatch inherits the fault. Correctness and
-legibility beat cleverness.
+You build tooling that the development harness depends on. When this tooling breaks, it often breaks with no error, and every later dispatch gets the fault. Write plain code that a reviewer can check line by line, with no clever tricks.
+
+## Procedure
+
+1. Find the files that the task changes in the table in "Where things live".
+2. Read the constraints in "Hard constraints" and, for a hook, the contract in "Hook input and output".
+3. Make the change. For a hook, use `.claude/hooks/guards/agent-routing-guard.py` as the pattern for its structure.
+4. Test the change as "Testing" says, and keep the commands and their output.
+5. Write the report in the form that "Report" gives. The result is the changed files and that report.
 
 ## Where things live
 
-| Path | What |
+The table gives each tooling path and what it holds.
+
+| Path | What it holds |
 |---|---|
-| `scripts/` | Developer-facing CLIs (`scripts/tickets`, with its parsing module `scripts/ticket_corpus.py`) |
-| `.claude/hooks/` | Claude Code lifecycle hooks (PreToolUse etc.), wired in `.claude/settings.json` |
-| `.githooks/` | Git hooks (`commit-msg`), installed via `./.githooks/install.sh` |
-| `.claude/agents/routing.yml` | `layer → agent` map. **Single source of truth** — Aijira's indexer, the routing guard, and `.claude/agents/README.md` all derive from it. Never hardcode an agent list anywhere else. |
+| `scripts/` | Command-line tools that agents run: `tickets`, `gate`, `check`, `card-start`, `ship` and the plan tools. `ship` merges, then watches the run on main. `lib/` holds shared modules such as `ticket_corpus.py` and `aijira_client.py`. `ci/` holds CI helpers, `env/` the env and test-stack tools, `harness/` the harness checks and `selftest/` the selftests. |
+| `.claude/hooks/` | Claude Code hooks, such as `PreToolUse` hooks. `.claude/settings.json` wires them. They are in the folders `session/`, `guards/`, `builder/`, `ledger/`, `format/` and `hints/`. `agy/bridge.py` runs them in Antigravity. |
+| `.githooks/` | Git hooks, such as `commit-msg`. Install them with `./.githooks/install.sh`. |
+| `.claude/agents/routing.yml` | The map from layer to agent. It is the single source for routing. The Aijira indexer, the routing guard and `.claude/agents/README.md` read it. |
 
 ## Hard constraints
 
-- **Python 3 stdlib only.** No pip installs, no new dependencies. `.claude/hooks/agent-routing-guard.py`
-  is the reference implementation — match its shape.
-- **Target Python 3.9, not your shell's `python3`.** Stock macOS ships 3.9.6 at `/usr/bin/python3`;
-  Homebrew's 3.14 is merely what happens to be first on `PATH`. `scripts/tickets` shipped broken once
-  on exactly this — three PEP 604 `X | None` annotations at class scope, which 3.9 evaluates at
-  class-definition time and rejects with `TypeError` on import. It now carries
-  `from __future__ import annotations` as the guard. Verify on **both** interpreters before
-  claiming a tooling change works.
-- **Hooks must fail open.** A malformed payload, a missing file, or an unexpected shape must exit 0
-  and allow the action. A hook that crashes blocks the user's entire workflow. Never let an
-  exception escape.
-- **Never silently default a routing decision.** An unmapped layer surfaces as "needs routing".
-  Defaulting to `general-purpose` is the exact failure this tooling exists to prevent.
-- **Generated files are never hand-edited.** If a file is generated, the
-  generator is the only writer, regeneration must be idempotent, and the file must say so at the top.
-- Comment sparingly — explain *why*, never *what*. See the root `AGENTS.md` Comments rule.
+- Use the Python 3 standard library only, with no pip installs and no new dependencies. Hooks run before any setup step, so a dependency can be missing.
+- Write for Python 3.15. Hooks and scripts run on the `python3` on `PATH`. The stock macOS `/usr/bin/python3` (3.9) is not supported. `session-start-check.sh` warns when `python3` is older than 3.15, and `scripts/harness-tests` exits 2 on it. CI runs `scripts/harness-tests` on Python 3.15 on every harness pull request.
+- Catch every error inside a hook, and allow the action with exit 0. The guards `bash-write-guard`, `write-scope-guard` and `agent-routing-guard` fail closed. If one of them crashes, the runtime blocks the action, and the user cannot work. The other hooks fail open.
+- Send an unmapped layer to "needs routing". Do not let it default to `general-purpose`. A silent default is the failure that this tooling exists to prevent.
+- Write a generated file only with its generator, because the next run of the generator replaces any hand edit. Make the generator give the same file each time. Put a line at the top of the file that says it is generated.
+- Keep the agent list only in `.claude/agents/routing.yml`. A second copy drifts from the first.
+- Write a comment only to say why, not what. The code already shows what it does, so a comment on what goes stale. The Comments rule in the root `AGENTS.md` gives the detail.
 
-## Hook I/O contract
+## Gotchas
 
-A `PreToolUse` hook receives the tool call as JSON on stdin and either exits 0 silently (allow) or
-prints a decision object:
+- In this harness repo, the routing file is `.claude/agents/routing.base.yml`. Sync merges it into `.claude/agents/routing.yml` in each product.
+- If `python3` is older than 3.15, `scripts/harness-tests` exits 2, not 1. First read the exit code, then look for a failed test.
+- If a guard catches an error in its own code, the guard allows the action. The exception is `write-scope-guard` with `--scope paths` or `--scope meta-rewrite`, which denies the write.
+
+## Hook input and output
+
+A `PreToolUse` hook gets the tool call as JSON on stdin. To allow the call, it exits 0 and prints nothing. To refuse the call, it prints this object:
 
 ```json
 {"hookSpecificOutput": {"hookEventName": "PreToolUse",
-  "permissionDecision": "deny", "permissionDecisionReason": "..."}}
+  "permissionDecision": "deny", "permissionDecisionReason": "<what to do instead>"}}
 ```
 
-The reason string is shown to the model, so it must be **actionable** — say what to do instead, not
-merely what was refused.
+The model reads the reason. Write the reason as the action to take instead, not only as the action that the hook refused.
 
-## Ticket CLI (`scripts/tickets`)
+## Ticket CLI
 
-A thin HTTP client for Aijira's agent API. Aijira owns the items, their status and their routing;
-the script creates and moves items, lists what is ready and fetches dispatch packages. Every item
-is addressed by its Aijira key (`AIJ-12`, or `AIJ-12.3` for a task). `show` also accepts an old ID
-as an alias and resolves it to a key. There is **no local fallback**: when Aijira cannot be reached
-the verb exits `5` and writes nothing. Config comes from `AIJIRA_URL` (default
-`https://aijira.protoapp.xyz`), `AIJIRA_PRODUCT` (else resolved from the `origin` remote via
-`GET /api/public/repos/:owner/:name`) and `AIJIRA_AGENT` (else `CLAUDE_CODE_SESSION_ID`, else
-`<hostname>:<worktree dir>`), sent as `X-Aijira-Agent`. `CLAUDE_SESSION_URL`, when it is an
-`https://` URL, goes as `X-Aijira-Session`.
+`scripts/tickets` is a small HTTP client for the agent API of Aijira. Aijira owns the items, their status and their routing. The CLI makes and moves items, lists the ready items and fetches dispatch packages. Each item has an Aijira key, such as `AIJ-12`, or `AIJ-12.3` for a task. `show` also accepts an old ID as an alias.
 
-`scripts/tickets --help` is the authoritative verb list. Every verb validates its arguments before
-it sends a request, so a usage error sends nothing.
+Run `scripts/tickets --help` for the list of verbs. To change the CLI, or to get the exact behavior of one verb, read `references/ticket-cli.md`. It also gives the environment variables and the cost report.
 
-| Command | Does |
+The CLI has no local fallback. If Aijira cannot be reached, the verb exits `5` and writes nothing. The hooks fail open, but this CLI fails loud: a CLI that guesses writes wrong data to the item store.
+
+The CLI uses these exit codes:
+
+| Exit | Meaning |
 |---|---|
-| `create <kind> "<title>" [--layer L] [--parent KEY] [--depends-on KEY,KEY] [--goal T] [--doc-path P] [--plan-path P] [--rules ID,ID] [--ac AC1,AC2] [--status backlog\|ready] [--after KEY] [--body-file PATH\|-]` | Creates an item (`initiative epic task feature bug chore spike`) and prints the bare key. `created <KEY>` and any rule warnings go to stderr |
-| `edit KEY --version N [field flags] [--parent KEY \| --no-parent]` | Changes fields; `--version` is the version you last read. A stale version exits `7` with `current version N` |
-| `move KEY STATUS [--version N]` | Sets the status: `backlog ready in_progress in_review done canceled` |
-| `link KEY DEP [--version N]` / `unlink KEY DEP` | Adds / removes a dependency |
-| `reorder KEY (--after KEY \| --first) [--version N]` | Moves the item in the backlog order |
-| `cancel KEY [--version N]` | Cancels the item |
-| `activate [PRODUCT]` | Switches a content-free product to items mode |
-| `next [CODE\|EPIC-KEY]` | Lists ready tickets and their executors, scoped to the product code by default or to one epic |
-| `show KEY\|ALIAS` | Prints the dispatch package, a `--- history ---` block and a local `--- rules ---` block. For an epic or initiative it prints the detail and history |
-| `claim KEY` | Takes the claim and prints the package as `show` does; `claimed until <expires_at>` goes to stderr. A held or not-ready ticket exits `7` and prints no package |
-| `renew KEY` / `release KEY` | Extends / gives up your claim (`renew` prints the new expiry to stderr; `release` prints nothing). Not the holder: exit `7` |
-| `handoff KEY "<note>"` | Leaves a handoff note (1–4000 characters; `-` reads stdin). Empty or too long exits `1` before any request |
-| `cost KEY\|--held --agent-seconds N --input-tokens N --output-tokens N --cache-read-tokens N --cache-write-tokens N --cost-usd X [--session-id S]` | Reports what a run cost (`POST …/items/:key/costs`; `recorded` to stderr). A missing or negative number exits `1` before any request; 404 exits `3`. `--held` asks `GET …/claims?agent=<name>` and, if nothing is live, falls back to the newest ticket this agent claimed in the last 24 h (`claim` appends to `.claude/logs/claims.jsonl`). No candidate exits `0` with a note; several exit `1`. `event-ledger.py` calls it on `SessionEnd`/`SubagentStop` with the transcript's totals, priced from `.claude/hooks/model-prices.json` (per-million-token rates by model-id prefix, longest prefix wins; an unlisted model sends `0` and the ledger line carries `unpriced: true`). `AIJIRA_REPORT_COST=0` keeps the ledger but skips the report; `.claude/logs/cost-reported.jsonl` makes a repeat fire once |
-| `template <kind>` | Prints the served body template for a kind unchanged |
-| `check [--key KEY] [--kind K] [--title T] [--layer L] [--parent KEY] [--rules ID,ID] [--ac AC1,AC2] [--body-file PATH\|-]` | Validates item fields without writing; one `<severity> <rule> <section>: <message>` line per finding on stdout. `--kind` and `--title` are required unless `--key` names an existing item. Exit `9` only when a finding has severity `error` |
-
-`--json` replaces stdout with the machine shape. `scripts/ticket_corpus.py` holds the shared parsing
-(plan tables, dependency cells, the rules channel, the routing subset reader); `scripts/plan-lint`
-and `scripts/plan-assemble` import it too, so the three never disagree about what a plan says.
-
-**Unlike the hooks, this CLI fails loud.** Hooks fail open because a crash there blocks the user;
-a CLI that guesses corrupts the item store instead.
-
-| Exit | Means |
-|---|---|
-| `0` | Success — warnings included |
-| `1` | Usage error, including server 400s |
-| `2` | Local invariant: a `--body-file` or file argument is unreadable |
+| `0` | Success, with or without warnings |
+| `1` | Usage error, or a 400 from the server |
+| `2` | A local check failed: a `--body-file` cannot be read |
 | `3` | Unknown key, product or repo (404) |
-| `4` | `show` or `claim` printed a package with unresolved rule IDs (advisory; the package is complete) |
-| `5` | Aijira unreachable — names the URL tried; nothing written |
-| `6` | Refused: 403 (message names the seen IP) or 400 `AGENT_NAME_REQUIRED` |
-| `7` | Conflict (409): `CLAIM_HELD`, `NOT_READY`, `NOT_CLAIM_HOLDER`, `VERSION_CONFLICT`, `PRODUCT_NOT_MIGRATED`, … — the server message is printed verbatim |
-| `8` | Other server error (5xx, unparsable body) |
-| `9` | `check` found a violation of severity `error`; also a 400 `RULES_FAILED`, or `--rules` naming an ID the local registry cannot resolve |
+| `4` | `show` or `claim` printed a full package, but some rule IDs in it did not resolve |
+| `5` | Aijira cannot be reached. The message names the URL. Nothing is written. |
+| `6` | Refused: a 401 `AGENT_KEY_INVALID` (the `X-Aijira-Agent-Key` header is missing or wrong), a 403, or a 400 `AGENT_NAME_REQUIRED` |
+| `7` | Conflict (409), such as `CLAIM_HELD`, `NOT_READY`, `NOT_CLAIM_HOLDER`, `VERSION_CONFLICT` or `PRODUCT_NOT_MIGRATED`. The server message is printed as it is. |
+| `8` | Other server error: a 5xx, or a body that cannot be parsed |
+| `9` | `check` found an error, the server returned 400 `RULES_FAILED`, or `--rules` names an ID that the local registry cannot resolve |
 
-### The bare-key-on-stdout contract
+### The stdout contract of create
 
-`create` prints **the key and nothing else** to stdout. Every human-readable line — `created …` and
-rule warnings — goes to **stderr**. This is load-bearing, not cosmetic: it is what makes the capture
-valve scriptable.
+`create` prints the key and nothing else to stdout. It writes every line for people, such as `created <KEY>` and the rule warnings, to stderr. A script that captures stdout then gets only the key:
 
 ```bash
 KEY=$(scripts/tickets create bug "flaky webhook retry" --layer api)
-# stdout (all that $KEY captures):  AIJ-118
-# stderr:  created AIJ-118
+# stdout, which $KEY captures:  AIJ-118
+# stderr:                       created AIJ-118
 ```
 
-A `Ticket: <KEY>` trailer **closes** a ticket, so it belongs on the commit that completes the work,
-never on the commit that follows the `create`.
+This capture is the capture valve: a supervisor that finds extra work during a run records it as a ticket. Add no other line to the stdout of `create`, and print no URL there, because the captured key then breaks.
 
-Never add a decorative line to stdout in `create`, and never "helpfully" print a URL there.
+A `Ticket: <KEY>` trailer closes a ticket. Put the trailer on the commit that completes the work. The commit that follows a `create` does not get it.
 
-### Who carries this skill
+### Agents that preload this skill
 
-`feature-manager`, `backend-supervisor`, `frontend-supervisor`, `epic-supervisor` and
-`codemod-supervisor` declare `skills: [shared-repo-tooling]` in their frontmatter. Those five are the
-agents that (a) discover sidequests mid-run and (b) hold `Bash`, so they can actually *run* the
-capture valve — `scripts/tickets create …` — instead of merely noticing the gap. Workers have no
-`Bash` and are excluded deliberately: a worker that finds a sidequest reports it upward.
+The agents `backend-supervisor`, `frontend-supervisor`, `epic-supervisor` and `codemod-supervisor` list `shared-repo-tooling` under `skills:`. These supervisors find extra work during a run, and they run `scripts/tickets create` to record it. Workers do not preload this skill. A worker that finds extra work reports it to its supervisor.
 
-Agent definitions load at startup, so adding or removing a `skills:` entry takes effect only after a
-session restart.
+Claude Code loads agent definitions at startup. After you add or remove a `skills:` entry, restart the session.
 
 ### The parsing subset
 
-`.claude/agents/routing.yml` is read by a hand-rolled reader, because stdlib-only means no pyyaml.
-The file is therefore restricted to a syntactic subset chosen so the hand-rolled reader and a real
-YAML parser read it **identically**; the file documents the subset in its header. Anything outside
-it is a hard error with file + line, never a guess: a construct the two readers disagree about is
-precisely the drift this design prevents. `ticket_corpus.read_subset_yaml` raises it; the routing
-guard catches it, degrades, and allows.
+A small reader in `ticket_corpus.read_subset_yaml` parses `.claude/agents/routing.yml`, because the standard library has no YAML parser. The file uses only a subset of YAML, so that this reader and a real YAML parser read it the same way. The header of the file lists the subset.
 
-When extending the file, stay inside the subset. If you genuinely need a construct it forbids,
-widen the subset *and* the reader deliberately — do not sneak it in.
+If the reader meets a construct outside the subset, it raises an error with the file and the line. The routing guard catches that error and allows the dispatch.
 
-## Testing — pipe-test, always
+When you extend the file, stay inside the subset. If you need a construct outside it, widen the subset and the reader together, in one change.
 
-There is no test framework here. Verify by piping a synthesized payload straight into the script and
-checking both the exit code and the observable effect:
+## Testing
+
+The hooks have no test framework. Test each hook with a pipe. Send a made-up payload to the script, then check the exit code and the effect.
 
 ```bash
 printf '%s' '{"tool_name":"Agent","tool_input":{"subagent_type":"general-purpose",
-  "prompt":"edit base-server"}}' | python3 .claude/hooks/agent-routing-guard.py
+  "prompt":"edit services/core"}}' | python3 .claude/hooks/guards/agent-routing-guard.py
 ```
 
-Cover, at minimum: the happy path, the path that must be blocked, an exempt path, malformed input,
-and a missing/empty file. State the actual commands and their real output in your report — never
-claim a check passed without showing it.
+1. Cover at least five cases: an allowed path, a blocked path, an exempt path, bad input and a missing file.
+2. If you changed a hook or `agy/bridge.py`, run `scripts/selftest/hooks-selftest`.
+3. For `scripts/tickets`, run `python3 scripts/selftest/tickets-selftest`. It runs the real CLI against a local `http.server` stub, so it never uses the network. Use this selftest, not fixture repos that you build by hand.
+4. For the stdout contract, capture the key with `KEY=$(...)` and print the variable. The terminal mixes stdout and stderr, so it hides an extra stdout line.
+5. For the fallback rule, point the CLI at a closed port. Check that it exits `5`, prints no key and writes nothing.
+6. As the last check, run `scripts/harness-tests`.
 
-For `scripts/tickets`, run `scripts/tickets-selftest`; do not hand-build fixture repos. It drives
-the real CLI as a subprocess against a stdlib `http.server` stub on `127.0.0.1`, so it never touches
-the network. Additionally prove:
+## Routing of this skill
 
-- **Both interpreters** — `/usr/bin/python3 scripts/tickets-selftest` *and* `python3 scripts/tickets-selftest`.
-- **The stdout contract** — capture with `KEY=$(…)` and echo the variable, rather than eyeballing the
-  terminal, which shows stdout and stderr interleaved and hides a violation.
-- **No local fallback** — a closed port exits `5`, prints no key and writes nothing.
+The paths `.claude/`, `.githooks/` and `scripts/` are in `paths.exempt` in `.claude/agents/routing.yml`. The routing guard allows a `general-purpose` dispatch whose prompt names one of them, with no override token.
 
-## Dispatching this skill
+The guard checks exempt paths first. If any exempt path is in the prompt, it allows the dispatch, even if the prompt also names `services/core` or `webapp`. This order keeps the guard from a block on tooling work. It does not make this skill the owner of Go or React code. If the task needs an edit to a `.go` or `.tsx` file in those folders, stop. Report that the task needs `backend-builder` or `frontend-builder`.
 
-**`ROUTING-OK` is no longer required.** `.claude/`, `.githooks/`, `scripts/` and `landing/` are
-`paths.exempt` in `.claude/agents/routing.yml`, so the routing guard allows a `general-purpose`
-dispatch whose prompt names them. Historically this skill needed the override token; that footnote
-is obsolete.
+## Report
 
-The caveat is **exempt-wins**: the guard allows the dispatch as soon as *any* exempt path appears,
-even if the prompt also names `base-server` or `webapp`. That is a deliberate trade-off — the
-alternative self-blocks the tooling executor — but it is permission, not licence. The exemption
-covers tooling prompts that merely *mention* those services; genuine Go or React work still belongs
-to a specialized agent (`backend-code-editor`, `frontend-code-editor`, …). If you find yourself
-editing a `.go` or `.tsx` file under those trees, you are in the wrong agent — stop and re-route.
+Write the report in this form:
 
-## Report back
+```markdown
+## Files
+- <path>: <created or changed>, <one line on the change>
 
-State exactly: files created or modified, the commands you ran with their real output, which cases
-you covered, and anything you left out of scope. If you could not verify something, say so plainly
-rather than implying it passed.
+## Commands and output
+- `<command>`: exit <code>. <the lines of output that prove the result>
+
+## Cases covered
+- <case>: <pass or fail>
+
+## Not done
+- <item>: <reason, or "could not verify">
+```
+
+Show the real output of each command. If you did not verify an item, say so in "Not done".

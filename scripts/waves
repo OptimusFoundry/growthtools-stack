@@ -1,0 +1,240 @@
+#!/usr/bin/env python3
+"""waves — the builder waves for a slice: which cards a supervisor dispatches together.
+
+    scripts/waves KEY [KEY ...]
+    scripts/waves --epic EPIC_KEY [--slice SLICE]
+
+Reads each card's packages, extra_files/Files, and Depends-on links from Aijira, uncached.
+Lists the cards with the Aijira v3 `?view=summary` call (`GET /api/public/items/:epic/children?view=summary`
+or `POST /api/public/items/batch-get`) when available, else with v2 calls. The summary has no body and no
+files, so each open card then gets one `GET` for its full ticket. Fields that a ticket lacks come from its
+markdown `## Package` and `## Files`.
+
+Prints one line per wave, `wave N: KEY KEY ...`, in dispatch order. A card waits until every card
+it depends on has run. No two cards in one wave share a Package or a Files path, and a wave holds
+at most 6 cards. Cards that are done or canceled are skipped. A dependency on a card outside the list
+counts as met.
+
+Dispatch each wave as one message with one Agent call per card. Do not split a wave.
+
+Exit 0 ok, 1 a dependency cycle (the stuck cards are named), 2 usage or fetch error.
+"""
+
+from __future__ import annotations
+
+import re
+import sys
+import urllib.parse
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent / "lib"))
+import aijira_client  # noqa: E402
+import ticket_corpus  # noqa: E402
+import waves  # noqa: E402
+
+KEY = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+SKIP = ("done", "canceled")
+USAGE = "usage: scripts/waves KEY [KEY ...] | scripts/waves --epic EPIC_KEY [--slice SLICE]"
+
+
+def get(key):
+    _, detail = aijira_client.request("GET", f"/api/public/items/{urllib.parse.quote(key)}")
+    if not isinstance(detail, dict):
+        raise aijira_client.ApiError(8, f"{key}: item response is not an object")
+    return detail
+
+
+def _is_v3_unsupported(exc: aijira_client.ApiError) -> bool:
+    """True when an older pre-v3 Aijira server returns 404/400 for v3 endpoints/views."""
+    return exc.code in (1, 3)
+
+
+def fetch_epic_items(epic: str, slice_name: str | None) -> list[tuple[str, dict]]:
+    """Fetch epic children via v3 `?view=summary`, falling back to v2 epic detail + batch/parallel GET."""
+    params = {"view": "summary"}
+    if slice_name:
+        params["slice"] = slice_name
+    try:
+        _, resp = aijira_client.request(
+            "GET",
+            f"/api/public/items/{urllib.parse.quote(epic)}/children?" + urllib.parse.urlencode(params),
+        )
+        raw_items = resp.get("items") if isinstance(resp, dict) else resp
+        if isinstance(raw_items, list):
+            pairs = [
+                (str(item["key"]), item)
+                for item in raw_items
+                if isinstance(item, dict) and item.get("key")
+            ]
+            return _hydrate_items(pairs)
+    except aijira_client.ApiError as exc:
+        if not _is_v3_unsupported(exc):
+            raise
+
+    # Fallback: v2 epic detail -> children keys -> batch-get or parallel GET.
+    detail = get(epic)
+    keys = [c["key"] for c in detail.get("children") or [] if isinstance(c, dict) and c.get("key")]
+    pairs = fetch_keys_items(keys)
+    if slice_name:
+        pairs = [(k, it) for k, it in pairs if (it.get("slice") or "") == slice_name]
+    return pairs
+
+
+def fetch_keys_items(keys: list[str]) -> list[tuple[str, dict]]:
+    """Fetch items by keys via v3 `batch-get` (`view=summary`), falling back to parallel v2 GET."""
+    if not keys:
+        return []
+    try:
+        _, resp = aijira_client.request(
+            "POST",
+            "/api/public/items/batch-get",
+            {"keys": keys, "view": "summary"},
+        )
+        if isinstance(resp, dict) and isinstance(resp.get("items"), list):
+            missing = resp.get("missing") or []
+            if missing:
+                raise aijira_client.ApiError(3, f"unknown key(s): {', '.join(str(m) for m in missing)}")
+            by_key = {
+                str(item["key"]): item
+                for item in resp["items"]
+                if isinstance(item, dict) and item.get("key")
+            }
+            pairs = [(k, by_key[k]) for k in keys if k in by_key]
+            return _hydrate_items(pairs)
+    except aijira_client.ApiError as exc:
+        if not _is_v3_unsupported(exc):
+            raise
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        items = list(pool.map(get, keys))
+    return list(zip(keys, items))
+
+
+def _hydrate_items(pairs: list[tuple[str, dict]]) -> list[tuple[str, dict]]:
+    """The pairs, with the full ticket in place of each open ticket that came without a `body`.
+    The summary view has `packages` and `depends_on`, but not the card's files or its tests: those are
+    in `extra_files` and the body. Without them, scripts/lanes gives a lane no files and no test writer."""
+    need = [
+        key for key, item in pairs
+        if item.get("kind") in ticket_corpus.TICKET_KINDS
+        and item.get("status") not in SKIP
+        and not item.get("body")
+    ]
+    if not need:
+        return pairs
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        full_map = dict(zip(need, pool.map(get, need)))
+    return [(k, full_map.get(k, it)) for k, it in pairs]
+
+
+def listed_path(line: str) -> str:
+    """The path on one line of a Files list: the first backticked text, else the line without its bullet
+    and a note in parentheses at its end."""
+    ticks = re.search(r"`([^`]+)`", line)
+    if ticks:
+        return ticks.group(1).strip()
+    return re.sub(r"\s*\([^)]*\)\s*$", "", re.sub(r"^[-*]\s+", "", line.strip())).strip()
+
+
+def packages(item: dict) -> list[str]:
+    """Read structured `packages[]` first, falling back to markdown `## Package`."""
+    structured = item.get("packages")
+    if isinstance(structured, list) and structured:
+        out = []
+        for entry in structured:
+            val = str(entry).strip().strip("`").rstrip("/")
+            if val and val not in out:
+                out.append(val)
+        if out:
+            return out
+    body = item.get("body") or ""
+    text = ticket_corpus.parse_card(body)["sections"].get("Package", "")
+    out = []
+    for line in text.splitlines():
+        value = re.sub(r"^[-*]\s+", "", line.strip()).strip("`").rstrip("/")
+        if value and value not in out:
+            out.append(value)
+    return out
+
+
+def files(item: dict) -> list[str]:
+    """Read structured `extra_files[]` first, falling back to markdown `## Files`."""
+    structured = item.get("extra_files")
+    if isinstance(structured, list) and structured:
+        out = []
+        for entry in structured:
+            val = str(entry).strip().strip("`").lstrip("/")
+            if val and val not in out:
+                out.append(val)
+        if out:
+            return out
+    body = item.get("body") or ""
+    text = ticket_corpus.parse_card(body)["sections"].get("Files", "")
+    out = []
+    for line in text.splitlines():
+        value = listed_path(line)
+        for path in ticket_corpus.expand_braces(value) if value else []:
+            path = path.lstrip("/")
+            if path and path not in out:
+                out.append(path)
+    return out
+
+
+def dep_keys(item: dict) -> list[str]:
+    """Extract dependency keys from `blocked_by` or `depends_on` (dict or string entries)."""
+    raw = item.get("blocked_by")
+    if raw is None:
+        raw = item.get("depends_on")
+    out: list[str] = []
+    for entry in raw or []:
+        k = entry.get("key") if isinstance(entry, dict) else (str(entry) if entry else None)
+        if k and k not in out:
+            out.append(k)
+    return out
+
+
+def parse_args(argv: list[str]) -> tuple[str | None, str | None, list[str] | None]:
+    if not argv:
+        return None, None, None
+    if argv[0] == "--epic":
+        if len(argv) == 2 and KEY.match(argv[1]):
+            return argv[1], None, None
+        if len(argv) == 4 and KEY.match(argv[1]) and argv[2] == "--slice" and argv[3].strip():
+            return argv[1], argv[3].strip(), None
+        return None, None, None
+    if not argv[0].startswith("-") and all(KEY.match(k) for k in argv):
+        return None, None, list(dict.fromkeys(argv))
+    return None, None, None
+
+
+def main(argv) -> int:
+    epic, slice_name, keys = parse_args(argv)
+    if epic is None and keys is None:
+        print(USAGE, file=sys.stderr)
+        return 2
+    try:
+        pairs = fetch_epic_items(epic, slice_name) if epic else fetch_keys_items(keys or [])
+    except aijira_client.ApiError as exc:
+        print(f"waves: {exc}", file=sys.stderr)
+        return 2
+    cards, deps, paths = {}, {}, {}
+    for key, item in pairs:
+        if item.get("kind") not in ticket_corpus.TICKET_KINDS or item.get("status") in SKIP:
+            continue
+        cards[key] = packages(item)
+        paths[key] = files(item)
+        deps[key] = dep_keys(item)
+    planned, stuck = waves.schedule(cards, deps, files=paths)
+    for n, wave in enumerate(planned, 1):
+        print(f"wave {n}: {' '.join(wave)}")
+    if stuck:
+        print(f"waves: dependency cycle; these cards can never run: {' '.join(stuck)}", file=sys.stderr)
+        return 1
+    if not cards:
+        print("waves: no open cards")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

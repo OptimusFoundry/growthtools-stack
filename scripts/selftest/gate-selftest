@@ -1,0 +1,978 @@
+#!/usr/bin/env python3
+"""Selftest for scripts/gate: runs a copy of it in a fixture repo with its own .harness/gate.json.
+
+Covers the verdicts (pass, fail, NOTHING RAN), the missing config, failing-line extraction, the
+-race drop, scope env, preconditions, --full, scope inference from the working tree and committed
+branch work, parallel scopes and steps in a stable order, the "serial" opt-out, and a stack
+teardown that times out (docker and compose are faked by a module-level stub). --changed and
+--integ run against a stand-in affected.py and a fake go: the ./... rewrite, the not-affected
+skip, the full-module fallback, the nothing-affected pass, the integration command, the store
+packages run without -short, the stub cache and the database-down failure. Exit 0 when every case passes. Stdlib only.
+"""
+
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import io
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+from contextlib import redirect_stderr
+from importlib.machinery import SourceFileLoader
+from pathlib import Path
+from types import SimpleNamespace
+
+GATE = Path(__file__).resolve().parent.parent / "gate"
+LIB = GATE.parent / "lib"
+sys.path.insert(0, str(LIB))
+import ship_stamp  # noqa: E402
+
+
+def sh(script: str, *args: str) -> list:
+    return ["sh", "-c", script, "sh", *args]
+
+
+CONFIG = {
+    "scopes": {
+        "api": {"paths": ["api/"], "steps": [
+            {"name": "ok", "run": sh("exit 0"), "dir": "api"},
+            {"name": "race", "run": sh('[ "$#" -eq 0 ]', "-race"), "dir": "api"},
+        ]},
+        "api-db": {"full_of": "api", "steps": [{"name": "db", "run": sh("exit 0"), "dir": "api"}]},
+        "web": {"paths": ["web/"], "env": {"WHO": "ci"}, "steps": [
+            {"name": "env", "run": sh('[ "$WHO" = "${EXPECT:-ci}" ]'), "dir": "web"},
+        ]},
+        "bad": {"paths": ["bad/"], "steps": [
+            {"name": "boom", "run": sh("echo noise; echo 'Error: boom'; exit 1"), "dir": "."},
+        ]},
+        "gone": {"steps": [{"name": "x", "run": sh("exit 0"), "dir": "missing"}]},
+        "deps": {"steps": [{"name": "x", "run": sh("exit 0"), "dir": "web"}]},
+    },
+    "preconditions": {"web": {"marker": "node_modules", "fix": "npm install", "why": "deps missing"}},
+}
+
+
+def make_repo(tmp: Path, config) -> Path:
+    repo = tmp / "repo"
+    if repo.exists():
+        shutil.rmtree(repo)
+    (repo / "scripts" / "lib").mkdir(parents=True)
+    shutil.copy(GATE, repo / "scripts" / "gate")
+    for name in ("gitutil.py", "stackenv.py", "services.py", "stubs.py", "ship_stamp.py"):
+        shutil.copy(LIB / name, repo / "scripts" / "lib" / name)
+    for d in ("api", "web/node_modules", "bad"):
+        (repo / d).mkdir(parents=True)
+    if config is not None:
+        (repo / ".harness").mkdir()
+        (repo / ".harness" / "gate.json").write_text(json.dumps(config))
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(["git", "-C", str(repo), "-c", "user.email=t@t", "-c", "user.name=t",
+                    "commit", "-q", "--allow-empty", "-m", "init"], check=True)
+    return repo
+
+
+def gate(repo: Path, *args: str, env=None) -> tuple:
+    p = subprocess.run([sys.executable, str(repo / "scripts" / "gate"), *args], cwd=repo, capture_output=True,
+                       text=True, env={**os.environ, **(env or {})})
+    return p.returncode, p.stdout, p.stderr
+
+
+def git(repo: Path, *args: str) -> None:
+    subprocess.run(["git", "-C", str(repo), "-c", "user.email=t@t", "-c", "user.name=t", *args],
+                   check=True, capture_output=True)
+
+
+def load_gate(repo: Path):
+    loader = SourceFileLoader("gate_mod", str(repo / "scripts" / "gate"))
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("gate_mod", loader))
+    loader.exec_module(mod)
+    return mod
+
+
+def teardown_timeout_note(repo: Path) -> tuple:
+    """A green stack run whose `down` times out prints a note naming the down command, no traceback."""
+    gate_mod = load_gate(repo)
+    stack = {"dir": ".", "compose": ["compose"], "down": ["down"], "up": [], "down_hint": "make test-down"}
+    config = {"scopes": {"st": {"stack": "s", "steps": [{"name": "ok", "run": sh("exit 0")}]}}}
+    calls = []
+
+    def fake_run(cmd, *a, **kw):
+        calls.append(cmd)
+        if cmd == ["compose", "down"] and len(calls) > 1:
+            raise subprocess.TimeoutExpired(cmd, kw.get("timeout"))
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    real = gate_mod.subprocess.run
+    gate_mod.subprocess.run = fake_run
+    gate_mod.reap_stale_stacks = lambda own: None
+    err = io.StringIO()
+    try:
+        with redirect_stderr(err):
+            results = gate_mod.run_stack_scope_locked(config, "st", stack, str(repo), False)
+    except Exception as exc:  # the bug: TimeoutExpired escaped
+        return False, repr(exc)
+    finally:
+        gate_mod.subprocess.run = real
+    ok = all(r[1] for r in results) and "make test-down" in err.getvalue() and "timed out" in err.getvalue()
+    return ok, err.getvalue()
+
+
+# --changed reads scripts/lib/affected.py; this stand-in returns the result in $AFFECTED_FIXTURE.
+FAKE_AFFECTED = '''import json, os
+from types import SimpleNamespace
+
+
+def analyse(root, base=None):
+    with open(os.environ["AFFECTED_FIXTURE"]) as f:
+        data = json.load(f)
+    defaults = {"modules": ["services/core", "services/edge"], "affected_modules": [], "full_modules": [],
+                "unit_pkgs": {}, "integ_pkgs": {}, "store_pkgs": {}, "affected_services": [], "notes": []}
+    return SimpleNamespace(**{**defaults, **data})
+'''
+# Logs each call as `<cwd>|<args>|<TESTENV_STUB_DIR>` and passes, or fails when $GO_FAIL is in the
+# args. It sleeps for 2 seconds when $GO_SLEEP is in the args.
+FAKE_GO = ('#!/bin/sh\necho "$PWD|$*|$TESTENV_STUB_DIR" >> "$GO_LOG"\n'
+           'case "$*" in *"${GO_FAIL:-//none//}"*) echo "--- FAIL: TestStore"; exit 1;; esac\n'
+           'case "$*" in *"${GO_SLEEP:-//none//}"*) exec sleep 2;; esac\nexit 0\n')
+
+GO_STEPS = [
+    {"name": "vet", "run": ["go", "vet", "./..."], "dir": "services/core"},
+    {"name": "test", "run": ["go", "test", "-short", "./..."], "dir": "services/core"},
+    {"name": "edge", "run": ["go", "test", "-short", "./..."], "dir": "services/edge"},
+    {"name": "lint", "run": sh("exit 0"), "dir": "."},
+    {"name": "edge-lint", "run": sh("exit 0"), "dir": "services/edge"},
+]
+CHANGED_CONFIG = {
+    "scopes": {
+        "backend": {"steps": GO_STEPS},
+        "slow": {"steps": [{"name": f"s{i}", "run": sh("sleep 1"), "dir": "."} for i in range(3)]},
+        "ordered": {"serial": True, "steps": [
+            {"name": "first", "run": sh("sleep 0.5; echo 1 >> order.txt"), "dir": "."},
+            {"name": "second", "run": sh("echo 2 >> order.txt"), "dir": "."},
+        ]},
+    },
+}
+
+
+# A full_of stack scope over services/core. Its precondition marker is missing, so it skips
+# before docker, and the run never touches a real stack.
+STACK_CONFIG = {
+    "scopes": {**CHANGED_CONFIG["scopes"],
+               "backend-db": {"full_of": "backend", "stack": "t",
+                              "steps": [{"name": "integration", "run": sh("exit 0"), "dir": "services/core"}]},
+               "edge-db": {"full_of": "backend", "stack": "t",
+                           "steps": [{"name": "integration", "run": sh("exit 0"), "dir": "services/edge"}]}},
+    "stacks": {"t": {"dir": "services/core", "compose": ["compose"], "up": [], "down": ["down"]}},
+    "preconditions": {"services/core": {"marker": "STACK_READY", "why": "no stack in a selftest", "fix": "nothing"}},
+}
+
+
+def changed_repo(tmp: Path, config: dict = CHANGED_CONFIG) -> tuple:
+    """A fixture repo for --changed and --integ, its env, and the go call log."""
+    repo = make_repo(tmp, config)
+    (repo / "scripts" / "lib" / "affected.py").write_text(FAKE_AFFECTED)
+    (repo / ".harness" / "config.json").write_text(json.dumps({"vars": {"go_services": "core edge"}}))
+    for svc in ("core", "edge"):
+        (repo / "services" / svc).mkdir(parents=True)
+        (repo / "services" / svc / "go.mod").write_text(f"module example.com/{svc}\n")
+        (repo / "services" / svc / "tests").mkdir()
+    (repo / "services" / "core" / "tests" / "testenv" / "cmd" / "buildstubs").mkdir(parents=True)
+    (repo / "services" / "core" / "tests" / "testenv" / "cmd" / "buildstubs" / "main.go").write_text("package main\n")
+    bin_dir = tmp / "bin"
+    bin_dir.mkdir(exist_ok=True)
+    (bin_dir / "go").write_text(FAKE_GO)
+    (bin_dir / "go").chmod(0o755)
+    log = tmp / "go.log"
+    env = {"PATH": f"{bin_dir}:{os.environ['PATH']}", "GO_LOG": str(log),
+           "AFFECTED_FIXTURE": str(tmp / "affected.json"), "HARNESS_CACHE_DIR": str(tmp / "cache")}
+    return repo, env, log
+
+
+def set_stack(repo: Path, port: int) -> None:
+    script = repo / "scripts" / "test-stack-env"
+    script.write_text(f"#!/bin/sh\necho 'export DB_HOST=127.0.0.1'\necho 'export DB_PORT={port}'\n")
+    script.chmod(0o755)
+
+
+def go_calls(log: Path) -> list:
+    calls = log.read_text().splitlines() if log.exists() else []
+    log.unlink(missing_ok=True)
+    return calls
+
+
+def main() -> int:
+    failures = 0
+
+    def check(name, ok, detail=""):
+        nonlocal failures
+        failures += not ok
+        print(("ok   " if ok else "FAIL ") + name + ("" if ok else "\n     " + str(detail)[-800:]))
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        repo = make_repo(tmp, None)
+        rc, out, err = gate(repo, "api")
+        check("a missing gate.json exits 2 and names the file", rc == 2 and ".harness/gate.json" in err, (rc, err))
+
+        repo = make_repo(tmp, CONFIG)
+        rc, out, err = gate(repo, "api")
+        check("a passing scope exits 0 and drops -race", rc == 0 and "PASS  api:race" in out, out)
+        rc, out, err = gate(repo, "api", "--race")
+        check("--race keeps the flag", rc == 1 and "FAIL  api:race" in out, out)
+        rc, out, err = gate(repo, "bad")
+        check("a failing step exits 1 and shows the signal line, not the noise",
+              rc == 1 and "Error: boom" in out and "noise" not in out, out)
+        rc, out, err = gate(repo, "gone")
+        check("only skipped steps report NOTHING RAN and exit 2", rc == 2 and "NOTHING RAN" in out, out)
+        rc, out, err = gate(repo, "web")
+        check("scope env reaches the step", rc == 0, out)
+        rc, out, err = gate(repo, "web", env={"WHO": "me", "EXPECT": "me"})
+        check("the developer's env beats the scope env", rc == 0, out)
+        shutil.rmtree(repo / "web" / "node_modules")
+        rc, out, err = gate(repo, "deps")
+        check("a missing precondition skips with the fix", rc == 2 and "run `cd web && npm install`" in out, out)
+        rc, out, err = gate(repo, "api", "--full")
+        check("--full adds the full_of scope", rc == 0 and "PASS  api-db:db" in out, out)
+        rc, out, err = gate(repo, "api")
+        check("without --full the full_of scope is left out", "api-db" not in out, out)
+        rc, out, err = gate(repo, "all")
+        check("all runs every base scope and no full_of scope",
+              "api:ok" in out and "bad:boom" in out and "api-db" not in out, out)
+        (repo / "api" / "x.txt").write_text("x")
+        rc, out, err = gate(repo)
+        check("no scope infers it from the changed paths", "-> api" in err and "web:" not in out, err + out)
+        rc, out, err = gate(repo, "all")
+        labels = [l.split()[1] for l in out.splitlines() if l.startswith(("  PASS", "  FAIL", "  SKIP"))]
+        want = [f"{s}:{st['name']}" for s, spec in CONFIG["scopes"].items() if not spec.get("full_of") for st in spec["steps"]]
+        check("parallel scopes still report in config order", labels == want, out)
+
+        # Committed branch work counts even while the tree is dirty: origin/main is the base.
+        git(repo, "add", "-A")
+        git(repo, "commit", "-q", "-m", "api work")
+        git(repo, "update-ref", "refs/remotes/origin/main", "HEAD~1")
+        (repo / "bad" / "y.txt").write_text("y")
+        rc, out, err = gate(repo)
+        check("committed changes and dirty changes both pick scopes", "-> api, bad" in err, err)
+        (repo / "bad" / "y.txt").unlink()
+        rc, out, err = gate(repo)
+        check("a clean tree still sees the branch's commits", "-> api" in err and "bad" not in err, err)
+
+        ok, detail = teardown_timeout_note(repo)
+        check("a stack teardown that times out after a green run prints a note, not a traceback", ok, detail)
+        def timed(step: dict, **top) -> tuple:
+            cfg = {**top, "scopes": {"t": {"steps": [{"name": "x", "run": sh("exec sleep 2"), "dir": ".", **step}]}}}
+            (repo / ".harness" / "gate.json").write_text(json.dumps(cfg))
+            return gate(repo, "t")
+
+        rc, out, err = timed({}, timeout_minutes=0.01)
+        check("the top-level timeout_minutes limits a step", rc == 1 and "timed out after 0.01m" in out, (rc, out, err))
+        rc, out, err = timed({"timeout_minutes": 0.01})
+        check("a step's own timeout_minutes limits it", rc == 1 and "timed out after 0.01m" in out, (rc, out, err))
+        rc, out, err = timed({"timeout_minutes": 1}, timeout_minutes=0.01)
+        check("a step's timeout_minutes beats the top-level one", rc == 0 and "PASS  t:x" in out, (rc, out, err))
+        for bad in (0, -1, "60", True):
+            rc, out, err = timed({}, timeout_minutes=bad)
+            check(f"timeout_minutes {bad!r} exits 2 and names the key", rc == 2 and "timeout_minutes" in err, (rc, out, err))
+        rc, out, err = timed({"timeout_minutes": "60"})
+        check("a bad timeout_minutes of a step exits 2 and names the step",
+              rc == 2 and "t:x" in err and "timeout_minutes" in err, (rc, out, err))
+        (repo / ".harness" / "gate.json").write_text(json.dumps(CONFIG))
+
+        rc, out, err = gate(repo, "nope")
+        check("an unknown scope is a usage error", rc == 2 and "invalid choice" in err, err)
+
+        work = tmp / "changed"
+        work.mkdir()
+        repo, env, log = changed_repo(work)
+        fixture = Path(env["AFFECTED_FIXTURE"])
+
+        def affected(**data) -> None:
+            fixture.write_text(json.dumps(data))
+
+        affected(affected_modules=["services/core"], unit_pkgs={"services/core": ["./a", "./b"]})
+        rc, out, err = gate(repo, "backend", env=env)
+        calls = go_calls(log)
+        check("without --changed a Go step keeps ./...",
+              rc == 0 and any(c.endswith("|vet ./...|") for c in calls), calls)
+        rc, out, err = gate(repo, "backend", "--changed", env=env)
+        calls = go_calls(log)
+        check("--changed rewrites ./... to the affected packages",
+              rc == 0 and any(c.endswith("services/core|vet ./a ./b|") for c in calls)
+              and any(c.endswith("services/core|test -short ./a ./b|") for c in calls), calls)
+        check("--changed skips a module no change reaches",
+              "SKIP  backend:edge  (skipped — not affected" in out and not any("services/edge" in c for c in calls), out)
+        check("--changed still runs a step outside a Go module", "PASS  backend:lint" in out, out)
+        check("--changed still runs a non-go lint from an unaffected module dir", "PASS  backend:edge-lint" in out, out)
+
+        affected(affected_modules=["services/core", "services/edge"], full_modules=["services/edge"],
+                 unit_pkgs={"services/core": ["./a"]})
+        rc, out, err = gate(repo, "backend", "--changed", env=env)
+        calls = go_calls(log)
+        check("a full module runs its step unchanged",
+              any(c.endswith("services/edge|test -short ./...|") for c in calls), calls)
+
+        affected(affected_modules=["services/core"], unit_pkgs={}, integ_pkgs={"core": ["./tests/x"]})
+        rc, out, err = gate(repo, "backend", "--changed", env=env)
+        check("an affected module with no unit package skips its ./... steps",
+              "SKIP  backend:vet  (skipped — not affected" in out and "PASS  backend:lint" in out, out)
+        go_calls(log)
+
+        no_lint = {"scopes": {"backend": {"steps": GO_STEPS[:3]}}}
+        (repo / ".harness" / "gate.json").write_text(json.dumps(no_lint))
+        affected()
+        rc, out, err = gate(repo, "backend", "--changed", env=env)
+        check("--changed with nothing affected exits 0, not NOTHING RAN",
+              rc == 0 and "no Go package is affected" in out, out)
+        (repo / ".harness" / "gate.json").write_text(json.dumps(CHANGED_CONFIG))
+
+        start = time.monotonic()
+        rc, out, err = gate(repo, "slow", env=env)
+        took = time.monotonic() - start
+        labels = [l.split()[1] for l in out.splitlines() if l.startswith("  PASS")]
+        check("steps inside a scope run in parallel and report in config order",
+              rc == 0 and took < 2.5 and labels == ["slow:s0", "slow:s1", "slow:s2"], (took, out))
+        rc, out, err = gate(repo, "ordered", env=env)
+        check('"serial": true keeps the steps in order',
+              rc == 0 and (repo / "order.txt").read_text().split() == ["1", "2"], out)
+
+        listener = socket.socket()
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        port = listener.getsockname()[1]
+        set_stack(repo, port)
+        affected(affected_modules=["services/core"], affected_services=["core"],
+                 unit_pkgs={"services/core": ["./a"]}, integ_pkgs={"core": ["./tests/x", "./tests/y"]})
+        rc, out, err = gate(repo, "backend", "--integ", env=env)
+        calls = go_calls(log)
+        integ = [c for c in calls if "-tags=integration" in c]
+        check("--integ runs the picked tests/ packages with -p 1 -parallel 8 -timeout 5m",
+              rc == 0 and "PASS  integ:core" in out and len(integ) == 1
+              and "|test -tags=integration -p 1 -parallel 8 -timeout 5m ./tests/x ./tests/y|" in integ[0], (out, calls))
+        check("--integ implies --changed", any(c.endswith("|vet ./a|") for c in calls), calls)
+        stubs = [c for c in calls if "buildstubs" in c]
+        check("--integ builds the stubs into the cache and passes them on",
+              len(stubs) == 1 and integ and integ[0].split("|")[2].startswith(env["HARNESS_CACHE_DIR"]), calls)
+        rc, out, err = gate(repo, "backend", "--integ", env=env)
+        calls = go_calls(log)
+        check("a second --integ run reuses the cached stubs", not any("buildstubs" in c for c in calls), calls)
+        (repo / ".harness" / "gate.json").write_text(json.dumps({**CHANGED_CONFIG, "timeout_minutes": 0.01}))
+        rc, out, err = gate(repo, "backend", "--integ", env={**env, "GO_SLEEP": "-tags=integration"})
+        go_calls(log)
+        check("the top-level timeout_minutes also limits the --integ steps",
+              rc == 1 and "FAIL  integ:core" in out and "timed out after 0.01m" in out, (rc, out, err))
+        (repo / ".harness" / "gate.json").write_text(json.dumps(CHANGED_CONFIG))
+        rc, out, err = gate(repo, "backend", "--integ", "--full", env=env)
+        calls = go_calls(log)
+        check("--integ --full runs every tests/ package of an affected service, with a 20m timeout",
+              any("services/core|test -tags=integration -p 1 -parallel 8 -timeout 20m ./tests/...|" in c for c in calls)
+              and not any("services/edge|test -tags" in c for c in calls), calls)
+
+        affected(affected_modules=["services/core"], affected_services=["core"],
+                 unit_pkgs={"services/core": ["./a", "./internal/infra/store"]},
+                 integ_pkgs={"core": ["./tests/x"]}, store_pkgs={"core": ["./internal/infra/store"]})
+        rc, out, err = gate(repo, "backend", "--integ", env=env)
+        calls = go_calls(log)
+        store = [c for c in calls if "./internal/infra/store|" in c and "|test " in c and "-short" not in c]
+        check("--integ runs the affected store packages without -short or the integration tag, with -race",
+              rc == 0 and "PASS  integ:core:store" in out and "PASS  integ:core" in out and len(store) == 1
+              and store[0].endswith("services/core|test -race -p 1 -parallel 8 -timeout 5m ./internal/infra/store|"),
+              (out, calls))
+        check("--integ names the store packages it runs",
+              "gate: running integ:core:store (./internal/infra/store) ..." in err, err)
+        check("the unit step still runs the store package with -short",
+              any(c.endswith("services/core|test -short ./a ./internal/infra/store|") for c in calls), calls)
+
+        affected(affected_modules=["services/edge"], affected_services=["edge"],
+                 unit_pkgs={"services/edge": ["./internal/store"]}, store_pkgs={"edge": ["./internal/store"]})
+        rc, out, err = gate(repo, "backend", "--integ", env=env)
+        calls = go_calls(log)
+        check("a service with store packages and no tests/ package runs only its store step",
+              rc == 0 and "PASS  integ:edge:store" in out and "integ:edge " not in out + " "
+              and not any("-tags=integration" in c for c in calls)
+              and any(c.endswith("services/edge|test -race -p 1 -parallel 8 -timeout 5m ./internal/store|") for c in calls),
+              (out, calls))
+
+        edge_only_cfg = {
+            "scopes": {
+                **CHANGED_CONFIG["scopes"],
+                "edge": {"paths": ["services/edge/"], "steps": [
+                    {"name": "test", "dir": "services/edge", "run": ["go", "test", "-short", "./..."]},
+                ]},
+            }
+        }
+        (repo / ".harness" / "gate.json").write_text(json.dumps(edge_only_cfg))
+        affected(affected_modules=["services/core", "services/edge"], affected_services=["core", "edge"],
+                 unit_pkgs={"services/core": ["./a"], "services/edge": ["./internal/store"]},
+                 integ_pkgs={"core": ["./tests/a"]},
+                 store_pkgs={"core": ["./internal/infra/store"], "edge": ["./internal/store"]})
+        rc, out, err = gate(repo, "edge", "--integ", env=env)
+        calls = go_calls(log)
+        check("an explicit single scope with --integ runs only that scope's service, not other affected services",
+              rc == 0 and "PASS  integ:edge:store" in out and "integ:core" not in out
+              and not any("services/core|" in c for c in calls),
+              (out, err, calls))
+        (repo / ".harness" / "gate.json").write_text(json.dumps(CHANGED_CONFIG))
+
+        affected(affected_modules=["services/core"], affected_services=["core"],
+                 unit_pkgs={"services/core": ["./internal/infra/store"]}, store_pkgs={"core": ["./internal/infra/store"]})
+        rc, out, err = gate(repo, "backend", "--integ", env={**env, "GO_FAIL": "-timeout 5m ./internal/infra/store"})
+        go_calls(log)
+        check("a failing store test fails the gate", rc == 1 and "FAIL  integ:core:store" in out, out)
+
+        affected(affected_modules=["services/core"], affected_services=["core"],
+                 unit_pkgs={"services/core": ["./internal/infra/store"]}, store_pkgs={"core": ["./internal/infra/store"]})
+        rc, out, err = gate(repo, "backend", "--integ", env={**env, "CGO_ENABLED": "0"})
+        calls = go_calls(log)
+        check("narrowed store packages drop -race with CGO_ENABLED=0 and say why",
+              rc == 0 and any(c.endswith("services/core|test -p 1 -parallel 8 -timeout 5m ./internal/infra/store|") for c in calls)
+              and "integ:core:store: no -race (CGO_ENABLED=0" in err, (calls, err))
+
+        (repo / "services" / "core" / "internal" / "store").mkdir(parents=True)
+        (repo / "services" / "core" / "internal" / "infra" / "store").mkdir(parents=True)
+        rc, out, err = gate(repo, "backend", "--integ", "--full", env=env)
+        calls = go_calls(log)
+        check("--integ --full runs every store dir of an affected service",
+              any(c.endswith("services/core|test -p 1 -parallel 8 -timeout 5m ./internal/infra/store/... "
+                             "./internal/store/...|") for c in calls), calls)
+        shutil.rmtree(repo / "services" / "core" / "internal")
+
+        listener.close()
+        set_stack(repo, port)
+        rc, out, err = gate(repo, "backend", "--integ", env=env)
+        check("--integ with the database down fails and names make test-up",
+              rc == 1 and "FAIL  integ:core" in out and "make test-up" in out, out)
+        go_calls(log)
+
+        work = tmp / "stack"
+        work.mkdir()
+        repo, env, log = changed_repo(work, STACK_CONFIG)
+        fixture = Path(env["AFFECTED_FIXTURE"])
+        set_stack(repo, port)
+        affected(affected_modules=["services/core"], affected_services=["core"],
+                 unit_pkgs={"services/core": ["./a"]}, integ_pkgs={"core": ["./tests/x"]})
+        rc, out, err = gate(repo, "backend", "--integ", "--full", env=env)
+        calls = go_calls(log)
+        check("--integ --full leaves a service's integration tests to its full_of stack scope",
+              "backend-db:integration" in out and "integ:core" not in out
+              and not any("-tags=integration" in c for c in calls), (out, err, calls))
+        check("a stack scope covers the service its steps name, not the shared stack's dir",
+              "edge-db:integration" in out and "integ:edge" not in out, (out, err))
+
+        # Only edge-db runs: its stack dir is services/core, but core's tests are not covered.
+        stack_only_edge = {**STACK_CONFIG, "scopes": {k: v for k, v in STACK_CONFIG["scopes"].items() if k != "backend-db"}}
+        work = tmp / "stack-edge"
+        work.mkdir()
+        repo, env, log = changed_repo(work, stack_only_edge)
+        fixture = Path(env["AFFECTED_FIXTURE"])
+        set_stack(repo, port)
+        affected(affected_modules=["services/core", "services/edge"], affected_services=["core", "edge"],
+                 unit_pkgs={}, integ_pkgs={"core": ["./tests/x"], "edge": ["./tests/y"]})
+        rc, out, err = gate(repo, "backend", "--integ", "--full", env=env)
+        go_calls(log)
+        check("edge-db over the shared services/core stack still leaves core's integration tests to --integ",
+              "integ:core" in out and "integ:edge" not in out, (out, err))
+
+        # Narrowed --changed Go steps keep -race; full-module ./... steps still drop -race unless --race is passed.
+        race_config = {
+            "scopes": {
+                "backend": {"steps": [
+                    {"name": "test", "run": ["go", "test", "-race", "-short", "./..."], "dir": "services/core"},
+                    {"name": "edge", "run": ["go", "test", "-race", "-short", "./..."], "dir": "services/edge"},
+                ]},
+            },
+        }
+        work = tmp / "race"
+        work.mkdir()
+        repo, env, log = changed_repo(work, race_config)
+        fixture = Path(env["AFFECTED_FIXTURE"])
+        fixture.write_text(json.dumps({
+            "affected_modules": ["services/core", "services/edge"],
+            "full_modules": ["services/edge"],
+            "unit_pkgs": {"services/core": ["./a"]},
+        }))
+        rc, out, err = gate(repo, "backend", "--changed", env=env)
+        calls = go_calls(log)
+        check("narrowed --changed Go step keeps -race without CLI --race",
+              rc == 0 and any(c.endswith("services/core|test -race -short ./a|") for c in calls), (rc, calls, out))
+        check("full_modules --changed Go step still drops -race without CLI --race",
+              rc == 0 and any(c.endswith("services/edge|test -short ./...|") for c in calls), (rc, calls, out))
+        rc, out, err = gate(repo, "backend", env=env)
+        calls = go_calls(log)
+        check("non---changed full-module ./... Go step still drops -race without CLI --race",
+              rc == 0 and any(c.endswith("services/core|test -short ./...|") for c in calls)
+              and any(c.endswith("services/edge|test -short ./...|") for c in calls), (rc, calls, out))
+        rc, out, err = gate(repo, "backend", "--race", env=env)
+        calls = go_calls(log)
+        check("non---changed full-module ./... Go step keeps -race when CLI --race is passed",
+              rc == 0 and any(c.endswith("services/core|test -race -short ./...|") for c in calls), (rc, calls, out))
+        fixture.write_text(json.dumps({
+            "affected_modules": ["services/core"],
+            "unit_pkgs": {"services/core": ["./a", "./b", "./c"]},
+        }))
+        rc, out, err = gate(repo, "backend", "--changed", env={**env, "GATE_RACE_MAX_PKGS": "2"})
+        calls = go_calls(log)
+        check("a narrowed step over GATE_RACE_MAX_PKGS packages drops -race and says so",
+              rc == 0 and any(c.endswith("services/core|test -short ./a ./b ./c|") for c in calls)
+              and "backend:test: no -race (3 packages, over GATE_RACE_MAX_PKGS=2)" in err, (rc, calls, err))
+        rc, out, err = gate(repo, "backend", "--changed", env={**env, "GATE_RACE_MAX_PKGS": "3"})
+        calls = go_calls(log)
+        check("a narrowed step at GATE_RACE_MAX_PKGS packages keeps -race",
+              rc == 0 and any(c.endswith("services/core|test -race -short ./a ./b ./c|") for c in calls), (rc, calls))
+        cgo_config = json.loads(json.dumps(race_config))
+        cgo_config["scopes"]["backend"]["env"] = {"CGO_ENABLED": "0"}
+        (repo / ".harness" / "gate.json").write_text(json.dumps(cgo_config))
+        rc, out, err = gate(repo, "backend", "--changed", env=env)
+        calls = go_calls(log)
+        check("a narrowed step whose env sets CGO_ENABLED=0 drops -race",
+              rc == 0 and any(c.endswith("services/core|test -short ./a ./b ./c|") for c in calls)
+              and "CGO_ENABLED=0" in err, (rc, calls, err))
+
+        # Gate pass stamps: go and frontend stamps written only on qualifying green runs.
+        stamp_config = {
+            "scopes": {
+                "backend": {
+                    "paths": ["services/core/", "platform/", "contracts/", "database/"],
+                    "steps": [{"name": "test", "run": ["go", "test", "-short", "./..."], "dir": "services/core"}],
+                },
+                "backend-db": {
+                    "full_of": "backend",
+                    "stack": "t",
+                    "steps": [{"name": "integration", "run": sh("exit 0"), "dir": "services/core"}],
+                },
+                "edge": {
+                    "paths": ["services/edge/", "platform/", "contracts/"],
+                    "steps": [{"name": "test", "run": ["go", "test", "-short", "./..."], "dir": "services/edge"}],
+                },
+                "edge-db": {
+                    "full_of": "edge",
+                    "stack": "t",
+                    "steps": [{"name": "integration", "run": sh("exit 0"), "dir": "services/edge"}],
+                },
+                "frontend": {
+                    "paths": ["webapp/"],
+                    "steps": [{"name": "test", "run": sh("exit 0"), "dir": "webapp"}],
+                },
+            },
+            "stacks": {
+                "t": {"dir": "services/core", "compose": ["sh", "-c", "exit 0"], "up": [], "down": []},
+            },
+        }
+        work = tmp / "stamps"
+        work.mkdir()
+        repo, env, log = changed_repo(work, stamp_config)
+        (repo / "webapp").mkdir()
+        (repo / "webapp" / "index.ts").write_text("export const x = 1;\n")
+        fake_docker = work / "bin" / "docker"
+        fake_docker.write_text("#!/bin/sh\nexit 0\n")
+        fake_docker.chmod(0o755)
+        (work / "home").mkdir()
+        env = {**env, "HOME": str(work / "home"), "HARNESS_STATE_DIR": ""}
+        saved_state_dir = os.environ.pop("HARNESS_STATE_DIR", None)
+        try:
+            git(repo, "add", "-A")
+            git(repo, "commit", "-q", "-m", "baseline")
+            git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+
+            listener = socket.socket()
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            port = listener.getsockname()[1]
+            set_stack(repo, port)
+
+            def clear_stamps() -> None:
+                shutil.rmtree(repo / ".git" / "harness-state", ignore_errors=True)
+
+            (repo / "services" / "core" / "a.go").write_text("package core\n")
+            (repo / "services" / "edge" / "b.go").write_text("package edge\n")
+            fixture = Path(env["AFFECTED_FIXTURE"])
+            fixture.write_text(json.dumps({
+                "affected_modules": ["services/core", "services/edge"],
+                "affected_services": ["core", "edge"],
+                "unit_pkgs": {"services/core": ["./a"], "services/edge": ["./b"]},
+                "integ_pkgs": {"core": ["./tests/x"], "edge": ["./tests/y"]},
+            }))
+            fps = ship_stamp.fingerprints_working_tree(str(repo))
+
+            clear_stamps()
+            rc, out, err = gate(repo, "--changed", "--integ", env=env)
+            go_calls(log)
+            st = ship_stamp.read_stamp(str(repo), "go", fps["go"]) if fps["go"] else None
+            check("passing gate --changed --integ covering all changed Go services writes the go stamp",
+                  rc == 0 and st is not None and st["meta"].get("integ") is True
+                  and {"backend", "edge"}.issubset(set(st["meta"].get("scopes", []))), (rc, st, out, err))
+
+            clear_stamps()
+            rc, out, err = gate(repo, "backend", "--changed", "--integ", env=env)
+            go_calls(log)
+            st = ship_stamp.read_stamp(str(repo), "go", fps["go"]) if fps["go"] else None
+            check("partial single-scope gate backend --changed --integ writes no go stamp when edge also changed",
+                  rc == 0 and st is None, (rc, st, out, err))
+
+            clear_stamps()
+            rc, out, err = gate(repo, "--changed", env=env)
+            go_calls(log)
+            st = ship_stamp.read_stamp(str(repo), "go", fps["go"]) if fps["go"] else None
+            check("unit-only gate --changed without --integ or --full writes no go stamp",
+                  rc == 0 and st is None, (rc, st, out, err))
+
+            clear_stamps()
+            rc, out, err = gate(repo, "--full", env=env)
+            go_calls(log)
+            st = ship_stamp.read_stamp(str(repo), "go", fps["go"]) if fps["go"] else None
+            check("passing gate --full with stack scopes covering every affected Go service writes the go stamp",
+                  rc == 0 and "PASS  backend-db:integration" in out and "PASS  edge-db:integration" in out
+                  and st is not None and st["meta"].get("full") is True and st["meta"].get("integ") is False,
+                  (rc, st, out, err))
+
+            (repo / "webapp" / "app.tsx").write_text("export const App = () => null;\n")
+            fps_fe = ship_stamp.fingerprints_working_tree(str(repo))
+            clear_stamps()
+            rc, out, err = gate(repo, "--changed", "--integ", "--go-only", env=env)
+            go_calls(log)
+            st = ship_stamp.read_stamp(str(repo), "go", fps_fe["go"]) if fps_fe["go"] else None
+            check("--go-only skips the frontend scope a webapp change would add, and still writes the go stamp",
+                  rc == 0 and "frontend:" not in out and st is not None, (rc, st, out, err))
+            clear_stamps()
+            rc, out, err = gate(repo, "frontend", env=env)
+            go_calls(log)
+            st_fe = ship_stamp.read_stamp(str(repo), "frontend", fps_fe["frontend"]) if fps_fe["frontend"] else None
+            st_go = ship_stamp.read_stamp(str(repo), "go", fps_fe["go"]) if fps_fe["go"] else None
+            check("passing gate frontend when webapp/ changed writes the frontend stamp and not the go stamp",
+                  rc == 0 and st_fe is not None and "frontend" in st_fe["meta"].get("scopes", [])
+                  and st_go is None, (rc, st_fe, st_go, out, err))
+
+            # Fail-safe: an unwritable stamp dir warns on stderr without turning a green gate red.
+            not_a_dir = work / "not-a-dir"
+            not_a_dir.write_text("x")
+            rc, out, err = gate(repo, "frontend", env={**env, "HARNESS_STATE_DIR": str(not_a_dir)})
+            check("stamp write OSError warns on stderr without failing a green gate",
+                  rc == 0 and "warning" in err.lower(), (rc, out, err))
+
+            # Unmapped Go file (go.work) + services/core/a.go: single-scope backend must not write go stamp.
+            (repo / "services" / "edge" / "b.go").unlink()
+            (repo / "go.work").write_text("go 1.22\nuse ./services/core\nuse ./services/edge\n")
+            fixture.write_text(json.dumps({
+                "affected_modules": ["services/core"],
+                "full_modules": ["services/core"],
+                "affected_services": ["core"],
+                "unit_pkgs": {},
+                "integ_pkgs": {"core": ["./tests/..."]},
+            }))
+            fps_gowork = ship_stamp.fingerprints_working_tree(str(repo))
+            clear_stamps()
+            rc, out, err = gate(repo, "backend", "--changed", "--integ", env=env)
+            go_calls(log)
+            st_gw = ship_stamp.read_stamp(str(repo), "go", fps_gowork["go"]) if fps_gowork["go"] else None
+            check("go.work + services/core change with single-scope backend writes no go stamp",
+                  rc == 0 and st_gw is None, (rc, st_gw, out, err))
+            (repo / "go.work").unlink()
+
+            # Cross-module aff.affected_modules expanding past paths: single-scope backend must not write go stamp.
+            fixture.write_text(json.dumps({
+                "affected_modules": ["services/core", "services/edge"],
+                "affected_services": ["core", "edge"],
+                "unit_pkgs": {"services/core": ["./a"], "services/edge": ["./b"]},
+                "integ_pkgs": {"core": ["./tests/x"], "edge": ["./tests/y"]},
+            }))
+            fps_cross = ship_stamp.fingerprints_working_tree(str(repo))
+            clear_stamps()
+            rc, out, err = gate(repo, "backend", "--changed", "--integ", env=env)
+            go_calls(log)
+            st_cross = ship_stamp.read_stamp(str(repo), "go", fps_cross["go"]) if fps_cross["go"] else None
+            check("aff.affected_modules reaching edge with single-scope backend writes no go stamp",
+                  rc == 0 and st_cross is None, (rc, st_cross, out, err))
+
+            # Skipped integ:* step writes no go stamp even when all unit scopes pass.
+            (repo / "services" / "edge" / "b.go").write_text("package edge\n")
+            skip_integ_config = json.loads(json.dumps(stamp_config))
+            skip_integ_config["scopes"]["edge"]["steps"] = [{"name": "test", "run": sh("exit 0"), "dir": "."}]
+            skip_integ_config["preconditions"] = {
+                "services/edge": {"marker": "INTEG_READY", "why": "integ precondition missing", "fix": "prep"},
+            }
+            (repo / ".harness" / "gate.json").write_text(json.dumps(skip_integ_config))
+            fps_skip_integ = ship_stamp.fingerprints_working_tree(str(repo))
+            clear_stamps()
+            rc, out, err = gate(repo, "--changed", "--integ", env=env)
+            go_calls(log)
+            st_si = ship_stamp.read_stamp(str(repo), "go", fps_skip_integ["go"]) if fps_skip_integ["go"] else None
+            check("skipped integ:* step writes no go stamp",
+                  rc == 0 and "SKIP  integ:edge" in out and st_si is None, (rc, st_si, out, err))
+            (repo / ".harness" / "gate.json").write_text(json.dumps(stamp_config))
+
+            # Failing gate writes no stamps (both frontend failure and go --changed --integ failure).
+            fail_config = json.loads(json.dumps(stamp_config))
+            fail_config["scopes"]["frontend"]["steps"] = [{"name": "test", "run": sh("exit 1"), "dir": "webapp"}]
+            (repo / ".harness" / "gate.json").write_text(json.dumps(fail_config))
+            clear_stamps()
+            rc, out, err = gate(repo, "frontend", env=env)
+            st_fe = ship_stamp.read_stamp(str(repo), "frontend", fps_fe["frontend"]) if fps_fe["frontend"] else None
+            listener.close()
+            set_stack(repo, port)
+            rc2, out2, err2 = gate(repo, "--changed", "--integ", env=env)
+            go_calls(log)
+            st_go = ship_stamp.read_stamp(str(repo), "go", fps_fe["go"]) if fps_fe["go"] else None
+            check("failing gate writes no stamps",
+                  rc == 1 and st_fe is None and rc2 == 1 and st_go is None, (rc, st_fe, rc2, st_go, out, out2))
+
+            # A Go-scope change with no affected Go package: no stamp from a run where no Go step ran,
+            # unless --integ was passed and no changed file is Go code.
+            none_config = {"scopes": {
+                "backend": {"paths": ["services/core/"],
+                            "steps": [{"name": "test", "run": ["go", "test", "-short", "./..."], "dir": "services/core"}]},
+            }}
+            work = tmp / "stamps-none"
+            work.mkdir()
+            repo, env, log = changed_repo(work, none_config)
+            env = {**env, "HARNESS_STATE_DIR": ""}
+            git(repo, "add", "-A")
+            git(repo, "commit", "-q", "-m", "baseline")
+            git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+            Path(env["AFFECTED_FIXTURE"]).write_text(json.dumps({}))
+            (repo / "services" / "core" / "config.yaml").write_text("db: x\n")
+            fps_none = ship_stamp.fingerprints_working_tree(str(repo))
+            state = repo / ".git" / "harness-state"
+            for args in (("--changed",), ("backend", "--changed"), ("--full", "--changed")):
+                shutil.rmtree(state, ignore_errors=True)
+                rc, out, err = gate(repo, *args, env=env)
+                st = ship_stamp.read_stamp(str(repo), "go", fps_none["go"])
+                check(f"gate {' '.join(args)} that ran no Go step writes no go stamp",
+                      rc == 0 and "nothing to run" in out and st is None and not go_calls(log), (rc, st, out, err))
+            shutil.rmtree(state, ignore_errors=True)
+            rc, out, err = gate(repo, "--changed", "--integ", env=env)
+            st = ship_stamp.read_stamp(str(repo), "go", fps_none["go"])
+            check("gate --changed --integ with nothing affected and no Go code changed writes an affected: none stamp",
+                  rc == 0 and st is not None and st["meta"].get("affected") == "none" and st["meta"].get("integ") is True,
+                  (rc, st, out, err))
+            for name, rel in (("a .go file", "services/core/x.go"), ("go.sum", "services/core/go.sum"),
+                              ("a migration", "services/core/migrations/V2__x.sql")):
+                (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+                (repo / rel).write_text("x\n")
+                fps_code = ship_stamp.fingerprints_working_tree(str(repo))
+                shutil.rmtree(state, ignore_errors=True)
+                rc, out, err = gate(repo, "--changed", "--integ", env=env)
+                st = ship_stamp.read_stamp(str(repo), "go", fps_code["go"])
+                check(f"nothing affected but {name} changed writes no go stamp", rc == 0 and st is None, (rc, st, out, err))
+                (repo / rel).unlink()
+
+            # --base reaches the stamp: the fingerprint is taken against the base the caller names.
+            git(repo, "checkout", "-q", "-b", "release")
+            (repo / "services" / "core" / "release.yaml").write_text("r\n")
+            git(repo, "add", "-A")
+            git(repo, "commit", "-q", "-m", "release work")
+            git(repo, "checkout", "-q", "-b", "stacked")
+            (repo / "services" / "core" / "stacked.yaml").write_text("s\n")
+            shutil.rmtree(state, ignore_errors=True)
+            rc, out, err = gate(repo, "--changed", "--integ", "--base", "release", env=env)
+            fps_base = ship_stamp.fingerprints_working_tree(str(repo), "release")
+            check("gate --base REF stamps the fingerprint taken against REF",
+                  rc == 0 and ship_stamp.read_stamp(str(repo), "go", fps_base["go"]) is not None
+                  and fps_base["go"] != ship_stamp.fingerprints_working_tree(str(repo))["go"], (rc, out, err))
+
+            # The go stamp needs the affected store tests: from --integ's store step or a stack scope.
+            gate_mod = load_gate(repo)
+            store_aff = SimpleNamespace(affected_modules=["services/core"], full_modules=[], affected_services=[],
+                                        unit_pkgs={"services/core": ["./internal/infra/store"]},
+                                        integ_pkgs={}, store_pkgs={"core": ["./internal/infra/store"]})
+            store_args = argparse.Namespace(integ=True, full=False, base=None)
+            fps_store = ship_stamp.fingerprints_working_tree(str(repo))
+            ran = [("backend:test", True, "")]
+            for results, want in ((ran, False), (ran + [("integ:core:store", True, "")], True)):
+                shutil.rmtree(state, ignore_errors=True)
+                err = io.StringIO()
+                with redirect_stderr(err):
+                    gate_mod.record_stamps(none_config, ["backend"], store_aff, store_args, results, frozenset())
+                st = ship_stamp.read_stamp(str(repo), "go", fps_store["go"])
+                check("the go stamp is written only when the affected store tests passed" if want
+                      else "no go stamp while the affected store tests did not run",
+                      (st is not None) == want
+                      and (want or "the affected store tests did not run: core" in err.getvalue()),
+                      (st, err.getvalue()))
+
+            # An unexpected error in the stamp code is a warning; the exit status stays the checks'.
+            with open(repo / "scripts" / "lib" / "ship_stamp.py", "a") as fh:
+                fh.write("\n\ndef fingerprints_working_tree(*a, **k):\n    raise UnicodeDecodeError('utf-8', b'x', 0, 1, 'bad')\n")
+            shutil.rmtree(state, ignore_errors=True)
+            rc, out, err = gate(repo, "--changed", "--integ", env=env)
+            check("an unexpected stamp error warns, writes no stamp and keeps exit 0",
+                  rc == 0 and "no ship stamp written: UnicodeDecodeError" in err and "Traceback" not in err
+                  and not state.exists(), (rc, out, err))
+
+            # Frontend changed-spec Playwright execution (frontend:e2e-changed) and --no-e2e.
+            e2e_config = {
+                "scopes": {
+                    "frontend": {
+                        "paths": ["webapp/"],
+                        "steps": [{"name": "test", "run": sh("exit 0"), "dir": "webapp"}],
+                    },
+                },
+            }
+            e2e_work = tmp / "e2e-changed"
+            e2e_work.mkdir()
+            e2e_repo = make_repo(e2e_work, e2e_config)
+            (e2e_repo / ".gitignore").write_text("webapp/node_modules/\n")
+            (e2e_repo / "webapp" / "e2e").mkdir(parents=True)
+            (e2e_repo / "webapp" / "e2e" / "old.spec.ts").write_text("test('old', () => {});\n")
+            (e2e_repo / "webapp" / "package.json").write_text(
+                json.dumps({"scripts": {"e2e:gen-catalog": "echo catalog"}})
+            )
+            git(e2e_repo, "add", "-A")
+            git(e2e_repo, "commit", "-q", "-m", "baseline")
+            git(e2e_repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+
+            pw_bin = e2e_repo / "webapp" / "node_modules" / ".bin" / "playwright"
+            pw_bin.parent.mkdir(parents=True)
+            pw_bin.write_text(
+                "#!/bin/sh\n"
+                'echo "pw|$PWD|$*|CI=${CI-<unset>}" >> "$E2E_LOG"\n'
+                'case "${PW_MODE:-pass}" in\n'
+                '  fail)\n'
+                '    echo "noise line"\n'
+                '    echo "Error: expect(received).toBe(expected)"\n'
+                '    exit 1\n'
+                '    ;;\n'
+                '  missing_browser)\n'
+                "    echo \"browserType.launch: Executable doesn't exist at /cache/chromium\"\n"
+                '    exit 1\n'
+                '    ;;\n'
+                '  missing_browser_alt)\n'
+                '    echo "Please run the following command to download new browsers"\n'
+                '    exit 1\n'
+                '    ;;\n'
+                'esac\n'
+                "exit 0\n"
+            )
+            pw_bin.chmod(0o755)
+
+            e2e_bin = e2e_work / "bin"
+            e2e_bin.mkdir()
+            fake_npm = e2e_bin / "npm"
+            fake_npm.write_text('#!/bin/sh\necho "npm|$PWD|$*" >> "$E2E_LOG"\nexit 0\n')
+            fake_npm.chmod(0o755)
+
+            e2e_log = e2e_work / "e2e.log"
+            e2e_env = {
+                "PATH": f"{e2e_bin}:{os.environ['PATH']}",
+                "E2E_LOG": str(e2e_log),
+                "GATE_PLAYWRIGHT_LOCK": str(e2e_work / "playwright.lock"),
+                "HARNESS_STATE_DIR": "",
+            }
+            e2e_state = e2e_repo / ".git" / "harness-state"
+
+            def e2e_calls() -> list[str]:
+                lines = e2e_log.read_text().splitlines() if e2e_log.exists() else []
+                e2e_log.unlink(missing_ok=True)
+                return lines
+
+            # 1. Changed webapp/e2e/widgets.spec.ts runs e2e:gen-catalog and playwright with --forbid-only --retries=0 and keeps CI, writes stamp.
+            (e2e_repo / "webapp" / "e2e" / "widgets.spec.ts").write_text("test('widgets', () => {});\n")
+            fps_e2e = ship_stamp.fingerprints_working_tree(str(e2e_repo))
+            shutil.rmtree(e2e_state, ignore_errors=True)
+            rc, out, err = gate(e2e_repo, "frontend", env={**e2e_env, "CI": "true"})
+            calls = e2e_calls()
+            st_e2e = ship_stamp.read_stamp(str(e2e_repo), "frontend", fps_e2e["frontend"])
+            check("changed e2e spec runs e2e:gen-catalog and playwright with --forbid-only --retries=0 and preserves CI",
+                  rc == 0 and "PASS  frontend:e2e-changed" in out
+                  and any(c.startswith("npm|") and c.endswith("|run e2e:gen-catalog") for c in calls)
+                  and any(c.startswith("pw|") and c.endswith("|test e2e/widgets.spec.ts --reporter=line --forbid-only --retries=0|CI=true") for c in calls)
+                  and st_e2e is not None,
+                  (rc, calls, st_e2e, out, err))
+
+            # 2. Deleted webapp/e2e/old.spec.ts (no other changed specs) skips cleanly and writes frontend stamp.
+            (e2e_repo / "webapp" / "e2e" / "widgets.spec.ts").unlink()
+            (e2e_repo / "webapp" / "e2e" / "old.spec.ts").unlink()
+            fps_del = ship_stamp.fingerprints_working_tree(str(e2e_repo))
+            shutil.rmtree(e2e_state, ignore_errors=True)
+            rc, out, err = gate(e2e_repo, "frontend", env=e2e_env)
+            calls = e2e_calls()
+            st_del = ship_stamp.read_stamp(str(e2e_repo), "frontend", fps_del["frontend"])
+            check("deleted e2e spec skips frontend:e2e-changed cleanly and writes frontend stamp",
+                  rc == 0 and "SKIP  frontend:e2e-changed  (no changed spec files)" in out
+                  and not calls and st_del is not None,
+                  (rc, calls, st_del, out, err))
+            git(e2e_repo, "checkout", "--", "webapp/e2e/old.spec.ts")
+
+            # 3. Failing changed spec exits 1, prints summarized failure lines, writes no frontend stamp.
+            (e2e_repo / "webapp" / "e2e" / "widgets.spec.ts").write_text("test('widgets', () => {});\n")
+            fps_fail = ship_stamp.fingerprints_working_tree(str(e2e_repo))
+            shutil.rmtree(e2e_state, ignore_errors=True)
+            rc, out, err = gate(e2e_repo, "frontend", env={**e2e_env, "PW_MODE": "fail"})
+            e2e_calls()
+            st_fail = ship_stamp.read_stamp(str(e2e_repo), "frontend", fps_fail["frontend"])
+            check("failing changed spec exits 1, prints summarized failure lines, and writes no frontend stamp",
+                  rc == 1 and "FAIL  frontend:e2e-changed" in out
+                  and "Error: expect(received).toBe(expected)" in out and "noise line" not in out
+                  and st_fail is None,
+                  (rc, st_fail, out, err))
+
+            # 4. Missing Chromium exits 1 and includes install command hint.
+            shutil.rmtree(e2e_state, ignore_errors=True)
+            rc1, out1, err1 = gate(e2e_repo, "frontend", env={**e2e_env, "PW_MODE": "missing_browser"})
+            e2e_calls()
+            rc2, out2, err2 = gate(e2e_repo, "frontend", env={**e2e_env, "PW_MODE": "missing_browser_alt"})
+            e2e_calls()
+            check("missing Chromium error fails and prints playwright install chromium hint",
+                  rc1 == 1 and "cd webapp && npx playwright install chromium" in out1
+                  and rc2 == 1 and "cd webapp && npx playwright install chromium" in out2,
+                  (rc1, out1, rc2, out2))
+
+            # 5. --no-e2e skips Playwright, static steps pass (exit 0), and no frontend ship stamp is written.
+            shutil.rmtree(e2e_state, ignore_errors=True)
+            rc, out, err = gate(e2e_repo, "frontend", "--no-e2e", env=e2e_env)
+            calls = e2e_calls()
+            st_no_e2e = ship_stamp.read_stamp(str(e2e_repo), "frontend", fps_fail["frontend"])
+            check("--no-e2e skips Playwright, passes static steps, and withholds frontend stamp",
+                  rc == 0 and "PASS  frontend:test" in out and "frontend:e2e-changed" not in out
+                  and not calls and "--no-e2e skipped changed Playwright specs" in err
+                  and st_no_e2e is None,
+                  (rc, calls, st_no_e2e, out, err))
+
+            # 6. Git error listing changed files fails frontend:e2e-changed instead of skipping.
+            shutil.rmtree(e2e_state, ignore_errors=True)
+            rc, out, err = gate(e2e_repo, "frontend", env={**e2e_env, "GIT_DIR": "/nonexistent"})
+            check("git failure listing changed files fails frontend:e2e-changed",
+                  rc == 1 and "FAIL  frontend:e2e-changed" in out and "git could not list changed files" in out,
+                  (rc, out, err))
+
+            # 7. Timeout kills the entire process group (child server process dies too).
+            pw_bin = e2e_repo / "webapp" / "node_modules" / ".bin" / "playwright"
+            saved_pw = pw_bin.read_text()
+            child_pid_file = e2e_work / "child.pid"
+            pw_bin.write_text(
+                "#!/bin/sh\n"
+                f"sleep 30 &\n"
+                f"echo $! > {child_pid_file}\n"
+                "wait\n"
+            )
+            os.chmod(pw_bin, 0o755)
+            try:
+                rc, out, err = gate(e2e_repo, "frontend", env={**e2e_env, "GATE_E2E_TIMEOUT": "1"})
+                child_alive = False
+                if child_pid_file.exists():
+                    cpid = int(child_pid_file.read_text().strip())
+                    try:
+                        os.kill(cpid, 0)
+                        child_alive = True
+                    except ProcessLookupError:
+                        child_alive = False
+                check("playwright timeout kills child process group",
+                      rc == 1 and "FAIL  frontend:e2e-changed" in out and "timed out after 1s" in out
+                      and child_pid_file.exists() and not child_alive,
+                      (rc, child_alive, out, err))
+            finally:
+                pw_bin.write_text(saved_pw)
+                os.chmod(pw_bin, 0o755)
+        finally:
+            if saved_state_dir is not None:
+                os.environ["HARNESS_STATE_DIR"] = saved_state_dir
+    print("\n%d failure(s)" % failures)
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

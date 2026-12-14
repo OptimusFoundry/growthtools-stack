@@ -1,0 +1,1500 @@
+#!/usr/bin/env python3
+"""Selftest for scripts/plan-assemble and scripts/plan-lint, run against a throwaway repo so the
+tests exercise the real CLIs (and plan-lint's import of scripts/lib/ticket_corpus.py) end to end. The v2
+cases answer Aijira from the tickets-selftest `Stub` on 127.0.0.1; nothing touches the network."""
+
+from __future__ import annotations
+
+import copy
+import importlib.machinery
+import importlib.util
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+SCRIPTS = Path(__file__).resolve().parent.parent
+sys.dont_write_bytecode = True
+
+
+def _load_selftest():
+    loader = importlib.machinery.SourceFileLoader("tickets_selftest", str(SCRIPTS / "selftest" / "tickets-selftest"))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[loader.name] = module
+    loader.exec_module(module)
+    return module
+
+
+_selftest = _load_selftest()
+Stub = _selftest.Stub
+closed_port_url = _selftest.closed_port_url
+
+V1_PLAN = """# Widgets — Tech Plan
+
+**Epic:** {epic}   **PRD:** docs/prds/widgets.md   **Scope:** full-stack
+
+## Tickets
+| Ticket | Epic | Layer | Depends-on | AC refs | Status |
+|--------|------|-------|-----------|---------|--------|
+| B1 | {epic} | db  | —  | AC1 | Todo |
+
+## B1 — Store: widgets
+**Rules:** demo-rules:S-1
+"""
+
+HEAD_V2 = """# Widgets v2 — Tech Plan
+
+**Epic:** ACM-3   **PRD:** docs/prds/widgets.md   **Scope:** full-stack
+
+## Tickets
+| Ticket | Epic | Layer | Depends-on | AC refs | Status |
+|--------|------|-------|-----------|---------|--------|
+| B1 | ACM-3 | db  | —  | AC1 | Todo |
+| F1 | ACM-3 | fe  | B1, ACM-9 | AC2 | Todo |
+
+## Shared contract
+`widgets`: id (uuid), name (string)
+"""
+DB_V2 = """## B1 — Store: widgets
+**Rules:** demo-rules:S-1
+
+### Files
+- `services/core/internal/infra/store/widgets.go`
+
+### Mirrors
+`scripts/lib/ticket_corpus.py#parse_plan_tables`
+"""
+FE_V2 = """## F1 — Page: widgets
+**Rules:** demo-rules:S-1, demo-rules:S-2
+
+### Files
+- `webapp/src/routes/widgets.tsx`
+
+### Mirrors
+new — no page exists to copy yet
+"""
+EPIC_PATH = "/api/public/items/ACM-3"
+BATCH_PATH = "/api/agent/products/acme/items/batch"
+VALIDATE_PATH = "/api/agent/products/acme/items/validate"
+BATCH_OK = {"items": [{"ref": "B1", "key": "ACM-4", "version": 1}, {"ref": "F1", "key": "ACM-5", "version": 1}], "warnings": []}
+BATCH_FAILED = {
+    "error": "batch refused", "code": "BATCH_FAILED",
+    "details": {"errors": [
+        {"ref": "B1", "code": "RULES_FAILED", "message": "body fails rules",
+         "violations": [{"rule": "section_missing", "section": "Goal", "message": "no Goal", "severity": "error"}]},
+        {"ref": "F1", "code": "UNKNOWN_REF", "message": "unknown dependency", "keys": ["ACM-9"]},
+    ]},
+}
+
+V2_PLAN = """# Widgets v2 — Tech Plan
+
+**Epic:** ACM-3   **PRD:** docs/prds/widgets.md   **Scope:** full-stack
+
+## Shared contract
+`widgets`: id (uuid), name (string)
+
+## Tickets
+
+1. ACM-4 — Store: widgets
+2. ACM-5 — Page: widgets
+"""
+V2_ITEMS = {
+    "ACM-3": {"key": "ACM-3", "kind": "epic", "status": "open", "product": "acme",
+              "plan_path": "docs/plans/v2.md", "children": [{"key": "ACM-4"}, {"key": "ACM-5"}]},
+    "ACM-4": {"key": "ACM-4", "kind": "task", "status": "ready", "layer": "db", "parent_ref": {"key": "ACM-3"},
+              "rules": ["demo-rules:S-1"], "ac_refs": ["AC1"],
+              "body": "## Files\n- `services/core/internal/infra/store/widgets.go`\n\n## Placement\nnext migration V0003\n\n"
+                      "## Mirrors\n`scripts/lib/ticket_corpus.py#parse_plan_tables`\n"},
+    "ACM-5": {"key": "ACM-5", "kind": "task", "status": "ready", "layer": "fe", "parent_ref": {"key": "ACM-3"},
+              "rules": ["demo-rules:S-1", "demo-rules:S-2"], "ac_refs": ["AC2"],
+              "body": "## Files\n- `webapp/src/routes/widgets.tsx`\n\n## Mirrors\nnew — no page exists to copy yet\n"},
+}
+
+
+def _set(key, field, value):
+    def apply(items):
+        items[key][field] = value
+    return apply
+
+
+def _drop(key):
+    def apply(items):
+        del items[key]
+    return apply
+
+
+def _same(items):
+    pass
+
+
+# (name, plan-text transform, items transform, expected substring in lint output)
+V2_DEFECTS = [
+    ("missing key (404)", lambda s: s + "3. ACM-6 — Stray\n", _same, "ACM-6 does not exist"),
+    ("duplicate key", lambda s: s + "3. ACM-4 — Store: widgets\n", _same, "ACM-4 is listed more than once"),
+    ("ticket of another epic", lambda s: s, _set("ACM-5", "parent_ref", {"key": "ACM-8"}), "ACM-5 belongs to ACM-8"),
+    ("non-ticket kind", lambda s: s, _set("ACM-5", "kind", "initiative"), "ACM-5 is a initiative, not a ticket"),
+    ("uncovered AC", lambda s: s, _set("ACM-5", "ac_refs", ["AC1"]), "AC2 (docs/prds/widgets.md) maps to no ticket"),
+    ("AC not in PRD", lambda s: s, _set("ACM-5", "ac_refs", ["AC2", "AC9"]), "cites AC9"),
+    ("UNKNOWN rule", lambda s: s, _set("ACM-5", "rules", ["demo-rules:C-9"]), "UNKNOWN demo-rules:C-9"),
+    ("missing rules", lambda s: s, _set("ACM-5", "rules", []), "ACM-5 has no rules"),
+    ("leftover ticket table", lambda s: s + "\n| Ticket | Epic | Layer | Depends-on | AC refs | Status |\n", _same, "holds no ticket table"),
+    ("leftover ticket section", lambda s: s + "\n## B1 — Store: widgets\n", _same, "is a ticket section"),
+    ("malformed list line", lambda s: s + "3. ACM-6 Stray without a dash\n", _same, "is not a `<n>. <KEY> — <title>` ticket line"),
+    ("header epic missing", lambda s: s, _drop("ACM-3"), "header epic ACM-3 does not exist"),
+    ("placeholder in a body", lambda s: s, _set("ACM-4", "body", "## Placement\nnext migration {next}\n## Mirrors\n`scripts/tickets`\n"), "placeholder"),
+    ("migration already exists", lambda s: s, _set("ACM-4", "body", "## Placement\nnext migration V0002\n## Mirrors\n`scripts/tickets`\n"), "already exists"),
+    ("AC of a canceled earlier-part ticket", lambda s: s.replace("2. ACM-5 — Page: widgets\n", ""),
+     _set("ACM-5", "status", "canceled"), "AC2 (docs/prds/widgets.md) maps to no ticket"),
+    ("Later parts names another AC", lambda s: s.replace("## Tickets", "## Later parts\n- Part 2: AC1 only\n\n## Tickets"),
+     _set("ACM-5", "ac_refs", ["AC1"]), "AC2 (docs/prds/widgets.md) maps to no ticket"),
+]
+V2_WARNED = [
+    ("omitted child", lambda s: s.replace("2. ACM-5 — Page: widgets\n", ""), _set("ACM-4", "ac_refs", ["AC1", "AC2"]), "ACM-5 is a ticket of ACM-3 the `## Tickets` list omits"),
+    ("canceled ticket", lambda s: s, _set("ACM-5", "status", "canceled"), "ACM-5 is canceled"),
+    ("part 2 relies on an earlier part's ticket for an AC", lambda s: s.replace("2. ACM-5 — Page: widgets\n", ""),
+     _same, "ACM-5 is a ticket of ACM-3 the `## Tickets` list omits"),
+    ("plan_path differs", lambda s: s, _set("ACM-3", "plan_path", "docs/plans/other.md"), "plan_path is `docs/plans/other.md`"),
+    ("Mirrors missing in a body", lambda s: s, _set("ACM-5", "body", "## Files\n- `x`\n"), "ACM-5: missing **Mirrors:** line"),
+]
+
+
+def run(args, cwd, env=None):
+    return subprocess.run([sys.executable, *args], cwd=cwd, capture_output=True, text=True, timeout=60, env=env)
+
+
+def stub_env(url):
+    env = dict(os.environ)
+    env.update({"AIJIRA_URL": url, "AIJIRA_AGENT": "plan-tools-selftest"})
+    env.pop("CLAUDE_SESSION_URL", None)
+    return env
+
+
+def serve_items(stub, items):
+    stub.routes = {("GET", f"/api/public/items/{k}"): (200, v) for k, v in items.items()}
+
+
+def make_repo(tmp: Path) -> Path:
+    repo = tmp / "repo"
+    (repo / "scripts" / "lib").mkdir(parents=True)
+    for name in ("lib/ticket_corpus.py", "lib/aijira_client.py", "lib/waves.py", "tickets", "plan-lint", "plan-assemble", "plan-section",
+                 "next-migration", "card-start", "waves"):
+        shutil.copy(SCRIPTS / name, repo / "scripts" / name)
+    skill = repo / ".claude" / "skills" / "demo-rules"
+    skill.mkdir(parents=True)
+    (skill / "SKILL.md").write_text(
+        "---\nname: demo-rules\ndescription: demo\n---\n\n"
+        "- **S-1** First rule.\n  → `docs/x.md#a`\n- **S-2** Second rule.\n  → `docs/x.md#b`\n"
+    )
+    (repo / "docs" / "prds").mkdir(parents=True)
+    (repo / "docs" / "prds" / "widgets.md").write_text("## Acceptance criteria\n\n1. AC1 — a\n2. AC2 — b\n")
+    mig = repo / "database" / "migrations"
+    mig.mkdir(parents=True)
+    (mig / "V0001__init.sql").write_text("")
+    (mig / "V0002__seed.sql").write_text("")
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    return repo
+
+
+def main() -> int:
+    failures = 0
+
+    def check(name, ok, detail=""):
+        nonlocal failures
+        failures += not ok
+        print(f"{'ok  ' if ok else 'FAIL'} {name}" + ("" if ok else f"\n     {detail}"))
+
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = make_repo(Path(tmp))
+        cutover_lint(repo, check)
+        v2_assemble(repo, check)
+        scope_cases(repo, check)
+        v2_lint(repo, check)
+        brief_ac_lint(repo, check)
+        card_lint(repo, check)
+        cross_service_boundary_lint(repo, check)
+        card_assemble(repo, check)
+        card_units(repo, check)
+        plan_section_cases(repo, check)
+        card_start_cases(repo, check)
+        next_migration_cases(repo, check)
+        migration_agreement_cases(repo, check)
+
+    print(f"\n{failures} failure(s)")
+    return 1 if failures else 0
+
+
+def cutover_lint(repo, check) -> None:
+    plan = repo / "docs" / "plans" / "old.md"
+    plan.parent.mkdir(parents=True, exist_ok=True)
+    lint = ["scripts/plan-lint", "docs/plans/old.md"]
+    for epic in ("EP-007", "CH-007"):
+        plan.write_text(V1_PLAN.format(epic=epic))
+        res = run(lint, repo)
+        errors = [line for line in res.stdout.splitlines() if line.startswith("ERROR")]
+        check(f"lint fails a {epic} plan with one cutover error",
+              res.returncode == 1 and len(errors) == 1 and "cut over" in errors[0] and epic in errors[0] and "Traceback" not in res.stderr,
+              res.stdout + res.stderr)
+    for name, text in (("no header", "# Widgets\n\n## Tickets\n"), ("garbled header", "**Epic:** not-a-key\n"), ("empty plan", "")):
+        plan.write_text(text)
+        res = run(lint, repo)
+        check(f"lint fails cleanly on {name}",
+              res.returncode == 1 and "ERROR" in res.stdout and "Traceback" not in res.stderr, res.stdout + res.stderr)
+    plan.unlink()
+
+
+def scope_cases(repo, check) -> None:
+    """Files changed after _head.md outside docs/plans/ stop plan-assemble before any Aijira call."""
+    stub = Stub()
+    try:
+        env = stub_env(stub.url)
+        stub.routes = {("GET", EPIC_PATH): (200, V2_ITEMS["ACM-3"]), ("POST", BATCH_PATH): (201, BATCH_OK),
+                       ("POST", VALIDATE_PATH): (200, {"ok": True, "violations": [], "warnings": []})}
+        frags = v2_fragments(repo)
+        head = frags / "_head.md"
+        base = head.stat().st_mtime
+        stray = repo / "services" / "stray.go"
+        stray.parent.mkdir(parents=True, exist_ok=True)
+        stray.write_text("package x\n")
+        ignored = repo / ".claude" / "state" / "x.json"
+        ignored.parent.mkdir(parents=True, exist_ok=True)
+        ignored.write_text("{}")
+        gitignore = repo / ".gitignore"
+        gitignore.write_text(".claude/state/\n")
+        os.utime(gitignore, (base - 50, base - 50))
+        cmd = ["scripts/plan-assemble", "widgets-v2", "--out", "docs/plans/scope.md", "--keep"]
+
+        os.utime(stray, (base - 10, base - 10))
+        os.utime(ignored, (base + 10, base + 10))
+        res = run(cmd + ["--dry-run"], repo, env)
+        check("scope check ignores a file changed before the head and a git-ignored file",
+              "outside docs/plans/" not in res.stderr and res.returncode == 0, res.stderr)
+
+        os.utime(stray, (base + 10, base + 10))
+        stub.requests.clear()
+        for extra in ([], ["--dry-run"]):
+            res = run(cmd + extra, repo, env)
+            check(f"scope check exits 2 naming a file changed after the head {' '.join(extra)}".strip(),
+                  res.returncode == 2 and "services/stray.go" in res.stderr and "changed during planning outside docs/plans/; "
+                  "a researcher wrote out of scope, or another task shares this checkout" in res.stderr and not stub.requests,
+                  res.stderr + json.dumps(stub.requests))
+
+        stray.unlink()
+        note = repo / "docs" / "plans" / "note.md"
+        note.write_text("x")
+        os.utime(note, (base + 10, base + 10))
+        res = run(cmd + ["--dry-run"], repo, env)
+        check("scope check ignores a change under docs/plans/ and a deleted file", "outside docs/plans/" not in res.stderr and res.returncode == 0, res.stderr)
+        note.unlink()
+        shutil.rmtree(repo / "services")
+        shutil.rmtree(repo / ".claude" / "state")
+        gitignore.unlink()
+
+        for rel in (".claude/state/tickets-cache/ACM-3.json", ".claude/logs/claims.jsonl", "scripts/__pycache__/x.pyc"):
+            path = repo / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("{}")
+            os.utime(path, (base + 10, base + 10))
+        res = run(cmd + ["--dry-run"], repo, env)
+        check("scope check skips harness state paths without a .gitignore",
+              "outside docs/plans/" not in res.stderr and res.returncode == 0, res.stderr)
+        shutil.rmtree(repo / ".claude" / "state")
+        shutil.rmtree(repo / ".claude" / "logs")
+        shutil.rmtree(repo / "scripts" / "__pycache__")
+
+        # A layer that builds in the same worktree during planning (part-2 plan, part-1 frontend).
+        built = repo / "webapp" / "src" / "built.tsx"
+        built.parent.mkdir(parents=True, exist_ok=True)
+        built.write_text("x")
+        os.utime(built, (base + 10, base + 10))
+        res = run(cmd + ["--dry-run"], repo, env)
+        check("scope check exits 2 for a webapp/ file changed after the head without --ignore",
+              res.returncode == 2 and "webapp/src/built.tsx" in res.stderr, res.stderr)
+        res = run(cmd + ["--dry-run", "--ignore", "webapp/"], repo, env)
+        check("scope check skips a path under an --ignore prefix",
+              "outside docs/plans/" not in res.stderr and res.returncode == 0, res.stderr)
+        for spelled in ("webapp", "./webapp/"):
+            res = run(cmd + ["--dry-run", "--ignore", spelled], repo, env)
+            check(f"scope check normalizes --ignore {spelled}",
+                  "outside docs/plans/" not in res.stderr and res.returncode == 0, res.stderr)
+        sibling = repo / "webapp-admin" / "x.tsx"
+        sibling.parent.mkdir(parents=True, exist_ok=True)
+        sibling.write_text("x")
+        os.utime(sibling, (base + 10, base + 10))
+        res = run(cmd + ["--dry-run", "--ignore", "webapp"], repo, env)
+        check("--ignore webapp does not skip webapp-admin/",
+              res.returncode == 2 and "webapp-admin/x.tsx" in res.stderr and "webapp/src" not in res.stderr, res.stderr)
+        for whole in ("", ".", "./", "../x"):
+            res = run(cmd + ["--dry-run", "--ignore", whole], repo, env)
+            check(f"--ignore {whole!r} is refused", res.returncode == 1 and "--ignore" in res.stderr, res.stderr)
+        shutil.rmtree(repo / "webapp")
+        shutil.rmtree(repo / "webapp-admin")
+
+        # A new symlink to an old file is a change; a folder named like __pycache__ is not skipped.
+        old = repo / "lib" / "old.go"
+        old.parent.mkdir(parents=True, exist_ok=True)
+        old.write_text("x")
+        os.utime(old, (base - 50, base - 50))
+        gitignore.write_text("lib/old.go\n")
+        os.utime(gitignore, (base - 50, base - 50))
+        link = repo / "lib" / "link.go"
+        link.symlink_to("old.go")
+        os.utime(link, (base + 10, base + 10), follow_symlinks=False)
+        cache_like = repo / "foo__pycache__" / "x.py"
+        cache_like.parent.mkdir(parents=True, exist_ok=True)
+        cache_like.write_text("x")
+        os.utime(cache_like, (base + 10, base + 10))
+        res = run(cmd + ["--dry-run"], repo, env)
+        check("scope check reports a new symlink to an old file and foo__pycache__/",
+              res.returncode == 2 and "lib/link.go" in res.stderr and "foo__pycache__/x.py" in res.stderr, res.stderr)
+        shutil.rmtree(repo / "lib")
+        shutil.rmtree(repo / "foo__pycache__")
+        gitignore.unlink()
+
+        res = run(cmd + ["--dry-run"], repo, {**env, "PATH": ""})
+        check("scope check prints a skip line when git is unavailable",
+              "plan-assemble: scope check skipped:" in res.stderr, res.stderr)
+        shutil.rmtree(frags)
+    finally:
+        stub.close()
+
+
+def v2_fragments(repo, db=DB_V2):
+    frags = repo / "docs" / "plans" / ".fragments" / "widgets-v2"
+    if frags.exists():
+        shutil.rmtree(frags)
+    frags.mkdir(parents=True)
+    (frags / "_head.md").write_text(HEAD_V2)
+    (frags / "db.md").write_text(db)
+    (frags / "fe.md").write_text(FE_V2)
+    return frags
+
+
+def v2_assemble(repo, check) -> None:
+    stub = Stub()
+    try:
+        env = stub_env(stub.url)
+        plan = repo / "docs" / "plans" / "v2.md"
+        assemble = ["scripts/plan-assemble", "widgets-v2", "--out", "docs/plans/v2.md"]
+
+        frags = v2_fragments(repo)
+        stub.routes = {("GET", EPIC_PATH): (200, V2_ITEMS["ACM-3"]), ("POST", BATCH_PATH): (201, BATCH_OK)}
+        res = run(assemble, repo, env)
+        check("v2 assemble writes the plan and prints its path", res.returncode == 0 and res.stdout.strip() == "docs/plans/v2.md", res.stderr)
+        batch = [r for r in stub.requests if r["path"] == BATCH_PATH]
+        items = (batch[0]["body"] or {}).get("items", []) if batch else []
+        check("v2 assemble sends one batch call", len(batch) == 1 and batch[0]["agent"] == "plan-tools-selftest", json.dumps(stub.requests))
+        check("v2 batch carries refs, parent, layer and ac_refs in table order",
+              [(i["ref"], i["parent"], i["layer"], i["ac_refs"], i["kind"]) for i in items]
+              == [("B1", "ACM-3", "db", ["AC1"], "task"), ("F1", "ACM-3", "fe", ["AC2"], "task")], json.dumps(items))
+        check("v2 batch maps local refs and keys into depends_on", [i["depends_on"] for i in items] == [[], ["B1", "ACM-9"]], json.dumps(items))
+        check("v2 batch lifts the Rules line into rules", [i["rules"] for i in items] == [["demo-rules:S-1"], ["demo-rules:S-1", "demo-rules:S-2"]], json.dumps(items))
+        check("v2 batch creates every ticket Ready", len(items) == 2 and all(i["status"] == "ready" for i in items), json.dumps(items))
+        check("v2 batch titles come from the section headings", [i["title"] for i in items] == ["Store: widgets", "Page: widgets"], json.dumps(items))
+        bodies = [i["body"] for i in items]
+        check("v2 body headings are promoted to ##", all(b.startswith("## Files") and "\n## Mirrors\n" in b and "###" not in b for b in bodies), json.dumps(bodies))
+        check("v2 body drops the Rules line", all("**Rules:**" not in b for b in bodies), json.dumps(bodies))
+        text = plan.read_text() if plan.is_file() else ""
+        check("v2 plan ends with the key list", text.endswith("## Tickets\n\n1. ACM-4 — Store: widgets\n2. ACM-5 — Page: widgets\n"), text)
+        check("v2 plan keeps the shared contract but not the table", "## Shared contract" in text and "| Ticket |" not in text and "## B1" not in text, text)
+        check("v2 assemble removes the fragments", not frags.exists())
+
+        frags = v2_fragments(repo)
+        stub.requests.clear()
+        rerun = run(assemble, repo, env)
+        check("v2 re-run over an existing key list exits 2", rerun.returncode == 2 and "already lists ticket keys" in rerun.stderr and not stub.requests, rerun.stderr)
+        plan.unlink()
+
+        stub.routes[("POST", BATCH_PATH)] = (400, BATCH_FAILED)
+        res = run(assemble, repo, env)
+        check("v2 BATCH_FAILED exits 3", res.returncode == 3, res.stderr)
+        check("v2 BATCH_FAILED prints every failure",
+              "ERROR B1 RULES_FAILED: body fails rules" in res.stderr and "  error section_missing [Goal]: no Goal" in res.stderr
+              and "ERROR F1 UNKNOWN_REF: unknown dependency" in res.stderr and "  keys: ACM-9" in res.stderr, res.stderr)
+        check("v2 BATCH_FAILED writes nothing and keeps the fragments", not plan.exists() and frags.exists())
+
+        stub.requests.clear()
+        v2_fragments(repo, DB_V2.replace("demo-rules:S-1", "demo-rules:C-9"))
+        res = run(assemble, repo, env)
+        check("v2 unknown rule exits 2 before any request", res.returncode == 2 and "UNKNOWN demo-rules:C-9" in res.stderr and not stub.requests, res.stderr + json.dumps(stub.requests))
+
+        frags = v2_fragments(repo)
+        stub.requests.clear()
+        stub.routes[("POST", VALIDATE_PATH)] = (200, {"ok": True, "violations": [], "warnings": [
+            {"rule": "body_long", "section": "", "message": "long", "severity": "warning"}]})
+        res = run(assemble + ["--dry-run"], repo, env)
+        validated = [r for r in stub.requests if r["path"] == VALIDATE_PATH]
+        check("v2 --dry-run validates each ticket without depends_on", res.returncode == 0 and len(validated) == 2
+              and all("depends_on" not in r["body"] and "ref" not in r["body"] for r in validated), res.stderr + json.dumps(stub.requests))
+        check("v2 --dry-run prints the violations", "F1 warning body_long: long" in res.stdout, res.stdout)
+        check("v2 --dry-run creates and writes nothing", not any(r["path"] == BATCH_PATH for r in stub.requests) and not plan.exists() and frags.exists())
+
+        stub.routes[("POST", BATCH_PATH)] = (201, {"items": [{"ref": "B1", "key": "ACM-4", "version": 1}, {"ref": "F1"}],
+                                                   "warnings": []})
+        res = run(assemble, repo, env)
+        check("v2 batch response without a key exits 8, names the ref, writes nothing and keeps the fragments",
+              res.returncode == 8 and "no key for F1" in res.stderr and "B1 → ACM-4" in res.stderr
+              and not plan.exists() and frags.exists(), res.stderr)
+
+        stub.routes[("POST", BATCH_PATH)] = (201, BATCH_OK)
+        stub.requests.clear()
+        fenced_db = DB_V2 + "\n### Hints\n```bash\n# run the store tests\ngo test ./...\n```\n~~~\n## not a section\n~~~\n"
+        fenced_head = HEAD_V2 + "\n```text\n## Tickets\nkept\n```\n"
+        frags = v2_fragments(repo, fenced_db)
+        (frags / "_head.md").write_text(fenced_head)
+        res = run(assemble, repo, env)
+        items = next((r["body"] or {}).get("items", []) for r in stub.requests if r["path"] == BATCH_PATH) \
+            if any(r["path"] == BATCH_PATH for r in stub.requests) else []
+        text = plan.read_text() if plan.is_file() else ""
+        check("v2 assemble keeps a fenced `#` line inside its ticket section",
+              res.returncode == 0 and items and "# run the store tests" in items[0]["body"]
+              and "## not a section" in items[0]["body"], res.stderr + json.dumps(items))
+        check("v2 assemble keeps a fenced `## Tickets` line in the head", "```text\n## Tickets\nkept\n```" in text, text)
+        plan.unlink(missing_ok=True)
+
+        frags = v2_fragments(repo)
+        res = run(assemble, repo, stub_env(closed_port_url()))
+        check("v2 closed port exits 5", res.returncode == 5 and "unreachable" in res.stderr and not plan.exists(), res.stderr)
+        shutil.rmtree(frags)
+    finally:
+        stub.close()
+
+
+def v2_lint(repo, check) -> None:
+    stub = Stub()
+    try:
+        env = stub_env(stub.url)
+        plan = repo / "docs" / "plans" / "v2.md"
+        lint = ["scripts/plan-lint", "docs/plans/v2.md"]
+        plan.write_text(V2_PLAN)
+        serve_items(stub, V2_ITEMS)
+        clean = run(lint, repo, env)
+        check("v2 lint passes a clean plan", clean.returncode == 0 and "0 error(s), 0 warning(s)" in clean.stdout, clean.stdout + clean.stderr)
+        for name, text_fn, items_fn, expect in V2_DEFECTS:
+            items = copy.deepcopy(V2_ITEMS)
+            items_fn(items)
+            serve_items(stub, items)
+            plan.write_text(text_fn(V2_PLAN))
+            res = run(lint, repo, env)
+            check(f"v2 lint catches: {name}", res.returncode == 1 and expect in res.stdout, res.stdout + res.stderr)
+        for name, text_fn, items_fn, expect in V2_WARNED:
+            items = copy.deepcopy(V2_ITEMS)
+            items_fn(items)
+            serve_items(stub, items)
+            plan.write_text(text_fn(V2_PLAN))
+            res = run(lint, repo, env)
+            check(f"v2 lint warns: {name}", res.returncode == 0 and "WARN" in res.stdout and expect in res.stdout, res.stdout + res.stderr)
+        items = copy.deepcopy(V2_ITEMS)
+        items["ACM-5"]["ac_refs"] = ["AC1"]
+        serve_items(stub, items)
+        plan.write_text(V2_PLAN.replace("## Tickets", "## Later parts\n- Part 2: export page (AC2)\n\n## Tickets"))
+        res = run(lint, repo, env)
+        check("v2 lint passes a part-1 plan whose `## Later parts` names the uncovered AC",
+              res.returncode == 0 and "maps to no ticket" not in res.stdout, res.stdout + res.stderr)
+        migration_history_cases(repo, stub, env, plan, lint, check)
+        plan.write_text(V2_PLAN)
+        url = closed_port_url()
+        res = run(lint, repo, stub_env(url))
+        check("v2 lint exits 2 naming the URL when Aijira is unreachable", res.returncode == 2 and url in res.stderr, res.stdout + res.stderr)
+    finally:
+        stub.close()
+
+
+def migration_history_cases(repo, stub, env, plan, lint, check) -> None:
+    git = ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]
+    body = "## Placement\nnext migration {v}\n## Mirrors\n`scripts/tickets`\n"
+    for version, key, expect_error in (("V0003", "ACM-4", False), ("V0004", "ACM-99", True)):
+        rel = f"database/migrations/{version}__widgets.sql"
+        (repo / rel).write_text("")
+        subprocess.run([*git, "add", rel], check=True)
+        subprocess.run([*git, "commit", "-q", "-m", f"feat: add {version}\n\nTicket: {key}"], check=True)
+        items = copy.deepcopy(V2_ITEMS)
+        _set("ACM-4", "body", body.format(v=version))(items)
+        serve_items(stub, items)
+        plan.write_text(V2_PLAN)
+        res = run(lint, repo, env)
+        if expect_error:
+            check(f"v2 lint still errors when {version} was added for an unrelated ticket",
+                  res.returncode == 1 and "already exists" in res.stdout, res.stdout + res.stderr)
+        else:
+            check(f"v2 lint accepts {version} added by the plan's own ticket",
+                  res.returncode == 0 and "already exists" not in res.stdout, res.stdout + res.stderr)
+        subprocess.run([*git, "rm", "-q", "-f", rel], check=True)
+        subprocess.run([*git, "commit", "-q", "-m", f"chore: drop {version}"], check=True)
+
+    # The card names V0002__gadgets.sql; V0002 is taken by V0002__seed.sql, so the build renumbers.
+    items = copy.deepcopy(V2_ITEMS)
+    _set("ACM-4", "body", "## Files\n- `database/migrations/V0002__gadgets.sql` (new)\n## Mirrors\n`scripts/tickets`\n")(items)
+    serve_items(stub, items)
+    plan.write_text(V2_PLAN)
+    res = run(lint, repo, env)
+    check("v2 lint errors on a Files migration whose version exists and whose name no migration has",
+          res.returncode == 1 and "ACM-4 claims migration V0002, which already exists" in res.stdout, res.stdout + res.stderr)
+    renumbered = repo / "database" / "migrations" / "V0003__gadgets.sql"
+    renumbered.write_text("")
+    res = run(lint, repo, env)
+    check("v2 lint accepts a Files migration the build renumbered on disk (same __name.sql)",
+          res.returncode == 0 and "already exists" not in res.stdout, res.stdout + res.stderr)
+    rel = "database/migrations/V0003__gadgets.sql"
+    subprocess.run([*git, "add", rel], check=True)
+    subprocess.run([*git, "commit", "-q", "-m", "feat: add gadgets\n\nTicket: ACM-4"], check=True)
+    renumbered.unlink()
+    res = run(lint, repo, env)
+    check("v2 lint accepts a Files migration the plan's own commit added under a new number",
+          res.returncode == 0 and "already exists" not in res.stdout, res.stdout + res.stderr)
+    subprocess.run([*git, "rm", "-q", "--cached", rel], check=True)
+    subprocess.run([*git, "commit", "-q", "-m", "chore: drop gadgets"], check=True)
+    serve_items(stub, copy.deepcopy(V2_ITEMS))
+
+
+ROUTING = """version: 1
+
+aliases:
+  be: api
+
+qualifiers:
+  - store
+
+exact:
+
+qualified:
+  db.store: {db}
+
+heads:
+  db: {db}
+  fe: {fe}
+"""
+CARD_BE = (
+    "**Shape:** store\n## Goal\ng\n## Package\nservices/core/internal/infra/store\n"
+    "## Files\n- `services/core/internal/infra/store/widgets.go` (new)\n"
+    "## Mirrors\n`services/core/internal/infra/store/thing.go#InsertThing`, `services/core/internal/infra/store/thing_test.go#TestInsertThing`\n"
+    "## Behavior\n- Insert: SHALL return ErrNotFound when no row matches.\n"
+    "## Tests\n| name | setup | helpers | call | expect |\n|---|---|---|---|---|\n| TestInsertWidget_stores | a | SetupTestStore, Fixtures.Account | b | c |\n"
+    "## Acceptance\n| AC | outcome | proven by |\n|---|---|---|\n| AC1 | A widget row is stored | TestInsertWidget_stores |\n"
+)
+CARD_FE = (
+    "**Shape:** page\n## Goal\ng\n## Package\nwebapp/src/routes\n"
+    "## Files\n- `webapp/src/routes/widgets.tsx` (new)\n## Mirrors\nnew — no page exists to copy yet\n"
+    "## Acceptance\n| AC | outcome | proven by |\n|---|---|---|\n| AC2 | The widgets page lists widgets | manual: you run the widgets Playwright spec |\n"
+)
+
+
+def card_items(**bodies):
+    items = copy.deepcopy(V2_ITEMS)
+    items["ACM-4"]["body"] = bodies.get("be", CARD_BE)
+    items["ACM-5"]["body"] = bodies.get("fe", CARD_FE)
+    return items
+
+
+def card_lint(repo, check) -> None:
+    store = repo / "services" / "core" / "internal" / "infra" / "store"
+    store.mkdir(parents=True, exist_ok=True)
+    (store / "thing.go").write_text(GO_SRC)
+    (store / "thing_test.go").write_text(GO_TEST_SRC)
+    stub = Stub()
+    routing = repo / ".claude" / "agents" / "routing.yml"
+    routing.parent.mkdir(parents=True, exist_ok=True)
+    routing.write_text(ROUTING.format(db="backend-builder", fe="frontend-builder"))
+    try:
+        env = stub_env(stub.url)
+        plan = repo / "docs" / "plans" / "v2.md"
+        lint = ["scripts/plan-lint", "docs/plans/v2.md"]
+        plan.write_text(V2_PLAN)
+
+        def run_lint(items, text=V2_PLAN):
+            serve_items(stub, items)
+            plan.write_text(text)
+            return run(lint, repo, env)
+
+        res = run_lint(card_items())
+        check("card lint passes well-formed backend and frontend cards", res.returncode == 0 and "0 error(s), 0 warning(s)" in res.stdout, res.stdout + res.stderr)
+        routing.write_text(ROUTING.format(db="backend-store-crud", fe="frontend-code-editor"))
+        res = run_lint(card_items(be=CARD_BE.replace("**Shape:** store\n", "")))
+        check("card lint also checks tickets routed to the old worker names", res.returncode == 1 and "ACM-4: card has no `**Shape:**`" in res.stdout, res.stdout)
+        routing.write_text(ROUTING.format(db="backend-builder", fe="frontend-builder"))
+
+        res = run_lint(card_items(be="## Goal\ng\n", fe="## Goal\ng\n"))
+        check("card lint skips a plan with no Shape line anywhere (pre-card format)", res.returncode == 0 and "0 error(s)" in res.stdout, res.stdout)
+
+        defects = [
+            ("missing Shape", "be", CARD_BE.replace("**Shape:** store\n", ""), "ACM-4: card has no `**Shape:**`"),
+            ("unknown Shape", "be", CARD_BE.replace("store\n##", "widget\n##", 1), "Shape `widget` is not one of"),
+            ("missing Package", "be", CARD_BE.replace("## Package\nservices/core/internal/infra/store\n", ""), "ACM-4: card has no `## Package`"),
+            ("five Package lines", "be", CARD_BE.replace("infra/store\n## Files", "infra/store\n" + "".join(f"services/core/internal/p{i}\n" for i in range(4)) + "## Files"), "must hold 1 to 4 repo-root-relative directories"),
+            ("Package is a file", "be", CARD_BE.replace("infra/store\n## Files", "infra/store/widgets.go\n## Files"), "must hold 1 to 4"),
+            ("one of two Packages is a file", "be", CARD_BE.replace("infra/store\n## Files", "infra/store\nservices/core/internal/x/y.go\n## Files"), "got `services/core/internal/x/y.go`"),
+            ("one of two Packages outside the roots", "be", CARD_BE.replace("infra/store\n## Files", "infra/store\ninternal/x\n## Files"), "Package `internal/x` must be under"),
+            ("a Package listed twice", "be", CARD_BE.replace("infra/store\n## Files", "infra/store\nservices/core/internal/infra/store\n## Files"), "lists `services/core/internal/infra/store` twice"),
+            ("two frontend Package lines", "fe", CARD_FE.replace("webapp/src/routes\n", "webapp/src/routes\nwebapp/src/features/x\n"), "must hold exactly one repo-root-relative directory"),
+            ("Package outside the backend roots", "be", CARD_BE.replace("services/core/internal/infra/store\n## Files", "internal/infra/store\n## Files"), "must be under `services/`, `platform/`, `contracts/`, `database/migrations`"),
+            ("missing Files", "be", CARD_BE.replace("## Files\n- `services/core/internal/infra/store/widgets.go` (new)\n", ""), "ACM-4: card has no `## Files`"),
+            ("Files bullet without a backticked path", "be", CARD_BE.replace("- `services/core/internal/infra/store/widgets.go` (new)", "- the widgets file"), "Files bullet `- the widgets file`"),
+            ("missing Tests", "be", CARD_BE[: CARD_BE.index("## Tests")], "needs a `## Tests` table whose first column is `name`"),
+            ("Tests first column not name", "be", CARD_BE.replace("| name |", "| test |"), "first column is `name`"),
+            ("Tests name not a Go test", "be", CARD_BE.replace("TestInsertWidget_stores", "inserts widgets"), "is not a Go test name"),
+            ("frontend card without Package", "fe", CARD_FE.replace("## Package\nwebapp/src/routes\n", ""), "ACM-5: card has no `## Package`"),
+            ("frontend Package outside webapp/src", "fe", CARD_FE.replace("webapp/src/routes\n", "src/routes\n"), "must be under `webapp/src/`"),
+        ]
+        for name, which, body, expect in defects:
+            res = run_lint(card_items(**{which: body}))
+            check(f"card lint catches: {name}", res.returncode == 1 and expect in res.stdout, res.stdout + res.stderr)
+
+        migration = CARD_BE.replace("**Shape:** store", "**Shape:** migration")
+        migration = migration[: migration.index("## Tests")] + (
+            "## Acceptance\n| AC | outcome | proven by |\n|---|---|---|\n| AC1 | The table exists | manual: you apply the migration |\n")
+        res = run_lint(card_items(be=migration))
+        check("card lint needs no Tests table for a migration card", res.returncode == 0, res.stdout)
+        for package in ("database/migrations", "platform/kafka", "contracts/hostdapi"):
+            moved = migration.replace("## Package\nservices/core/internal/infra/store\n", f"## Package\n{package}\n")
+            res = run_lint(card_items(be=moved))
+            check(f"card lint accepts backend Package `{package}`", res.returncode == 0 and "must be under" not in res.stdout, res.stdout)
+        multi = CARD_BE.replace("infra/store\n## Files", "infra/store\n- `services/core/internal/widgets/processor`\n`services/core/internal/widgets/handler/`\n## Files")
+        res = run_lint(card_items(be=multi))
+        check("card lint accepts a backend card with three Package lines (bullets, backticks, trailing slash)", res.returncode == 0 and "Package" not in res.stdout, res.stdout)
+        res = run_lint(card_items(fe=CARD_FE.replace("## Goal", "## Tests\nnone\n## Goal")))
+        check("card lint leaves frontend Tests optional", res.returncode == 0, res.stdout)
+
+        no_test_mirror = CARD_BE.replace(", `services/core/internal/infra/store/thing_test.go#TestInsertThing`", "")
+        res = run_lint(card_items(be=no_test_mirror))
+        check("card lint warns, never errors, when a backend card has no _test.go# mirror",
+              res.returncode == 0 and "ACM-4: backend card has no `_test.go#TestX` mirror" in res.stdout and "helper" not in res.stdout, res.stdout)
+        no_helpers = CARD_BE.replace("SetupTestStore, Fixtures.Account", "none")
+        res = run_lint(card_items(be=no_helpers))
+        check("card lint warns when every helpers cell is empty or none",
+              res.returncode == 0 and "ACM-4: `## Tests` table names no fixture, test-kit helper or mock" in res.stdout and "mirror" not in res.stdout, res.stdout)
+        old_table = CARD_BE.replace("| name | setup | helpers | call | expect |\n|---|---|---|---|---|\n| TestInsertWidget_stores | a | SetupTestStore, Fixtures.Account | b | c |",
+                                    "| name | setup | call | expect |\n|---|---|---|---|\n| TestInsertWidget_stores | a | b | c |")
+        res = run_lint(card_items(be=old_table))
+        check("card lint warns when the Tests table has no helpers column", res.returncode == 0 and "names no fixture" in res.stdout, res.stdout)
+        res = run_lint(card_items(be=migration.replace(", `services/core/internal/infra/store/thing_test.go#TestInsertThing`", "")))
+        check("card lint asks a migration card for neither test mirror nor helpers", res.returncode == 0 and "0 warning(s)" in res.stdout, res.stdout)
+
+        acc = "| AC | outcome | proven by |\n|---|---|---|\n"
+        be_head = CARD_BE[: CARD_BE.index("## Acceptance")]
+        acceptance_cases = [
+            ("an AC ref with no row", be_head + "## Acceptance\n" + acc + "| - | Extra | TestInsertWidget_stores |\n", "ACM-4: ticket cites AC1 but Acceptance has no row for it"),
+            ("no Acceptance section", be_head, "ACM-4: ticket cites AC1 but Acceptance has no row for it"),
+            ("a proven-by test outside the Tests table", be_head + "## Acceptance\n" + acc + "| AC1 | Stored | TestGhost |\n", "is proven by `TestGhost`"),
+            ("a shell command", be_head + "## Acceptance\n" + acc + "| AC1 | Stored | TestInsertWidget_stores |\n\n- `go test ./internal/infra/store/...` passes\n", "Acceptance holds a shell command"),
+            ("scripts/ in free text", be_head + "## Acceptance\nAC1: scripts/check passes\n", "Acceptance holds a shell command"),
+            ("boilerplate", be_head + "## Acceptance\n" + acc + "| AC1 | Stored | TestInsertWidget_stores |\n\nEvery Behavior line has a passing test.\n", "Every Behavior line has a passing"),
+            ("gate boilerplate", be_head + "## Acceptance\n" + acc + "| AC1 | Stored | TestInsertWidget_stores |\n\nscripts/gate frontend passes; agents do not run Playwright\n", "agents do not run"),
+        ]
+        for name, body, expect in acceptance_cases:
+            res = run_lint(card_items(be=body))
+            check(f"card lint warns, never errors, on Acceptance: {name}", res.returncode == 0 and expect in res.stdout, res.stdout)
+        res = run_lint(card_items(be=be_head + "## Acceptance\n" + acc + "| AC1, - | Stored | TestInsertWidget_stores, manual: you run the spec |\n"))
+        check("card lint accepts a manual proof, several names and a subtest of a listed test", res.returncode == 0 and "Acceptance" not in res.stdout, res.stdout)
+        res = run_lint(card_items(be=be_head + "## Acceptance\n" + acc + "| AC1 | Stored | TestInsertWidget_stores/dup |\n"))
+        check("card lint accepts a subtest of a listed test", res.returncode == 0 and "Acceptance" not in res.stdout, res.stdout)
+        res = run_lint(card_items(be=be_head + "## Acceptance\nAC1: a widget row is stored.\n"))
+        check("card lint reads the old free-text Acceptance", res.returncode == 0 and "Acceptance" not in res.stdout, res.stdout)
+
+        for word in ("appropriate", "as needed", "etc.", "if necessary", "handle errors"):
+            res = run_lint(card_items(be=CARD_BE.replace("SHALL return ErrNotFound", f"SHALL {word.upper()} return ErrNotFound")))
+            check(f"card lint warns on the decision words `{word}`", res.returncode == 0 and f'ACM-4: Behavior says "{word}"' in res.stdout, res.stdout)
+
+        same = CARD_BE.replace("widgets.go", "b.go")
+        routing.write_text(ROUTING.format(db="backend-builder", fe="backend-builder"))
+        res = run_lint(card_items(fe=same))
+        check("card lint accepts two cards that share a Package with no dependency (scripts/waves splits them)",
+              res.returncode == 0 and "share Package" not in res.stdout, res.stdout)
+
+        def chain_items(links):
+            items = card_items(fe=same)
+            for n in (6, 7):
+                items[f"ACM-{n}"] = {"key": f"ACM-{n}", "kind": "task", "status": "ready", "layer": "db",
+                                     "parent_ref": {"key": "ACM-3"}, "rules": ["demo-rules:S-1"], "ac_refs": [],
+                                     "blocked_by": [], "body": CARD_BE.replace("widgets.go", f"c{n}.go")}
+                items["ACM-3"]["children"].append({"key": f"ACM-{n}"})
+            for key, dep in links:
+                items[key]["blocked_by"] = [{"key": dep}]
+            return items
+
+        four = V2_PLAN + "3. ACM-6 — Third\n4. ACM-7 — Fourth\n"
+        res = run_lint(chain_items([("ACM-5", "ACM-4"), ("ACM-6", "ACM-5"), ("ACM-7", "ACM-6")]), four)
+        check("card lint warns, never errors, when most cards form one Depends-on chain",
+              res.returncode == 0 and "4 of 4 cards form one Depends-on chain (ACM-4 -> ACM-5 -> ACM-6 -> ACM-7)" in res.stdout,
+              res.stdout)
+        res = run_lint(chain_items([("ACM-5", "ACM-4")]), four)
+        check("card lint is silent on a short chain", res.returncode == 0 and "Depends-on chain" not in res.stdout, res.stdout)
+        a = CARD_BE.replace("infra/store\n## Files", "infra/store\nservices/core/internal/widgets\n## Files")
+        b = CARD_BE.replace("services/core/internal/infra/store\n## Files", "services/core/internal/gadgets\nservices/core/internal/gizmos\n## Files").replace("widgets.go", "b.go")
+        res = run_lint(card_items(be=a, fe=b))
+        check("card lint accepts two multi-package cards with disjoint Package sets", res.returncode == 0 and "share Package" not in res.stdout, res.stdout)
+
+        routing.write_text(ROUTING.format(db="backend-builder", fe="frontend-builder"))
+        missing = CARD_BE.replace("widgets.go` (new)", "widgets.go`")
+        res = run_lint(card_items(be=missing))
+        check("card lint errors on a Files path that does not exist and is not `(new)`",
+              res.returncode == 1 and "ACM-4: Files `services/core/internal/infra/store/widgets.go` does not exist and no card marks it `(new)`" in res.stdout, res.stdout)
+        res = run_lint(card_items(be=CARD_BE.replace("widgets.go` (new)", "thing.go`")))
+        check("card lint accepts an existing Files path without `(new)`", res.returncode == 0 and "Files `" not in res.stdout, res.stdout)
+        creates = CARD_FE.replace("widgets.tsx` (new)\n", "widgets.tsx` (new)\n- `services/core/internal/infra/store/widgets.go` (new)\n")
+        res = run_lint(card_items(be=missing, fe=creates))
+        check("card lint accepts a Files path that another card of the plan marks `(new)`",
+              res.returncode == 0 and "does not exist" not in res.stdout, res.stdout)
+
+        slices = "\n## Slices\n| Slice | Goal | Tickets |\n|---|---|---|\n| 1 | Store | ACM-4 |\n| 2 | Page | ACM-5 |\n"
+        items = card_items()
+        items["ACM-4"]["blocked_by"] = [{"key": "ACM-5"}]
+        res = run_lint(items, V2_PLAN.replace("## Tickets", slices.lstrip("\n") + "\n## Tickets"))
+        check("card lint errors on a dependency on a card of a later slice",
+              res.returncode == 1 and "ACM-4 (slice 1) depends on ACM-5 (slice 2), a later slice" in res.stdout, res.stdout)
+        items = card_items()
+        items["ACM-5"]["blocked_by"] = [{"key": "ACM-4"}]
+        res = run_lint(items, V2_PLAN.replace("## Tickets", slices.lstrip("\n") + "\n## Tickets"))
+        check("card lint accepts a dependency on an earlier slice", res.returncode == 0 and "slice" not in res.stdout, res.stdout)
+        def sliced(table):
+            return V2_PLAN.replace("## Tickets", table.lstrip("\n") + "\n## Tickets")
+
+        res = run_lint(card_items(), sliced(slices.replace("| 2 | Page | ACM-5 |\n", "")))
+        check("card lint errors on a builder card in no slice row",
+              res.returncode == 1 and "ACM-5 is in no `## Slices` row" in res.stdout, res.stdout)
+        res = run_lint(card_items(), sliced(slices.replace("| 2 | Page | ACM-5 |", "| 2 | Page | ACM-5, ACM-4 |")))
+        check("card lint errors on a builder card in two slice rows and names both",
+              res.returncode == 1 and "ACM-4 is in more than one slice (1, 2)" in res.stdout, res.stdout)
+        items = card_items()
+        items["ACM-5"]["status"] = "canceled"
+        res = run_lint(items, sliced(slices.replace("| 2 | Page | ACM-5 |\n", "")))
+        check("card lint lets a canceled card sit in no slice row", res.returncode == 0 and "Slices" not in res.stdout, res.stdout)
+        res = run_lint(card_items(), sliced(slices))
+        check("card lint accepts a Slices table that holds each card once", res.returncode == 0 and "slice" not in res.stdout, res.stdout)
+
+        res = run_lint(card_items(be=missing, fe=creates), sliced(slices))
+        check("card lint errors when only a card of a later slice marks a Files path `(new)`",
+              res.returncode == 1 and "ACM-4: Files `services/core/internal/infra/store/widgets.go` does not exist and only a card of a later slice" in res.stdout,
+              res.stdout)
+        res = run_lint(card_items(be=missing, fe=creates), sliced(slices.replace("| 1 | Store | ACM-4 |\n| 2 | Page | ACM-5 |", "| 1 | Page | ACM-5 |\n| 2 | Store | ACM-4 |")))
+        check("card lint accepts a Files path that a card of an earlier slice marks `(new)`",
+              res.returncode == 0 and "does not exist" not in res.stdout, res.stdout)
+        res = run_lint(card_items(be=missing, fe=creates), sliced(slices.replace("| 1 | Store | ACM-4 |\n| 2 | Page | ACM-5 |", "| 1 | All | ACM-4, ACM-5 |")))
+        check("card lint accepts a Files path that a card of the same slice marks `(new)`",
+              res.returncode == 0 and "does not exist" not in res.stdout, res.stdout)
+        for status in ("done", "canceled"):
+            items = card_items(be=missing)
+            items["ACM-4"]["status"] = status
+            res = run_lint(items)
+            check(f"card lint skips the Files check on a {status} card", "does not exist" not in res.stdout, res.stdout)
+
+        for spec, name in (("thing.go#Nope", "Nope"), ("thing_test.go#TestNope", "TestNope"), ("thing.go#Thing.Nope", "Thing.Nope")):
+            res = run_lint(card_items(be=CARD_BE.replace("thing.go#InsertThing", spec, 1)))
+            path = "services/core/internal/infra/store/" + spec.split("#")[0]
+            check(f"card lint errors on a Go mirror symbol that is not declared: {name}",
+                  res.returncode == 1 and f"ACM-4: **Mirrors:** `{path}` has no declaration named `{name}`" in res.stdout, res.stdout)
+        for spec in ("thing.go#Plain", "thing.go#Thing", "thing.go#Thing.Name", "thing.go#Name", "thing_test.go#TestOther"):
+            res = run_lint(card_items(be=CARD_BE.replace("thing.go#InsertThing", spec, 1)))
+            check(f"card lint accepts the declared Go mirror symbol `{spec}`", res.returncode == 0 and "no declaration" not in res.stdout, res.stdout)
+        routes = repo / "webapp" / "src" / "routes"
+        routes.mkdir(parents=True, exist_ok=True)
+        (routes / "gadgets.tsx").write_text(TS_SRC)
+        for symbol, ok in (("Widget", True), ("useThing", True), ("Props", True), ("Mode", True), ("Gadget", False)):
+            res = run_lint(card_items(fe=CARD_FE.replace("new — no page exists to copy yet", f"`webapp/src/routes/gadgets.tsx#{symbol}`")))
+            if ok:
+                check(f"card lint accepts the declared TS mirror symbol `{symbol}`", res.returncode == 0 and "no declaration" not in res.stdout, res.stdout)
+            else:
+                check("card lint errors on a TS mirror symbol that is not declared",
+                      res.returncode == 1 and "ACM-5: **Mirrors:** `webapp/src/routes/gadgets.tsx` has no declaration named `Gadget`" in res.stdout, res.stdout)
+        (routes / "gadgets.tsx").unlink()
+        res = run_lint(card_items(be=CARD_BE.replace("`services/core/internal/infra/store/thing.go#InsertThing`", "`scripts/tickets#Nope`")))
+        check("card lint checks only the path of a mirror that is not Go or TS", "no declaration" not in res.stdout, res.stdout)
+        items = card_items(be=CARD_BE.replace("thing.go#InsertThing", "thing.go#Nope", 1))
+        items["ACM-4"]["status"] = "done"
+        res = run_lint(items)
+        check("card lint skips the mirror symbol check on a done card", "no declaration" not in res.stdout, res.stdout)
+
+        def sized_items(n):
+            items = card_items()
+            for i in range(6, n + 4):
+                items[f"ACM-{i}"] = {"key": f"ACM-{i}", "kind": "task", "status": "ready", "layer": "db",
+                                     "parent_ref": {"key": "ACM-3"}, "rules": ["demo-rules:S-1"], "ac_refs": [],
+                                     "blocked_by": [], "body": CARD_BE.replace("widgets.go", f"c{i}.go")}
+                items["ACM-3"]["children"].append({"key": f"ACM-{i}"})
+            text = V2_PLAN + "".join(f"{i - 3}. ACM-{i} — Card {i}\n" for i in range(6, n + 4))
+            return items, text
+
+        for n, code, expect in ((25, 0, None), (26, 0, "WARN  docs/plans/v2.md: plan has 26 builder cards, more than 25"),
+                                (41, 1, "ERROR docs/plans/v2.md: plan has 41 builder cards, more than 40")):
+            res = run_lint(*sized_items(n))
+            ok = res.returncode == code and (expect in res.stdout if expect else "builder cards" not in res.stdout)
+            check(f"card lint on a plan of {n} builder cards", ok and (not expect or "split the epic" in res.stdout), res.stdout)
+
+        for command, line in (("sed -i", "Run `sed -i 's/a/b/' x.go`."), ("flyway", "Apply it with `flyway migrate`."),
+                              ("docker", "Start it: docker compose up."), ("make test-up", "Run make test-up first."),
+                              ("psql", "Check the row with psql."), ("go mod tidy", "Then run go mod tidy."),
+                              ("go get", "go get github.com/x/y"), ("npm install", "Run npm i zod."),
+                              ("pnpm add", "pnpm add zod"), ("git commit", "Then git commit the file.")):
+            res = run_lint(card_items(be=CARD_BE.replace("## Tests", f"- {line}\n## Tests")))
+            check(f"card lint warns, never errors, on the blocked command `{command}`",
+                  res.returncode == 0 and f"ACM-4: card tells the builder to run `{command}`; builders cannot run it" in res.stdout, res.stdout)
+        quiet = CARD_BE.replace("## Behavior", "## Mirror code\n```\ndocker compose up\n```\n## Behavior").replace(
+            "## Tests", "- Keep the Dockerfile, docker-compose.yml and the go generate step.\n## Tests")
+        res = run_lint(card_items(be=quiet))
+        check("card lint skips Mirror code and words that only look like a blocked command",
+              res.returncode == 0 and "card tells the builder" not in res.stdout, res.stdout)
+        res = run_lint(card_items(be=CARD_BE.replace("thing.go#InsertThing`", "thing.go#InsertThing`, `docs/git commit.md`")))
+        check("card lint does not scan the Mirrors section for blocked commands", "card tells the builder" not in res.stdout, res.stdout)
+
+        def run_waves(items, *keys):
+            serve_items(stub, items)
+            return run(["scripts/waves", *keys], repo, env)
+
+        res = run_waves(card_items(fe=same), "ACM-4", "ACM-5")
+        check("waves puts two cards that share a Package in different waves",
+              res.returncode == 0 and res.stdout == "wave 1: ACM-4\nwave 2: ACM-5\n", res.stdout + res.stderr)
+        res = run_waves(card_items(be=a, fe=b), "ACM-4", "ACM-5")
+        check("waves runs cards with disjoint Packages in one wave",
+              res.returncode == 0 and res.stdout == "wave 1: ACM-4 ACM-5\n", res.stdout + res.stderr)
+        res = run_waves(card_items(be=a, fe=b), "--epic", "ACM-3")
+        check("waves --epic reads the epic's children", res.returncode == 0 and res.stdout == "wave 1: ACM-4 ACM-5\n",
+              res.stdout + res.stderr)
+        items = card_items(be=a, fe=b)
+        items["ACM-5"]["blocked_by"] = [{"key": "ACM-4"}]
+        res = run_waves(items, "ACM-4", "ACM-5")
+        check("waves runs a card after the card it depends on",
+              res.returncode == 0 and res.stdout == "wave 1: ACM-4\nwave 2: ACM-5\n", res.stdout + res.stderr)
+        items["ACM-4"]["blocked_by"] = [{"key": "ACM-5"}]
+        res = run_waves(items, "ACM-4", "ACM-5")
+        check("waves exits 1 on a dependency cycle and names the cards",
+              res.returncode == 1 and "ACM-4 ACM-5" in res.stderr, res.stdout + res.stderr)
+        shared_a = a.replace("## Mirrors", "- `database/owners.yml`\n## Mirrors")
+        shared_b = b.replace("## Mirrors", "- `database/owners.yml` (new)\n## Mirrors")
+        res = run_waves(card_items(be=shared_a, fe=shared_b), "ACM-4", "ACM-5")
+        check("waves puts two cards in different Packages that list one Files path in different waves",
+              res.returncode == 0 and res.stdout == "wave 1: ACM-4\nwave 2: ACM-5\n", res.stdout + res.stderr)
+        res = run_waves(card_items(be=shared_a, fe=b.replace("## Mirrors", "- `database/teams.yml`\n## Mirrors")), "ACM-4", "ACM-5")
+        check("waves runs cards with disjoint Packages and disjoint Files paths in one wave",
+              res.returncode == 0 and res.stdout == "wave 1: ACM-4 ACM-5\n", res.stdout + res.stderr)
+
+        sys.path.insert(0, str(repo / "scripts" / "lib"))
+        sys.modules.pop("waves", None)
+        import waves as waves_lib
+        cards = {"A": ["p/a"], "B": ["p/b"], "C": ["p/c"]}
+        files = {"A": ["go.work", "p/a/x.go"], "B": ["go.work"], "C": ["p/c/y.go"]}
+        check("waves.schedule keeps two cards that share a Files path apart",
+              waves_lib.schedule(cards, {}, files=files) == ([["A", "C"], ["B"]], []), str(waves_lib.schedule(cards, {}, files=files)))
+        check("waves.schedule runs cards with disjoint Packages and Files together",
+              waves_lib.schedule(cards, {}, files={"A": ["a.go"], "B": ["b.go"]}) == ([["A", "B", "C"]], []))
+        check("waves.schedule does not confuse a Package with a Files path of the same text",
+              waves_lib.schedule({"A": ["x"], "B": ["y"]}, {}, files={"B": ["x"]}) == ([["A", "B"]], []))
+    finally:
+        routing.unlink()
+        stub.close()
+
+
+def brief_ac_lint(repo, check) -> None:
+    briefs = repo / "docs" / "briefs"
+    briefs.mkdir(parents=True, exist_ok=True)
+    (briefs / "x.md").write_text("# Change Brief\n\n- AC1: store widgets\n- AC2: show widgets\n")
+    (briefs / "no-ac.md").write_text("# Small Cleanup\n\nNo numbered acceptance criteria here.\n")
+    stub = Stub()
+    try:
+        env = stub_env(stub.url)
+        plan = repo / "docs" / "plans" / "brief.md"
+        lint = ["scripts/plan-lint", "docs/plans/brief.md"]
+
+        def run_case(header_doc, items):
+            header = f"**Epic:** ACM-3   {header_doc}   **Scope:** full-stack" if header_doc else "**Epic:** ACM-3   **Scope:** full-stack"
+            text = V2_PLAN.replace("**Epic:** ACM-3   **PRD:** docs/prds/widgets.md   **Scope:** full-stack", header)
+            items = copy.deepcopy(items)
+            items["ACM-3"]["plan_path"] = "docs/plans/brief.md"
+            serve_items(stub, items)
+            plan.write_text(text)
+            return run(lint, repo, env)
+
+        res = run_case("**Brief:** docs/briefs/x.md", V2_ITEMS)
+        check("brief lint passes when tickets cover AC1 and AC2",
+              res.returncode == 0 and "0 error(s), 0 warning(s)" in res.stdout, res.stdout + res.stderr)
+
+        uncovered = copy.deepcopy(V2_ITEMS)
+        uncovered["ACM-5"]["ac_refs"] = ["AC1"]
+        res = run_case("**Brief:** docs/briefs/x.md", uncovered)
+        check("brief lint errors when AC2 maps to no ticket",
+              res.returncode == 1 and "AC2 (docs/briefs/x.md) maps to no ticket" in res.stdout, res.stdout + res.stderr)
+
+        unknown = copy.deepcopy(V2_ITEMS)
+        unknown["ACM-5"]["ac_refs"] = ["AC2", "AC9"]
+        res = run_case("**Brief:** docs/briefs/x.md", unknown)
+        check("brief lint errors when ticket cites AC9 not in brief",
+              res.returncode == 1 and "cites AC9" in res.stdout and "docs/briefs/x.md" in res.stdout, res.stdout + res.stderr)
+
+        res = run_case("**Brief:** docs/briefs/missing.md", V2_ITEMS)
+        check("brief lint errors when Brief file does not exist",
+              res.returncode == 1 and "Brief `docs/briefs/missing.md` does not exist" in res.stdout, res.stdout + res.stderr)
+
+        empty_refs = copy.deepcopy(V2_ITEMS)
+        empty_refs["ACM-4"]["ac_refs"] = []
+        empty_refs["ACM-5"]["ac_refs"] = []
+        res = run_case("**Brief:** docs/briefs/no-ac.md", empty_refs)
+        check("brief lint passes zero-AC brief when tickets have empty ac_refs",
+              res.returncode == 0 and "0 error(s), 0 warning(s)" in res.stdout, res.stdout + res.stderr)
+
+        bad_cite = copy.deepcopy(empty_refs)
+        bad_cite["ACM-4"]["ac_refs"] = ["AC1"]
+        res = run_case("**Brief:** docs/briefs/no-ac.md", bad_cite)
+        check("brief lint errors on zero-AC brief when a ticket cites AC1",
+              res.returncode == 1 and "cites AC1" in res.stdout and "docs/briefs/no-ac.md" in res.stdout, res.stdout + res.stderr)
+
+        res = run_case("", V2_ITEMS)
+        check("brief lint warns when neither PRD nor Brief link is present",
+              res.returncode == 0 and "no **PRD:** or **Brief:** link" in res.stdout, res.stdout + res.stderr)
+        plan.unlink(missing_ok=True)
+    finally:
+        stub.close()
+        shutil.rmtree(briefs, ignore_errors=True)
+
+
+BOUNDARY_LIST = """
+### Cross-service boundaries
+
+1. **Error code and HTTP/RPC status mapping** — `ErrNotFound` -> 404, `ErrConflict` -> 409.
+2. **Timeout and retry budget** — client 30s > server 25s; 2 retries on 503 with jittered backoff.
+3. **Max payload and stream limits** — 4 MiB request and response body cap on core and edge.
+4. **Auth, trace, and test-environment propagation** — bearer service token + `X-Trace-ID`; `EDGE_URL` in `env.test`.
+5. **Graceful shutdown order and drain budget** — stop intake -> drain 15s -> close DB within 30s stop budget.
+"""
+
+BOUNDARY_TABLE = """
+### Cross-service boundaries
+
+| Boundary | Contract |
+|---|---|
+| Error code and HTTP/RPC status mapping | `ErrNotFound` -> 404, `ErrConflict` -> 409 |
+| Timeout and retry budget | client 30s > server 25s; 2 retries on 503 |
+| Max payload and stream limits | 4 MiB request/response body cap on both sides |
+| Auth, trace, and test-environment propagation | service token + `X-Trace-ID`; `EDGE_URL` in `env.test` |
+| Graceful shutdown order and drain budget | stop intake -> drain 15s -> close DB |
+"""
+
+
+def cross_service_boundary_lint(repo, check) -> None:
+    store = repo / "services" / "core" / "internal" / "infra" / "store"
+    store.mkdir(parents=True, exist_ok=True)
+    (store / "thing.go").write_text(GO_SRC)
+    (store / "thing_test.go").write_text(GO_TEST_SRC)
+    routing = repo / ".claude" / "agents" / "routing.yml"
+    routing.parent.mkdir(parents=True, exist_ok=True)
+    routing.write_text(ROUTING.format(db="backend-builder", fe="backend-builder"))
+    stub = Stub()
+    try:
+        env = stub_env(stub.url)
+        plan = repo / "docs" / "plans" / "xsvc.md"
+        lint = ["scripts/plan-lint", "docs/plans/xsvc.md"]
+
+        card_edge = (
+            CARD_BE
+            .replace("services/core/internal/infra/store\n", "services/edge/internal/proxy\n")
+            .replace("services/core/internal/infra/store/widgets.go", "services/edge/internal/proxy/client.go")
+            .replace("AC1", "AC2")
+        )
+
+        def make_items(second_body=card_edge, second_status="ready"):
+            items = card_items(be=CARD_BE, fe=second_body)
+            items["ACM-3"]["plan_path"] = "docs/plans/xsvc.md"
+            items["ACM-5"]["status"] = second_status
+            return items
+
+        def make_plan(boundary_block=""):
+            return V2_PLAN.replace(
+                "`widgets`: id (uuid), name (string)\n",
+                f"`widgets`: id (uuid), name (string)\n{boundary_block}",
+            )
+
+        def run_case(items, boundary_block=""):
+            serve_items(stub, items)
+            plan.write_text(make_plan(boundary_block))
+            return run(lint, repo, env)
+
+        # Single service (core only): passes without Cross-service boundaries
+        card_core_2 = CARD_BE.replace("services/core/internal/infra/store\n", "services/core/internal/widgets\n").replace("widgets.go", "handler.go").replace("AC1", "AC2")
+        res = run_case(make_items(second_body=card_core_2), "")
+        check("cross-service lint skips single-service plan without boundary section",
+              res.returncode == 0 and "0 error(s)" in res.stdout, res.stdout + res.stderr)
+
+        # Canceled ticket in second service does not trigger cross-service requirement
+        res = run_case(make_items(second_status="canceled"), "")
+        check("cross-service lint ignores canceled ticket in second service",
+              res.returncode == 0 and "0 error(s)" in res.stdout, res.stdout + res.stderr)
+
+        # Two services, missing subsection -> error
+        res = run_case(make_items(), "")
+        check("cross-service lint errors when >=2 services lack Cross-service boundaries",
+              res.returncode == 1 and "Cross-service boundaries" in res.stdout and "core" in res.stdout and "edge" in res.stdout,
+              res.stdout + res.stderr)
+
+        # Two services, 4 of 5 items (missing item 2 even though item 5 mentions drain timeout) -> error naming missing item
+        missing_timeout = (
+            "\n### Cross-service boundaries\n\n"
+            "1. **Error code and HTTP/RPC status mapping** — `ErrNotFound` -> 404.\n"
+            "2. **Max payload and stream limits** — 4 MiB body cap.\n"
+            "3. **Auth, trace, and test-environment propagation** — bearer token + `X-Trace-ID`.\n"
+            "4. **Graceful shutdown order and drain budget** — stop intake, drain timeout 15s, close DB.\n"
+        )
+        res = run_case(make_items(), missing_timeout)
+        check("cross-service lint errors naming missing item when only 4 of 5 present",
+              res.returncode == 1 and "Timeout and retry budget" in res.stdout, res.stdout + res.stderr)
+
+        # Two services, all 5 present but item 3 contains TBD or TODO -> error on placeholder
+        for token in ("TBD", "TODO"):
+            with_ph = BOUNDARY_LIST.replace("4 MiB request and response body cap on core and edge.", token)
+            res = run_case(make_items(), with_ph)
+            check(f"cross-service lint errors on {token} placeholder in boundary item",
+                  res.returncode == 1 and token in res.stdout and "placeholder" in res.stdout.lower(), res.stdout + res.stderr)
+
+        # Two services, item present as empty label / empty table cell -> error
+        empty_cell = BOUNDARY_TABLE.replace("4 MiB request/response body cap on both sides", " ")
+        res = run_case(make_items(), empty_cell)
+        check("cross-service lint errors when a table row has empty content",
+              res.returncode == 1 and "Max payload and stream limits" in res.stdout, res.stdout + res.stderr)
+
+        # Two services, all 5 filled (numbered list form) -> pass
+        res = run_case(make_items(), BOUNDARY_LIST)
+        check("cross-service lint passes numbered list form with all 5 items",
+              res.returncode == 0 and "0 error(s), 0 warning(s)" in res.stdout, res.stdout + res.stderr)
+
+        # Two services, all 5 filled (markdown table form) -> pass
+        res = run_case(make_items(), BOUNDARY_TABLE)
+        check("cross-service lint passes markdown table form with all 5 items",
+              res.returncode == 0 and "0 error(s), 0 warning(s)" in res.stdout, res.stdout + res.stderr)
+
+        # One intro sentence naming every topic, plus one filled item, covers only that item
+        intro = (
+            "\n### Cross-service boundaries\n\n"
+            "This covers error codes, timeouts, payload limits, auth and trace propagation, and graceful shutdown.\n\n"
+            "1. **Error code and HTTP/RPC status mapping:** `ErrNotFound` -> 404.\n"
+        )
+        res = run_case(make_items(), intro)
+        check("cross-service lint ignores an intro sentence that names every topic",
+              res.returncode == 1 and all(f"is missing `{label}`" in res.stdout for label in (
+                  "Timeout and retry budget", "Max payload and stream limits",
+                  "Auth, trace, and test-environment propagation", "Graceful shutdown order and drain budget"))
+              and "is missing `Error code" not in res.stdout, res.stdout + res.stderr)
+
+        # Labels with no value after them fill nothing
+        labels_only = "\n### Cross-service boundaries\n\n" + "".join(
+            f"- {label}\n" for label in ("Error code and HTTP/RPC status mapping", "Timeout and retry budget",
+                                          "Max payload and stream limits", "Auth, trace, and test-environment propagation",
+                                          "Graceful shutdown order and drain budget"))
+        res = run_case(make_items(), labels_only)
+        check("cross-service lint errors on labels with no values",
+              res.returncode == 1 and res.stdout.count("is missing `") == 5, res.stdout + res.stderr)
+
+        # One list item naming two topics fills only one of them
+        two_in_one = BOUNDARY_LIST.replace(
+            "2. **Timeout and retry budget** — client 30s > server 25s; 2 retries on 503 with jittered backoff.\n", ""
+        ).replace("5. **Graceful shutdown order and drain budget**", "5. **Graceful shutdown order, drain budget and timeout**")
+        res = run_case(make_items(), two_in_one)
+        check("cross-service lint lets one item fill at most one boundary item",
+              res.returncode == 1 and res.stdout.count("is missing `") == 1, res.stdout + res.stderr)
+
+        # `####` headings with the value below, under a heading with trailing text, pass
+        headings = "\n### Cross-service boundaries (5 items)\n\n" + "".join(
+            f"#### {label}\n\n{value}\n\n" for label, value in (
+                ("Error code and HTTP/RPC status mapping", "`ErrNotFound` -> 404"),
+                ("Timeout and retry budget", "client 30s > server 25s"),
+                ("Max payload and stream limits", "4 MiB body cap"),
+                ("Auth, trace, and test-environment propagation", "service token + `X-Trace-ID`"),
+                ("Graceful shutdown order and drain budget", "stop intake -> drain 15s")))
+        res = run_case(make_items(), headings)
+        check("cross-service lint passes #### headings under a heading with trailing text",
+              res.returncode == 0 and "0 error(s), 0 warning(s)" in res.stdout, res.stdout + res.stderr)
+
+        # TODO inside a fenced block in the section is not a placeholder
+        fenced_todo = BOUNDARY_LIST + "\n```go\n// TODO(owner): example comment in a sample\n```\n"
+        res = run_case(make_items(), fenced_todo)
+        check("cross-service lint ignores TODO inside a fenced code block",
+              res.returncode == 0 and "0 error(s), 0 warning(s)" in res.stdout, res.stdout + res.stderr)
+
+        # A file directly under services/ is not a service
+        file_only = copy.deepcopy(V2_ITEMS)
+        file_only["ACM-3"]["plan_path"] = "docs/plans/xsvc.md"
+        file_only["ACM-5"]["body"] = "## Files\n- `services/edge.go`\n\n## Mirrors\nnew — no edge client exists yet\n"
+        res = run_case(file_only, "")
+        check("cross-service lint does not count services/<file> as a service",
+              "Cross-service boundaries" not in res.stdout, res.stdout + res.stderr)
+
+        # Non-card plan touching two services via ## Files fallback -> error when missing
+        non_card = copy.deepcopy(V2_ITEMS)
+        non_card["ACM-3"]["plan_path"] = "docs/plans/xsvc.md"
+        non_card["ACM-5"]["body"] = "## Files\n- `services/edge/internal/client.go`\n\n## Mirrors\nnew — no edge client exists yet\n"
+        res = run_case(non_card, "")
+        check("cross-service lint checks non-card plans via ## Files fallback",
+              res.returncode == 1 and "Cross-service boundaries" in res.stdout and "core" in res.stdout and "edge" in res.stdout,
+              res.stdout + res.stderr)
+        plan.unlink(missing_ok=True)
+    finally:
+        routing.unlink(missing_ok=True)
+        stub.close()
+
+
+GO_SRC = """package store
+
+import "fmt"
+
+// InsertThing stores one thing.
+// It returns ErrNotFound when the parent is gone.
+func (s *Store) InsertThing(name string) error {
+	if name == "}" { // a brace in a string
+		return fmt.Errorf("bad {")
+	}
+	return nil
+}
+
+func Plain(a int,
+	b int) (int, error) {
+	return a + b, nil
+}
+
+// Thing is a thing.
+type Thing struct {
+	ID string `json:"id"`
+}
+
+type Alias int
+
+const sqlThing = `
+SELECT {x} FROM t
+`
+
+func (t *Thing) Name() string { return t.ID }
+
+func after() {}
+"""
+GO_TEST_SRC = """package store
+
+import "testing"
+
+// TestInsertThing is table-driven.
+func TestInsertThing(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name string
+		in   string
+	}{
+		{name: "brace", in: "}"},
+		{name: "plain", in: "a"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			s := &Store{}
+			if err := s.InsertThing(tt.in); err != nil {
+				t.Fatalf("unexpected %v", err)
+			}
+		})
+	}
+}
+
+func TestOther(t *testing.T) {}
+"""
+TS_SRC = """import { x } from "y";
+
+/** The widget. */
+export function Widget({ a }: { a: string }): JSX.Element {
+	return <p>Don't {a}</p>;
+}
+
+export const useThing = (id: string) => {
+	return { id };
+};
+
+export interface Props {
+	a: string;
+}
+
+export type Mode = "a"
+	| "b";
+
+export const LIMIT = 5;
+export default function Other() {
+	return null;
+}
+"""
+
+
+def card_units(repo, check) -> None:
+    src = repo / "services" / "core" / "internal" / "infra" / "store"
+    src.mkdir(parents=True, exist_ok=True)
+    (src / "thing.go").write_text(GO_SRC)
+    web = repo / "webapp" / "src" / "routes"
+    web.mkdir(parents=True, exist_ok=True)
+    (web / "widgets.tsx").write_text(TS_SRC)
+    sys.path.insert(0, str(repo / "scripts" / "lib"))
+    sys.modules.pop("ticket_corpus", None)
+    corpus = importlib.import_module("ticket_corpus")
+    try:
+        def got(spec):
+            try:
+                return corpus.extract_symbol(repo, spec)[1]
+            except corpus.MirrorError as exc:
+                return f"ERR {exc}"
+        go = "services/core/internal/infra/store/thing.go#"
+        ts = "webapp/src/routes/widgets.tsx#"
+        method = got(go + "InsertThing")
+        check("mirror: a Go method comes with its doc comment and whole body",
+              method.startswith("// InsertThing stores one thing.\n// It returns") and method.endswith("\treturn nil\n}") and "func Plain" not in method, method)
+        check("mirror: a Go method matches as Type.Method too", got(go + "Thing.Name") == "func (t *Thing) Name() string { return t.ID }", got(go + "Thing.Name"))
+        check("mirror: a multi-line Go signature is kept", got(go + "Plain").endswith("return a + b, nil\n}") and "b int) (int, error) {" in got(go + "Plain"), got(go + "Plain"))
+        check("mirror: a Go type keeps its doc comment", got(go + "Thing").startswith("// Thing is a thing.\ntype Thing struct {") and got(go + "Thing").endswith("}"), got(go + "Thing"))
+        check("mirror: a one-line Go type ends at the line", got(go + "Alias") == "type Alias int", got(go + "Alias"))
+        check("mirror: a Go const with a raw string ends after the string", got(go + "sqlThing").endswith("`") and "after" not in got(go + "sqlThing"), got(go + "sqlThing"))
+        check("mirror: a TS component keeps its doc comment and ignores an apostrophe in JSX",
+              got(ts + "Widget").startswith("/** The widget. */\nexport function Widget") and got(ts + "Widget").endswith("\treturn <p>Don't {a}</p>;\n}"), got(ts + "Widget"))
+        check("mirror: a TS exported const arrow ends at its semicolon", got(ts + "useThing").endswith("};") and "interface" not in got(ts + "useThing"), got(ts + "useThing"))
+        check("mirror: a TS interface", got(ts + "Props") == "export interface Props {\n\ta: string;\n}", got(ts + "Props"))
+        check("mirror: a TS type alias continues over a leading `|`", got(ts + "Mode") == 'export type Mode = "a"\n\t| "b";', got(ts + "Mode"))
+        check("mirror: a TS default export", got(ts + "Other").startswith("export default function Other") and got(ts + "Other").endswith("}"), got(ts + "Other"))
+        (src / "thing_test.go").write_text(GO_TEST_SRC)
+        table = got("services/core/internal/infra/store/thing_test.go#TestInsertThing")
+        check("mirror: a table-driven Go test function comes whole with its doc comment, and not the next test",
+              table.startswith("// TestInsertThing is table-driven.\nfunc TestInsertThing(") and table.endswith("\n}")
+              and "t.Run(tt.name" in table and 'in: "}"' in table and "TestOther" not in table, table)
+        check("mirror: a missing symbol is a MirrorError",got(go + "Nope").startswith("ERR no declaration named Nope"), got(go + "Nope"))
+        check("mirror: a missing file is a MirrorError", got("services/core/nope.go#X").startswith("ERR file does not exist"), got("services/core/nope.go#X"))
+        check("mirror: a non-code file is a MirrorError", got("scripts/tickets#X").startswith("ERR cannot extract"), got("scripts/tickets#X"))
+        body = f"**Shape:** store\n## Mirrors\n`{go}InsertThing`, `{go}Nope`, `scripts/tickets`, `{go}InsertThing`\n## Placement\np\n"
+        new, warns = corpus.insert_mirror_code(body, repo)
+        check("mirror: Mirror code goes right after Mirrors, once per symbol",
+              new.count("## Mirror code") == 1 and new.count("func (s *Store) InsertThing") == 1
+              and new.index("## Mirror code") < new.index("## Placement") and new.index("## Mirrors") < new.index("## Mirror code")
+              and f"### `{go}InsertThing`\n\n```go\n" in new, new)
+        check("mirror: an unresolvable symbol is one warning naming it", len(warns) == 1 and f"{go}Nope" in warns[0], str(warns))
+        check("mirror: a body with no symbols is left as it was", corpus.insert_mirror_code("## Mirrors\n`scripts/tickets`\n", repo) == ("## Mirrors\n`scripts/tickets`\n", []))
+        head = HEAD_CONTRACT
+        check("contract: a whole subsection by name", corpus.resolve_contract_ref(head, "Errors") == "### Errors\ninvalid → 400", corpus.resolve_contract_ref(head, "Errors"))
+        check("contract: a paragraph of a subsection by symbol",
+              corpus.resolve_contract_ref(head, "Entities > event_judgements") == "**Table `event_judgements`:** a, b\n```\ncolumns\n```", corpus.resolve_contract_ref(head, "Entities > event_judgements"))
+        check("contract: an unknown ref is None", corpus.resolve_contract_ref(head, "Entities > nope") is None and corpus.resolve_contract_ref(head, "Nope") is None)
+        card = "## Goal\ng\n## Contract\nOwn note.\nContract refs: Entities > event_judgements; Errors\n## Behavior\nb\n"
+        new, missing = corpus.apply_contract_refs(card, head)
+        check("contract: refs are replaced by the named text, own text kept",
+              missing == [] and "Contract refs" not in new and new.index("Own note.") < new.index("event_judgements") < new.index("invalid") < new.index("## Behavior"), new)
+        _, missing = corpus.apply_contract_refs(card.replace("; Errors", "; Gone"), head)
+        check("contract: an unresolved ref is reported", missing == ["Gone"], str(missing))
+    finally:
+        sys.path.remove(str(repo / "scripts" / "lib"))
+        sys.modules.pop("ticket_corpus", None)
+        shutil.rmtree(repo / "webapp")
+        shutil.rmtree(repo / "services" / "core" / "internal")
+
+
+HEAD_CONTRACT = """# P
+
+## Shared contract
+
+### Entities
+
+**Table `other`:** x
+
+**Table `event_judgements`:** a, b
+```
+columns
+```
+
+### Errors
+invalid → 400
+
+## Tickets
+"""
+
+CARD_HEAD = """# Cards — Tech Plan
+
+**Epic:** ACM-3   **PRD:** docs/prds/widgets.md   **Scope:** backend
+
+## Tickets
+| Ticket | Epic | Layer | Depends-on | AC refs | Status |
+|--------|------|-------|-----------|---------|--------|
+| B1 | ACM-3 | db  | —  | AC1 | Todo |
+
+## Shared contract
+
+### Entities
+
+**Table `widgets`:** id uuid, name text
+
+### Errors
+unknown widget -> 404
+
+## Slices
+| Slice | Goal | Tickets |
+|---|---|---|
+| 1 | Store | B1 |
+"""
+CARD_FRAGMENT = """## B1 — Store: widgets
+**Rules:** demo-rules:S-1
+
+### Goal
+Store widgets.
+
+### Package
+services/core/internal/infra/store
+
+### Files
+- `services/core/internal/infra/store/thing_copy.go` (new)
+
+### Mirrors
+`services/core/internal/infra/store/thing.go#InsertThing`, `services/core/internal/infra/store/thing.go#Missing`, `services/core/internal/infra/store/thing_test.go#TestInsertThing`
+
+### Contract
+Contract refs: Entities > widgets; Errors
+
+### Hints
+- Keep it small.
+Rules: demo-rules:S-1, demo-rules:S-2
+"""
+
+
+def card_assemble(repo, check) -> None:
+    store = repo / "services" / "core" / "internal" / "infra" / "store"
+    store.mkdir(parents=True, exist_ok=True)
+    (store / "thing.go").write_text(GO_SRC)
+    (store / "thing_test.go").write_text(GO_TEST_SRC)
+    stub = Stub()
+    try:
+        env = stub_env(stub.url)
+        frags = repo / "docs" / "plans" / ".fragments" / "cards"
+        frags.mkdir(parents=True)
+        (frags / "_head.md").write_text(CARD_HEAD)
+        (frags / "db.md").write_text(CARD_FRAGMENT)
+        stub.routes = {("GET", EPIC_PATH): (200, V2_ITEMS["ACM-3"]),
+                       ("POST", BATCH_PATH): (201, {"items": [{"ref": "B1", "key": "ACM-4", "version": 1}], "warnings": []})}
+        res = run(["scripts/plan-assemble", "cards", "--out", "docs/plans/cards.md", "--keep"], repo, env)
+        batch = [r for r in stub.requests if r["path"] == BATCH_PATH]
+        items = (batch[0]["body"] or {}).get("items", []) if batch else []
+        body = items[0]["body"] if items else ""
+        check("card assemble succeeds", res.returncode == 0 and len(items) == 1, res.stderr)
+        check("card assemble omits pasted Mirror code and emits structured mirrors/packages/slice",
+              "## Mirror code" not in body
+              and "services/core/internal/infra/store/thing.go#InsertThing" in (items[0].get("mirrors") or [])
+              and "services/core/internal/infra/store/thing_test.go#TestInsertThing" in (items[0].get("mirrors") or [])
+              and items[0].get("packages") == ["services/core/internal/infra/store"]
+              and items[0].get("slice") == "1", json.dumps(items))
+        check("card assemble warns about an unresolvable mirror, naming it", "WARN  B1 mirror `services/core/internal/infra/store/thing.go#Missing`" in res.stderr, res.stderr)
+        check("card assemble keeps Contract refs pointer without duplicating Contract prose",
+              "Contract refs: Entities > widgets; Errors" in body and "**Table `widgets`:**" not in body, body)
+        check("card assemble leaves no Rules line in the body and lifts every ID once",
+              "Rules:" not in body and items[0]["rules"] == ["demo-rules:S-1", "demo-rules:S-2"], json.dumps(items))
+        check("card assemble keeps Hints", "## Hints\n- Keep it small." in body, body)
+        written = (repo / "docs" / "plans" / "cards.md").read_text() if res.returncode == 0 else ""
+        check("card assemble writes ticket keys in place of skeleton IDs in the Slices table",
+              "| 1 | Store | ACM-4 |" in written and "B1 |" not in written, written)
+
+        stub.requests.clear()
+        (frags / "db.md").write_text(CARD_FRAGMENT.replace("Entities > widgets", "Entities > nothing"))
+        (repo / "docs" / "plans" / "cards.md").unlink()
+        res = run(["scripts/plan-assemble", "cards", "--out", "docs/plans/cards.md", "--keep"], repo, env)
+        check("card assemble exits 2 for a Contract ref that names nothing, before any batch",
+              res.returncode == 2 and "Contract refs: `Entities > nothing`" in res.stderr and not [r for r in stub.requests if r["path"] == BATCH_PATH], res.stderr)
+        shutil.rmtree(frags)
+        plan = repo / "docs" / "plans" / "cards.md"
+        if plan.exists():
+            plan.unlink()
+    finally:
+        stub.close()
+        shutil.rmtree(repo / "services" / "core" / "internal")
+
+
+def plan_section_cases(repo, check) -> None:
+    plan = repo / "docs" / "plans" / "sections.md"
+    plan.write_text("# T\n\n## Alpha\na1\n```\n## not a heading\n```\n### Beta\nb1\n\n## Gamma\ng1\n\n## B3 — Third ticket\nt1\n")
+    sec = ["scripts/plan-section", "docs/plans/sections.md"]
+    res = run([*sec, "alpha"], repo)
+    check("plan-section prints a section through its sub-sections, fence-aware",
+          res.returncode == 0 and res.stdout == "## Alpha\na1\n```\n## not a heading\n```\n### Beta\nb1\n", res.stdout + res.stderr)
+    res = run([*sec, "BETA"], repo)
+    check("plan-section stops a sub-section at the next higher heading", res.stdout == "### Beta\nb1\n", res.stdout)
+    res = run([*sec, "B3"], repo)
+    check("plan-section finds a ticket ID", res.returncode == 0 and res.stdout == "## B3 — Third ticket\nt1\n", res.stdout + res.stderr)
+    res = run([*sec, "missing"], repo)
+    check("plan-section exits 1 listing the headings when nothing matches",
+          res.returncode == 1 and "## Gamma" in res.stderr and res.stdout == "", res.stdout + res.stderr)
+    res = run(["scripts/plan-section", "docs/plans/none.md", "x"], repo)
+    check("plan-section exits 2 for an unreadable file", res.returncode == 2, res.stderr)
+    plan.unlink()
+
+
+CARD_START_BODY = """**Shape:** store
+## Goal
+~~~md
+## Package
+wrong/place
+~~~
+## Package
+services/core/x
+## Files
+- `services/core/x/a.go`
+## Tests
+| name | expect |
+|---|---|
+| `TestA/a\\|b` | ok |
+"""
+
+
+def card_start_cases(repo, check) -> None:
+    pkg = repo / "card.md"
+    pkg.write_text(CARD_START_BODY)
+    state = repo / ".state"
+    env = dict(os.environ, CARD_START_PACKAGE_FILE=str(pkg), HARNESS_STATE_DIR=str(state))
+    res = run(["scripts/card-start", "ACM-4"], repo, env)
+    card = json.loads((state / "cards" / "ACM-4.json").read_text()) if res.returncode == 0 else {}
+    check("card-start skips a heading inside a ~~~ fence", card.get("package") == "services/core/x", res.stderr + json.dumps(card))
+    check("card-start reads an escaped pipe as part of the test name", card.get("tests") == ["TestA/a|b"], json.dumps(card))
+    check("card-start records a one-entry packages list", card.get("packages") == ["services/core/x"], json.dumps(card))
+    pkg.write_text(CARD_START_BODY.replace("services/core/x\n## Files", "services/core/x\n- `services/core/y/`\n\nservices/core/x\n## Files"))
+    res = run(["scripts/card-start", "ACM-4"], repo, env)
+    card = json.loads((state / "cards" / "ACM-4.json").read_text()) if res.returncode == 0 else {}
+    check("card-start reads several Package lines, deduplicated, first one as package",
+          card.get("packages") == ["services/core/x", "services/core/y"] and card.get("package") == "services/core/x"
+          and "packages=services/core/x,services/core/y" in res.stderr, res.stderr + json.dumps(card))
+    pkg.unlink()
+    shutil.rmtree(state)
+
+
+def next_migration_cases(repo, check) -> None:
+    git = ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]
+    res = run(["scripts/next-migration"], repo)
+    check("next-migration counts the working tree and says origin/main is missing",
+          res.returncode == 0 and res.stdout.strip() == "V0003" and "origin/main" in res.stderr, res.stdout + res.stderr)
+    rel = "database/migrations/V0010__remote_only.sql"
+    (repo / rel).write_text("")
+    subprocess.run([*git, "add", "-A"], check=True)
+    subprocess.run([*git, "commit", "-q", "-m", "remote"], check=True)
+    subprocess.run([*git, "update-ref", "refs/remotes/origin/main", "HEAD"], check=True)
+    (repo / rel).unlink()
+    subprocess.run([*git, "add", "-A"], check=True)
+    subprocess.run([*git, "commit", "-q", "-m", "local drops it"], check=True)
+    res = run(["scripts/next-migration"], repo)
+    check("next-migration also counts origin/main", res.returncode == 0 and res.stdout.strip() == "V0011" and res.stderr == "", res.stdout + res.stderr)
+    (repo / "database" / "migrations" / "V0012__local.sql").write_text("")
+    res = run(["scripts/next-migration"], repo)
+    check("next-migration takes the larger of the two", res.stdout.strip() == "V0013", res.stdout + res.stderr)
+    (repo / "database" / "migrations" / "V0012__local.sql").unlink()
+
+
+def migration_agreement_cases(repo, check) -> None:
+    """Runs after next_migration_cases: origin/main holds V0010, which this branch does not."""
+    suggested = run(["scripts/next-migration"], repo).stdout.strip()
+    stub = Stub()
+    try:
+        items = copy.deepcopy(V2_ITEMS)
+        _set("ACM-4", "body", f"## Placement\nnext migration {suggested}\n## Mirrors\n`scripts/tickets`\n")(items)
+        serve_items(stub, items)
+        plan = repo / "docs" / "plans" / "v2.md"
+        plan.write_text(V2_PLAN)
+        res = run(["scripts/plan-lint", "docs/plans/v2.md"], repo, stub_env(stub.url))
+        check(f"plan-lint accepts the {suggested} next-migration suggests on a branch behind origin/main",
+              suggested == "V0011" and res.returncode == 0 and "consecutive" not in res.stdout, suggested + res.stdout + res.stderr)
+        _set("ACM-4", "body", "## Placement\nnext migration V0010\n## Mirrors\n`scripts/tickets`\n")(items)
+        serve_items(stub, items)
+        res = run(["scripts/plan-lint", "docs/plans/v2.md"], repo, stub_env(stub.url))
+        check("plan-lint refuses a version that exists only on origin/main", res.returncode == 1 and "V0010, which already exists" in res.stdout, res.stdout)
+        plan.unlink()
+    finally:
+        stub.close()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

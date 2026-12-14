@@ -1,131 +1,93 @@
 ---
 name: frontend-e2e-rules
-description: Use when adding, modifying, or reviewing any webapp UI surface in this repo (routes in webapp/src/routes/, pages, forms, tabs, or new API calls from webapp/). Ensures every UI change ships a Playwright spec with MSW handlers that table-drive across all response status codes each endpoint can return.
+description: "Gives the Playwright coverage rules of the webapp. Every UI change ships a spec with Mock Service Worker (MSW) handlers and a table that drives each status code. The rules also cover locators on quiet components and the split of large spec files. Use when a task adds, changes or reviews a webapp route, page, form, tab or API call under webapp/."
 ---
 
-# Playwright Coverage Check
+# Frontend end-to-end test rules
 
-Every webapp PR that touches a user-visible path MUST ship Playwright coverage. No exceptions for "tiny" changes — the whole point is that the spec + diff becomes the navigation map for the next agent.
+This skill holds the Playwright coverage rules of the webapp. The webapp uses quiet (`@optimusfoundry/quiet`), a design system of React components. Each webapp change that touches a path that users see ships a Playwright spec in the same pull request. The spec and the diff together show the next agent how the feature works. The specs mock the API with Mock Service Worker (MSW) handlers. A table in each spec drives every status code of an endpoint.
 
-## Scope — when this skill applies
+Use the rules in this way:
 
-Trigger this skill whenever a change touches any of:
+- Each rule is one bullet with an ID. Other files cite a rule as `frontend-e2e-rules:<ID>`.
+- For the worked status code table, read `references/status-table.md`.
+- When you flag a violation, cite the rule ID first, for example `E-10: an error case asserts only that the body exists`.
 
-- `webapp/src/routes/**` — new or modified route
-- `webapp/src/features/**/pages/**` or `**/forms/**` — new page or form
-- `webapp/src/components/**` when the component is exposed on a user-visible path
-- Any new `fetch`/API call from webapp code (new endpoint surface)
-- Any change to response handling (new status-code branch in a component/hook)
+## Gotchas
 
-If the change is purely internal (types, utilities with no UI surface, pure refactor with zero behavior delta), you may skip — but state that you checked and why.
+These corrections come from earlier work in this template:
 
-## Requirements for the Playwright spec
+- Playwright is not part of any agent gate or of CI. `scripts/gate frontend` runs the build, Biome and Stylelint. Agents do not run the suite, because it is slow. The user runs the specs by hand.
+- Playwright is a dev dependency of `webapp/`, and `webapp/package-lock.json` pins its version. Run the installed binary in `webapp/node_modules/.bin/`.
+- `locator("output")` no longer matches a toast. Use the roles in "Locators on quiet".
+- Most quiet components drop `id` and `data-*`, so a `data-testid` on them does not reach the DOM (Document Object Model).
+- `SidebarTrigger` renders only below the `SidebarProvider` breakpoint of 720px. A test at the default desktop width does not find it.
 
-Every covered UI path needs a spec in `webapp/e2e/<feature>.spec.ts`. The spec MUST:
+## Scope
 
-1. **Exercise the golden path** — load the page, assert the primary content renders.
-2. **Exercise every user interaction the change introduces** — clicks, form submits, navigation.
-3. **Table-drive across every status code each API call can return** — see "Status code coverage" below. This is the core discipline — do not skip it.
-4. **Use stable selectors** — `getByRole`, `getByLabel`, `getByTestId`. No coordinate-based or brittle text matches that will rot. quiet drops `id` and `data-*` on most components (only Button, ButtonGroup, Link, ArrowLink, Spinner, Input, Select, TextArea and TextField spread rest props; `Text` accepts no HTML attributes at v0.3.0), so a `data-testid` goes on a wrapping native element; prefer role and label.
-5. **Use the `network` fixture** from `webapp/e2e/fixtures/test.ts` — never Playwright's `page.route` for API mocking. MSW handlers must be the single source of truth.
+If a change touches any of these items, apply these rules:
 
-## MSW handler requirements
+- A new or changed route in `webapp/src/routes/**`.
+- A new page or form in `webapp/src/features/**/pages/**` or `**/forms/**`.
+- A component in `webapp/src/components/**` that appears on a path that users see.
+- A new `fetch` or API call from webapp code.
+- A new status code branch in a component or hook.
 
-For every new backend endpoint the webapp calls, add/extend a handler in `webapp/e2e/handlers/<domain>.handlers.ts`:
+Some changes are internal only, such as types, utilities with no UI or a refactor with no change in behavior. For such a change, you can skip the spec. Then state that you checked the change and why it needs no spec.
 
-- The **default export handler** returns the 2xx happy path with realistic mock data from `webapp/e2e/mocks/data/`.
-- The **`<domain>Scenarios` factory object** exposes a named factory for every non-2xx status the endpoint can return (`unauthorized`, `forbidden`, `notFound`, `conflict`, `rateLimited`, `serverError`, `networkError`, etc.) plus any meaningful 2xx variants (`empty`, `paginated`, `partial`).
-- Register the handler in `webapp/e2e/handlers/index.ts`.
+## Rules
 
-Scenario factories return a single `http.*` handler ready to pass to `network.use(...)`. Keep them small and composable.
+Apply these rules to every spec, handler and review of webapp tests:
 
-## Status code coverage — table-driven pattern
-
-Every API call the component makes must be covered with a table-driven test that iterates over every status code that call can realistically return. The source of truth for "realistically" is the backend handler's `handleError` mapping plus its success codes.
-
-Use this pattern inside the spec's `Error Handling` (and, where relevant, `Status Code Coverage`) block:
-
-```ts
-import { HttpResponse, http } from "msw";
-import { expect, test } from "./fixtures/test";
-
-const postsListStatusCases = [
-  { status: 200, body: [], expect: /no posts yet/i, label: "empty list" },
-  { status: 401, body: { error: "unauthorized" }, expect: /sign in/i, label: "unauthorized" },
-  { status: 403, body: { error: "forbidden" }, expect: /not allowed/i, label: "forbidden" },
-  { status: 429, body: { error: "rate limited" }, expect: /too many/i, label: "rate limited" },
-  { status: 500, body: { error: "server" }, expect: /something went wrong/i, label: "server error" },
-] as const;
-
-for (const tc of postsListStatusCases) {
-  test(`GET /posts handles ${tc.status} — ${tc.label}`, async ({ network, page }) => {
-    network.use(
-      http.get("*/api/protected/posts", () =>
-        HttpResponse.json(tc.body, { status: tc.status }),
-      ),
-    );
-    await page.goto("/posts");
-    await page.waitForLoadState("networkidle");
-    const body = await page.textContent("body");
-    expect(body).toMatch(tc.expect);
-  });
-}
-
-test("GET /posts network failure", async ({ network, page }) => {
-  network.use(
-    http.get("*/api/protected/posts", () => HttpResponse.error()),
-  );
-  await page.goto("/posts");
-  await page.waitForLoadState("networkidle");
-  expect(await page.textContent("body")).toMatch(/offline|unavailable|try again/i);
-});
-```
-
-Rules:
-
-- **One case per status code** the endpoint can return. If the backend `handleError` maps to 401/403/404/409/429/500, the table has 5 rows plus the 2xx variants.
-- **Every case asserts observable UI** — a message, a toast or an `Alert`, a redirect, an empty state. Never just `expect(body).toBeTruthy()`; that's the anti-pattern currently in the repo and should be replaced when you touch a spec.
-- **Always include a `HttpResponse.error()` case** for transport-level failure, as a separate test (not in the table — it doesn't have a status code).
-- **For mutations (POST/PUT/DELETE)** the table lives inside the interaction test — trigger the click/submit, then assert on each status.
+- **E-1** Ship the spec in the same pull request as the change, in `webapp/e2e/<feature>.spec.ts`. A follow-up pull request does not count, because the change then merges with no coverage.
+- **E-2** Cover the golden path: load the page and assert that the main content renders.
+- **E-3** Cover every user interaction that the change adds, such as clicks, form submits and navigation.
+- **E-4** Find elements with `getByRole`, `getByLabel`, and `getByText` inside a region that you find by role and name. Do not use `getByTestId` or coordinates. Do not add a wrapper element to carry a `data-testid`. If an element has no accessible name, give it a label or a heading. A screen reader needs the name too.
+- **E-5** Mock the API only through the `network` fixture from `webapp/e2e/fixtures/test.ts`. Do not use `page.route` for API mocks, because the MSW handlers must be the one source of mock responses.
+- **E-6** For each new endpoint that the webapp calls, add or extend a handler in `webapp/e2e/handlers/<domain>.handlers.ts`. The default handler returns the 2xx response with realistic data from `webapp/e2e/mocks/data/`.
+- **E-7** Give each handler file a `<domain>Scenarios` object. It has a named factory for every non-2xx status of the endpoint, such as `unauthorized`, `forbidden`, `notFound`, `conflict`, `rateLimited`, `serverError` and `networkError`. Add the 2xx variants that matter, such as `empty`, `paginated` and `partial`. Each factory returns one `http.*` handler for `network.use(...)`.
+- **E-8** Register each handler in `webapp/e2e/handlers/index.ts`.
+- **E-9** Drive one test case from a table for each status code that each API call can return. The source of the codes is the `handleError` mapping of the backend handler plus its success codes. For example, a mapping to 401, 403, 404, 409, 429 and 500 gives 6 error rows plus the 2xx variants. The router can handle 401 and 403, but include them anyway, because the spec proves that the router handles them.
+- **E-10** Make every case assert UI that the user sees: a message, a toast, an `Alert`, a redirect or an empty state. Do not assert only `expect(body).toBeTruthy()`, because it passes on any page. If you touch a spec that has that assertion, replace it.
+- **E-11** Add a separate test for a network failure with `HttpResponse.error()`. Keep it out of the table, because it has no status code.
+- **E-12** For a mutation (`POST`, `PUT` or `DELETE`), put the table inside the interaction test. Trigger the click or submit, then assert the result for each status.
+- **E-13** Write the `e2e` card first. A card is one plan ticket for one builder. The `frontend-supervisor` agent sends the `e2e` card to a `frontend-builder` before the page cards. The builder writes handlers and specs from the endpoint, selector and state contracts of the plan. These contracts name the endpoints, the accessible names and the UI states. A spec for a page that does not exist yet asserts the selector contract of the ticket exactly.
+- **E-14** When `frontend-code-reviewer` reviews a webapp pull request, it checks that the status code table exists and matches the backend mapping.
 
 ## Locators on quiet
 
-- **Toast** — `getByRole("status")` for info, success and warning, `getByRole("alert")` for error, filtered by text (`.filter({ hasText: /webhook deleted/i })`). `locator("output")` no longer matches. The dismiss button is named "Dismiss notification".
-- **Dialog** — `getByRole("dialog", { name })`, where the name is the `title` plus quiet's visible trailing period, so match with a regex (`/delete this webhook/i`). There is no description slot and no footer; the buttons are inside, and the close button is named "Close dialog". While it is open everything outside is `inert`, so assert inside the dialog. A toast raised meanwhile is inert too: the flow shows an inline `Alert`, asserted with `getByText`.
-- **Sidebar** — `SidebarTrigger` (default name "Open navigation") renders only below the `SidebarProvider breakpoint`, which is 720 in the template. Set a viewport under 720 (390 wide) before looking for it, and 720 or more for the desktop sidebar. The open drawer is a `role="dialog"` named like the nav, with a "Close navigation" button.
-- **Theme** — `localStorage["quiet-theme"]` is `foundry` or `foundry-dark` and `html[data-theme]` mirrors it (a stored `proto-theme` is migrated once).
-- **Links** route client-side; assert the URL, not a reload.
+Use these locators for quiet components:
 
-## Audit checklist before claiming coverage
+- **Toast** Find an info, success or warning toast with `getByRole("status")` and an error toast with `getByRole("alert")`. Filter by text, as in `.filter({ hasText: /webhook deleted/i })`. The helpers are in `e2e/helpers/toast.ts`. The dismiss button is named "Dismiss notification".
+- **Dialog** Find a dialog with `getByRole("dialog", { name })`. The name is the `title` plus the visible trailing period that quiet adds, so match it with a regular expression such as `/delete this webhook/i`. The buttons are inside the dialog, because it has no footer, and the close button is named "Close dialog". While a dialog is open, everything outside it is `inert`, so assert inside the dialog. A toast raised during that time is also inert. The flow shows an inline `Alert` instead, which you find with `getByText`.
+- **Sidebar** `SidebarTrigger` has the default name "Open navigation" and renders only below 720px. To find it, set a viewport under 720px, such as 390px wide. For the desktop sidebar, set 720px or more. The open drawer is a `role="dialog"` with the name of the nav and a "Close navigation" button.
+- **Theme** `localStorage["quiet-theme"]` holds `foundry` or `foundry-dark`, and `html[data-theme]` mirrors it. The app moves a stored `proto-theme` value to the new key one time.
+- **Links** Links route on the client, so assert the URL and do not wait for a reload.
 
-Before saying "Playwright coverage added":
+## Check coverage before you report it
 
-1. `cd webapp && npx playwright test e2e/<feature>.spec.ts --list` enumerates every intended test. Agents do not run the suite — the user runs Playwright manually when they choose (it is slow).
-2. Every new endpoint has a handler in `e2e/handlers/<domain>.handlers.ts` AND a scenario factory for each non-2xx code.
-3. The status-code table in the spec matches the backend `handleError` mapping — open the backend handler and confirm. If the mapping grows later, the table must grow with it.
-4. No `page.route` used for API mocking; all mocking goes through `network.use(...)`.
-5. No `expect(body).toBeTruthy()` in error-handling assertions — every case asserts specific user-visible output.
+Before you report that you added Playwright coverage, do these checks:
 
-## Keeping spec files bounded — split before they become monoliths
+1. In `webapp/`, run `./node_modules/.bin/playwright test e2e/<feature>.spec.ts --list`. The output lists every test that you planned, as in this example:
 
-Spec files accumulate tests over a feature's lifetime and silently become expensive to work with: every agent that later extends or fixes one has to re-read the whole thing first. `canvas.spec.ts` reached 2,821 lines and `avatars.spec.ts` reached 1,442 before anyone split them — don't let a spec get there.
+   ```text
+   [chromium] > posts.spec.ts:14:3 > Posts > GET /posts handles 401: unauthorized
+   [chromium] > posts.spec.ts:31:1 > GET /posts network failure
+   Total: 7 tests in 1 file
+   ```
 
-- **Trigger**: a spec file exceeding ~600 lines, or about to be pushed past that by the tests you're adding.
-- **Convention**: split by top-level `describe` block into `<feature>-<concern>.spec.ts` files — one file per page/domain-concern (e.g. `avatars-list.spec.ts` / `avatars-create.spec.ts` / `avatars-detail.spec.ts`, or `canvas-render.spec.ts` / `canvas-layout.spec.ts` / etc. for a single page with many concerns). Extract any shared top-level consts/helper functions (URLs, fixture builders, custom locators) into `<feature>.helpers.ts`, exported for each split file to import.
-- **Each split file is independent** — Playwright spec files don't share scope, so each one keeps its own copy of the relevant `test.describe(...)` wrapper and `test.beforeEach(...)` setup (e.g. `network.use(...)`). This is expected duplication, not a mistake.
-- **Verify the split preserves every test**: diff the exact test names (`npx playwright test <old+new> --list`, normalized to strip `file:line:col`) before deleting the original — a matching count alone isn't enough, confirm the same names.
-- See `webapp/e2e/canvas-*.spec.ts` + `canvas.helpers.ts` and `webapp/e2e/avatars-*.spec.ts` + `avatars.helpers.ts` for worked examples of this split.
+2. Confirm that every new endpoint has a handler in `e2e/handlers/<domain>.handlers.ts` and a scenario factory for each non-2xx code.
+3. Open the backend handler and confirm that the status code table in the spec matches its `handleError` mapping. If the mapping grows later, the table grows with it.
+4. Confirm that no spec uses `page.route` for API mocks. All mocks use `network.use(...)`.
+5. Confirm that no error case asserts only `expect(body).toBeTruthy()`. Every case asserts specific output that the user sees.
 
-## Integration with existing flow
+## Keeping spec files bounded
 
-- **Specs come FIRST (tests-first pipeline):** `frontend-supervisor` dispatches `frontend-e2e-test-writer` with this skill BEFORE any builder runs — handlers + specs are written from the plan's endpoint/selector/state contracts, and builders implement against them. A spec written against a not-yet-built page asserts the ticket's selector contract verbatim.
-- Playwright is **not** part of any agent gate or CI. The frontend gate is `npm run build` + `npm run lint` + `npm run lint:scss`; the user runs the specs manually.
-- When reviewing a webapp PR via `frontend-code-reviewer`, verify the status-code table exists and matches the backend mapping.
+A spec file grows over the life of a feature. Each agent that later extends or fixes it reads the whole file first. In the past, `canvas.spec.ts` reached 2,821 lines and `avatars.spec.ts` reached 1,442 lines before a split. Split a spec with these rules:
 
-## Anti-patterns to reject
+- **E-15** If a spec file has more than about 600 lines, or your tests push it past that size, split it now.
+- **E-16** Split by top-level `describe` block into `<feature>-<concern>.spec.ts` files, one for each page or domain concern. Examples are `avatars-list.spec.ts` and `avatars-create.spec.ts`. Move shared constants, fixture builders and custom locators into `<feature>.helpers.ts`, and export them for each split file.
+- **E-17** Give each split file its own copy of the `test.describe(...)` wrapper and the `test.beforeEach(...)` setup, such as `network.use(...)`. Playwright spec files share no scope, so this copy is expected.
+- **E-18** Before you delete the original file, compare the exact test names. In `webapp/`, run `./node_modules/.bin/playwright test <old and new files> --list` and remove the `file:line:col` part from each line. The same count is not enough, because the names must match.
 
-- "I'll add the Playwright spec in a follow-up PR." No — the spec ships with the change.
-- Tests that only check `body).toBeTruthy()` — they assert nothing.
-- Using `page.route` to stub APIs — bypasses MSW and makes handlers non-reusable.
-- Skipping 401/403 because "the router handles it" — the spec proves the router handles it.
-- Testing only the happy path because "errors are rare" — the table is the whole point.
+For worked splits, read `webapp/e2e/canvas-*.spec.ts` with `canvas.helpers.ts`, and `webapp/e2e/avatars-*.spec.ts` with `avatars.helpers.ts`.

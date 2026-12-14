@@ -1,0 +1,232 @@
+#!/usr/bin/env python3
+"""Selftest for scripts/test-stack-env (stdlib unittest)."""
+
+from __future__ import annotations
+
+import importlib.util
+import os
+import json
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import unittest
+from importlib.machinery import SourceFileLoader
+
+HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SCRIPT = os.path.join(HERE, "test-stack-env")
+_loader = SourceFileLoader("test_stack_env", SCRIPT)
+_spec = importlib.util.spec_from_loader("test_stack_env", _loader)
+tse = importlib.util.module_from_spec(_spec)
+_loader.exec_module(tse)
+
+
+def main_checkout(root):
+    return True, root
+
+
+def worktree(root):
+    return False, "/work/trees/alpha"
+
+
+def no_docker(project, svc):
+    return None
+
+
+def all_free(port):
+    return True
+
+
+def acme(root):
+    return "acme-test"
+
+
+def run(environ=None, git=worktree, docker=no_docker, free=all_free, base=acme):
+    return tse.resolve(environ or {}, "/x", git, docker, free, base)
+
+
+class TestStackEnv(unittest.TestCase):
+    def test_main_defaults(self):
+        def boom(*a):
+            self.fail("main must not query docker")
+
+        def busy(port):
+            self.fail("main must not probe ports")
+
+        v = run(git=main_checkout, docker=boom, free=busy)
+        self.assertEqual(v["AGENTWORKS_TEST_PROJECT"], "acme-test")
+        self.assertEqual((v["DB_PORT"], v["EVENTS_BROKERS"]), ("5443", "localhost:10192"))
+        self.assertEqual(v["AGENTWORKS_TEST_KAFKA_PORT"], "10192")
+
+    def test_main_defaults_match_env_test(self):
+        env_test = os.path.join(os.path.dirname(HERE), "services", "core", "env.test")
+        if not os.path.exists(env_test):
+            self.skipTest("services/core/env.test not present")
+        pinned = {}
+        with open(env_test, encoding="utf-8") as f:
+            for line in f:
+                key, sep, val = line.strip().partition("=")
+                if sep and not key.startswith("#"):
+                    pinned[key] = val
+        # The root of this checkout, so that the ports come from the product's own config.
+        v = tse.resolve({}, os.path.dirname(HERE), main_checkout, no_docker, all_free, acme)
+        for key in ("DB_PORT", "EVENTS_BROKERS"):
+            self.assertEqual(v[key], pinned.get(key), key)
+
+    def config_root(self, **config_vars):
+        root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, root, True)
+        os.makedirs(os.path.join(root, ".harness"))
+        with open(os.path.join(root, ".harness", "config.json"), "w") as f:
+            json.dump({"vars": {"test_stack_project": "acme-test", **config_vars}}, f)
+        return root
+
+    def test_main_ports_come_from_product_config(self):
+        root = self.config_root(test_stack_db_port="5447", test_stack_kafka_port="10592")
+        v = tse.resolve({}, root, main_checkout, no_docker, all_free)
+        self.assertEqual((v["DB_PORT"], v["EVENTS_BROKERS"]), ("5447", "localhost:10592"))
+
+    def test_one_configured_port_keeps_the_other_default(self):
+        root = self.config_root(test_stack_db_port="5447")
+        v = tse.resolve({}, root, main_checkout, no_docker, all_free)
+        self.assertEqual((v["DB_PORT"], v["EVENTS_BROKERS"]), ("5447", "localhost:10192"))
+
+    def test_worktree_never_derives_a_configured_port(self):
+        plain = tse.resolve({}, self.config_root(), worktree, no_docker, all_free)
+        root = self.config_root(test_stack_db_port=plain["DB_PORT"])
+        v = tse.resolve({}, root, worktree, no_docker, all_free)
+        self.assertEqual(int(v["DB_PORT"]), int(plain["DB_PORT"]) + 1)
+
+    def test_a_bad_configured_port_stops_and_names_the_var(self):
+        for bad in ("abc", "0", "70000"):
+            root = self.config_root(test_stack_db_port=bad)
+            with self.assertRaisesRegex(tse.ConfigError, "test_stack_db_port"):
+                tse.resolve({}, root, main_checkout, no_docker, all_free)
+
+    def test_env_override_wins(self):
+        env = {"AGENTWORKS_TEST_PROJECT": "p", "AGENTWORKS_TEST_DB_PORT": "6000",
+               "AGENTWORKS_TEST_KAFKA_PORT": "6001"}
+        for git in (main_checkout, worktree):
+            v = run(env, git=git)
+            self.assertEqual(v["AGENTWORKS_TEST_PROJECT"], "p")
+            self.assertEqual((v["DB_PORT"], v["EVENTS_BROKERS"]), ("6000", "localhost:6001"))
+
+    def test_worktree_deterministic_in_range_unreserved(self):
+        a, b = run(), run()
+        self.assertEqual(a, b)
+        self.assertRegex(a["AGENTWORKS_TEST_PROJECT"], r"^acme-test-[0-9a-f]{8}$")
+        db = int(a["DB_PORT"])
+        kafka = int(a["AGENTWORKS_TEST_KAFKA_PORT"])
+        self.assertTrue(15000 <= db < 17000 and 17000 <= kafka < 19000)
+        self.assertFalse({db, kafka} & tse.RESERVED)
+        self.assertEqual(len({db, kafka}), 2)
+
+    def test_project_read_from_product_config(self):
+        with tempfile.TemporaryDirectory() as root:
+            os.makedirs(os.path.join(root, ".harness"))
+            with open(os.path.join(root, ".harness", "config.json"), "w") as f:
+                json.dump({"vars": {"test_stack_project": "acme-test"}}, f)
+            self.assertEqual(tse.config_project(root), "acme-test")
+            v = tse.resolve({}, root, main_checkout, no_docker, all_free)
+            self.assertEqual(v["AGENTWORKS_TEST_PROJECT"], "acme-test")
+
+    def test_missing_project_stops(self):
+        with tempfile.TemporaryDirectory() as root:
+            self.assertIsNone(tse.config_project(root))
+            os.makedirs(os.path.join(root, ".harness"))
+            with open(os.path.join(root, ".harness", "config.json"), "w") as f:
+                json.dump({"vars": {"test_stack_project": "  "}}, f)
+            self.assertIsNone(tse.config_project(root))
+        for git in (main_checkout, worktree):
+            with self.assertRaisesRegex(tse.ConfigError, "test_stack_project"):
+                run(git=git, base=lambda r: None)
+
+    def test_env_project_without_config(self):
+        v = run({"AGENTWORKS_TEST_PROJECT": "p"}, git=main_checkout, base=lambda r: None)
+        self.assertEqual((v["AGENTWORKS_TEST_PROJECT"], v["DB_PORT"]), ("p", "5443"))
+
+    def test_different_worktrees_differ(self):
+        other = run(git=lambda r: (False, "/work/trees/beta"))
+        self.assertNotEqual(run()["AGENTWORKS_TEST_PROJECT"], other["AGENTWORKS_TEST_PROJECT"])
+
+    def test_probe_skips_occupied_port(self):
+        for key in ("DB_PORT", "AGENTWORKS_TEST_KAFKA_PORT"):
+            want = int(run()[key])
+            with socket.socket() as s:
+                s.bind(("0.0.0.0", want))
+                got = int(run(free=tse.port_free)[key])
+            self.assertGreater(got, want, key)
+
+    def test_probe_skips_reserved_and_taken(self):
+        self.assertEqual(tse.probe(5442, set(), all_free), 5444)
+        self.assertEqual(tse.probe(20000, {20000}, all_free), 20001)
+
+    def test_running_stack_port_reused(self):
+        v = run(docker=lambda p, svc: 15999 if svc == "db" else None)
+        self.assertEqual(v["DB_PORT"], "15999")
+
+    def test_no_builder_id_leaves_db_name_alone(self):
+        self.assertNotIn("DB_NAME", run())
+
+    def test_builder_id_sets_db_name(self):
+        self.assertEqual(run({"BUILDER_ID": "b3"})["DB_NAME"], "base_db_b3")
+        self.assertEqual(run({"BUILDER_ID": "Ab-12; DROP"})["DB_NAME"], "base_db_ab_12__drop")
+        self.assertEqual(tse.builder_db_name("x" * 40), "base_db_" + "x" * 24)
+        self.assertEqual(tse.builder_db_name("---"), "base_db")
+        self.assertEqual(tse.builder_db_name(""), "base_db")
+
+    def test_ensure_db_created_when_missing(self):
+        calls = []
+
+        def fake(project, sql):
+            calls.append(sql)
+            out = "" if sql.startswith("SELECT") else "CREATE DATABASE"
+            return subprocess.CompletedProcess([], 0, out, "")
+
+        self.assertEqual(tse.ensure_builder_db("p", "base_db_b3", fake), "created")
+        self.assertIn('CREATE DATABASE "base_db_b3" TEMPLATE base_db', calls[-1])
+
+    def test_ensure_db_exists_is_noop(self):
+        calls = []
+
+        def fake(project, sql):
+            calls.append(sql)
+            return subprocess.CompletedProcess([], 0, "1\n", "")
+
+        self.assertEqual(tse.ensure_builder_db("p", "base_db_b3", fake), "exists")
+        self.assertEqual(len(calls), 1)
+
+    def test_ensure_db_skips_when_stack_down(self):
+        def fake(project, sql):
+            return subprocess.CompletedProcess([], 1, "", "no such container")
+
+        self.assertTrue(tse.ensure_builder_db("p", "base_db_b3", fake).startswith("skipped"))
+
+    def test_ensure_db_retries_busy_template(self):
+        state = {"n": 0}
+
+        def fake(project, sql):
+            if sql.startswith("SELECT"):
+                return subprocess.CompletedProcess([], 0, "", "")
+            state["n"] += 1
+            if state["n"] < 3:
+                return subprocess.CompletedProcess([], 1, "", "source database is being accessed by other users")
+            return subprocess.CompletedProcess([], 0, "", "")
+
+        self.assertEqual(tse.ensure_builder_db("p", "x", fake, sleep=lambda s: None), "created")
+        self.assertEqual(state["n"], 3)
+
+    def test_export_quoting(self):
+        env = dict(os.environ, AGENTWORKS_TEST_PROJECT="a b'c",
+                   AGENTWORKS_TEST_DB_PORT="6000", AGENTWORKS_TEST_KAFKA_PORT="6001")
+        out = subprocess.run([sys.executable, SCRIPT, "--export"], env=env,
+                             capture_output=True, text=True, check=True).stdout
+        self.assertIn("export AGENTWORKS_TEST_PROJECT='a b'\"'\"'c'", out)
+        echoed = subprocess.run(["sh", "-c", out + 'printf %s "$AGENTWORKS_TEST_PROJECT $DB_PORT"'],
+                                capture_output=True, text=True).stdout
+        self.assertEqual(echoed, "a b'c 6000")
+
+
+if __name__ == "__main__":
+    unittest.main()

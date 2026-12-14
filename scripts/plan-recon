@@ -1,0 +1,475 @@
+#!/usr/bin/env python3
+"""plan-recon — deterministic Repo Fact Sheet + cross-repo caller sweep (< 15s).
+
+Emits a compact Repo Fact Sheet for Planning v2 Phase A so Opus plan-writer and Sonnet
+plan-researchers do not waste turns running ad-hoc grep/ls sweeps:
+  - Go module and package layout from `go list -json ./...`
+  - Table ownership from `database/owners.yml`
+  - Next migration version from `database/migrations/`
+  - Existing backend routes (`api.go`), consumers, `testenv` fakes, and `webapp/src/{routes,hooks}/`
+  - Exact callers of named symbols across `services/`, `tests/`, `scripts/`, `.github/`, `webapp/e2e/`
+
+Usage:
+    scripts/plan-recon [--root DIR] [--packages P1,P2] [--symbols S1,S2] [--json] [--out FILE]
+
+Exit 0 ok, 2 usage or unreadable root. Python 3 stdlib only.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE / "lib"))
+import ticket_corpus  # noqa: E402
+
+CALLER_ROOTS = (
+    "services", "platform", "contracts", "tests", "scripts", ".github", "webapp/src", "webapp/e2e",
+)
+ROUTE_RE = re.compile(
+    r"""\.(Group|GET|POST|PUT|PATCH|DELETE|Handle|HandleFunc)\s*\(\s*"([^"]+)"""
+)
+CONSUMER_RE = re.compile(r"\b(?:NewConsumer|EventProcessor|KafkaTopics)\b")
+TESTENV_SYM_RE = re.compile(r"^(?:type\s+(\w+)\s+struct|func\s+(New\w+|Start\w*)\s*\()", re.M)
+MIGRATION_RE = re.compile(r"^V(\d+)__.+\.sql$")
+SKIP_DIRS = {".git", "node_modules", "vendor", ".worktrees", ".claude", "__pycache__", "dist", "build"}
+
+
+def find_go_modules(root: Path) -> list[Path]:
+    """Return sorted directories containing a go.mod file under root (skipping vendor/node_modules)."""
+    found: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
+        if "go.mod" in filenames:
+            found.append(Path(dirpath))
+    return sorted(found)
+
+
+def decode_json_stream(text: str) -> list[dict]:
+    """Decode concatenated JSON objects (as emitted by `go list -json ./...`)."""
+    decoder = json.JSONDecoder()
+    idx, length = 0, len(text)
+    objs: list[dict] = []
+    while idx < length:
+        while idx < length and text[idx].isspace():
+            idx += 1
+        if idx >= length:
+            break
+        obj, end = decoder.raw_decode(text, idx)
+        if isinstance(obj, dict):
+            objs.append(obj)
+        idx = end
+    return objs
+
+
+def collect_go_packages(root: Path, pkg_filters: list[str]) -> list[dict]:
+    """Collect Go package metadata via `go list -json ./...` across all modules in root,
+    preserving cross-module internal imports across services/, platform/, and contracts/."""
+    go_bin = shutil.which("go")
+    if not go_bin:
+        return []
+    modules = find_go_modules(root)
+    if not modules:
+        return []
+    raw_packages: list[dict] = []
+    repo_modules: set[str] = set()
+    root_resolved = root.resolve()
+    for mod_dir in modules:
+        try:
+            proc = subprocess.run(
+                [go_bin, "list", "-json", "./..."],
+                cwd=str(mod_dir),
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if proc.returncode != 0 and not proc.stdout.strip():
+            continue
+        for pkg in decode_json_stream(proc.stdout):
+            pkg_dir = pkg.get("Dir")
+            if not pkg_dir:
+                continue
+            try:
+                rel_dir = Path(pkg_dir).resolve().relative_to(root_resolved).as_posix()
+            except ValueError:
+                continue
+            mod_path = ""
+            if isinstance(pkg.get("Module"), dict):
+                mod_path = str(pkg["Module"].get("Path") or "")
+            if mod_path:
+                repo_modules.add(mod_path)
+            raw_packages.append((rel_dir, mod_path, pkg))
+
+    packages: list[dict] = []
+    for rel_dir, mod_path, pkg in raw_packages:
+        if pkg_filters and not any(
+            rel_dir == f or rel_dir.startswith(f + "/") for f in pkg_filters
+        ):
+            continue
+        imports = [str(i) for i in (pkg.get("Imports") or []) if isinstance(i, str)]
+        internal_imports = [
+            i for i in imports
+            if any(i == m or i.startswith(m + "/") for m in repo_modules)
+        ]
+        go_files = [str(f) for f in (pkg.get("GoFiles") or []) if isinstance(f, str)]
+        test_files = [
+            str(f) for f in (pkg.get("TestGoFiles") or []) + (pkg.get("XTestGoFiles") or [])
+            if isinstance(f, str)
+        ]
+        packages.append({
+            "dir": rel_dir,
+            "import_path": str(pkg.get("ImportPath") or ""),
+            "name": str(pkg.get("Name") or ""),
+            "module": mod_path,
+            "imports": imports,
+            "internal_imports": sorted(dict.fromkeys(internal_imports)),
+            "go_files": len(go_files),
+            "test_files": len(test_files),
+        })
+    packages.sort(key=lambda p: p["dir"])
+    return packages
+
+
+def collect_owners(root: Path) -> dict[str, list[str]]:
+    """Parse `database/owners.yml` into {owner_or_section: [tables...]} using stdlib only."""
+    owners_path = root / "database" / "owners.yml"
+    if not owners_path.is_file():
+        return {}
+    try:
+        raw = owners_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return {}
+    try:
+        parsed = ticket_corpus.read_subset_yaml(owners_path)
+        if isinstance(parsed, dict):
+            out: dict[str, list[str]] = {}
+            for k, v in parsed.items():
+                if isinstance(v, list):
+                    out[str(k)] = [str(x) for x in v]
+                elif isinstance(v, dict):
+                    for sub_k, sub_v in v.items():
+                        key = f"{k}.{sub_k}" if k != "tables" else str(sub_k)
+                        if isinstance(sub_v, list):
+                            out[key] = [str(x) for x in sub_v]
+                        else:
+                            out[key] = [str(sub_v)]
+                elif v is not None:
+                    out[str(k)] = [str(v)]
+            if out:
+                return out
+    except Exception:
+        pass
+    # Lightweight fallback for general YAML mapping/list forms.
+    result: dict[str, list[str]] = {}
+    current_key: str | None = None
+    for line in raw.splitlines():
+        stripped = line.split("#", 1)[0].rstrip()
+        if not stripped.strip():
+            continue
+        if not stripped.startswith((" ", "\t")) and ":" in stripped:
+            k, _, rest = stripped.partition(":")
+            current_key = k.strip().strip("\"'")
+            rest = rest.strip().strip("\"'")
+            result.setdefault(current_key, [])
+            if rest and not rest.startswith("["):
+                result[current_key].append(rest)
+            elif rest.startswith("[") and rest.endswith("]"):
+                items = [x.strip().strip("\"'") for x in rest[1:-1].split(",") if x.strip()]
+                result[current_key].extend(items)
+        elif current_key is not None:
+            s = stripped.strip()
+            if s.startswith("- "):
+                result[current_key].append(s[2:].strip().strip("\"'"))
+            elif ":" in s:
+                tk, _, tv = s.partition(":")
+                result[tk.strip().strip("\"'")] = [tv.strip().strip("\"'")]
+    return {k: v for k, v in result.items() if v}
+
+
+def collect_next_migration(root: Path) -> dict[str, str | int | None]:
+    """Return latest and next Flyway migration versions under `database/migrations/`."""
+    mig_dir = root / "database" / "migrations"
+    if not mig_dir.is_dir():
+        return {"dir": "database/migrations", "exists": False, "latest": None, "next": None}
+    versions: list[int] = []
+    try:
+        local, remote = ticket_corpus.migration_versions(root)
+        versions = sorted(set(local) | (remote or set()))
+    except Exception:
+        for p in mig_dir.iterdir():
+            m = MIGRATION_RE.match(p.name)
+            if m:
+                versions.append(int(m.group(1)))
+        versions.sort()
+    latest = max(versions, default=0)
+    return {
+        "dir": "database/migrations",
+        "exists": True,
+        "latest": f"V{latest:04d}" if latest else None,
+        "next": f"V{latest + 1:04d}",
+    }
+
+
+def _iter_files(root: Path, rel_root: str, suffixes: tuple[str, ...] | None = None) -> list[Path]:
+    base = root / rel_root
+    if not base.is_dir():
+        return []
+    out: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(base):
+        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
+        for fn in sorted(filenames):
+            if suffixes is None or fn.endswith(suffixes):
+                out.append(Path(dirpath) / fn)
+    return out
+
+
+def collect_routes_and_wiring(root: Path) -> dict[str, list[str]]:
+    """Collect backend routes (api.go), consumers, testenv fakes, and webapp routes/hooks."""
+    routes: list[str] = []
+    consumers: list[str] = []
+    testenv_fakes: list[str] = []
+    for path in _iter_files(root, "services", (".go",)):
+        rel = path.relative_to(root).as_posix()
+        name = path.name
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        if name == "api.go" or name.endswith("_routes.go"):
+            for m in ROUTE_RE.finditer(text):
+                routes.append(f"{rel}: {m.group(1)} {m.group(2)}")
+        if "/workers/" in rel or "/consumers/" in rel:
+            if not name.endswith("_test.go") and CONSUMER_RE.search(text):
+                consumers.append(rel)
+        if "/testenv/" in rel and not name.endswith("_test.go"):
+            syms = [m.group(1) or m.group(2) for m in TESTENV_SYM_RE.finditer(text)]
+            if syms:
+                testenv_fakes.append(f"{rel} ({', '.join(syms[:6])})")
+            else:
+                testenv_fakes.append(rel)
+    for path in _iter_files(root, "tests/testenv", (".go",)):
+        rel = path.relative_to(root).as_posix()
+        if path.name.endswith("_test.go"):
+            continue
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        syms = [m.group(1) or m.group(2) for m in TESTENV_SYM_RE.finditer(text)]
+        testenv_fakes.append(f"{rel} ({', '.join(syms[:6])})" if syms else rel)
+
+    webapp_routes = [
+        p.relative_to(root).as_posix()
+        for p in _iter_files(root, "webapp/src/routes", (".ts", ".tsx"))
+    ]
+    webapp_hooks = [
+        p.relative_to(root).as_posix()
+        for p in _iter_files(root, "webapp/src/hooks", (".ts", ".tsx"))
+    ]
+    return {
+        "backend_routes": sorted(dict.fromkeys(routes)),
+        "consumers": sorted(dict.fromkeys(consumers)),
+        "testenv_fakes": sorted(dict.fromkeys(testenv_fakes)),
+        "webapp_routes": webapp_routes,
+        "webapp_hooks": webapp_hooks,
+    }
+
+
+def sweep_symbol_callers(root: Path, symbols: list[str]) -> dict[str, list[str]]:
+    """Find files referencing each symbol across CALLER_ROOTS using rg (with stdlib fallback)."""
+    if not symbols:
+        return {}
+    existing_roots = [r for r in CALLER_ROOTS if (root / r).exists()]
+    if not existing_roots:
+        return {s: [] for s in symbols}
+
+    rg_bin = shutil.which("rg")
+    results: dict[str, list[str]] = {}
+    for sym in symbols:
+        matches: list[str] = []
+        if rg_bin:
+            try:
+                proc = subprocess.run(
+                    [rg_bin, "-l", "-w", "--hidden", "--fixed-strings", sym, *existing_roots],
+                    cwd=str(root),
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                if proc.returncode in (0, 1):
+                    matches = sorted(
+                        line.strip().removeprefix("./")
+                        for line in proc.stdout.splitlines()
+                        if line.strip()
+                    )
+                    results[sym] = matches
+                    continue
+            except (OSError, subprocess.SubprocessError):
+                pass
+        # Pure-Python fallback
+        pat = re.compile(r"\b" + re.escape(sym) + r"\b")
+        for rel_root in existing_roots:
+            base = root / rel_root
+            if base.is_file():
+                candidates = [base]
+            else:
+                candidates = _iter_files(root, rel_root)
+            for fp in candidates:
+                try:
+                    data = fp.read_text(encoding="utf-8", errors="ignore")
+                except OSError:
+                    continue
+                if pat.search(data):
+                    matches.append(fp.relative_to(root).as_posix())
+        results[sym] = sorted(dict.fromkeys(matches))
+    return results
+
+
+def build_fact_sheet(root: Path, pkg_filters: list[str], symbols: list[str]) -> dict:
+    return {
+        "root": str(root),
+        "go_packages": collect_go_packages(root, pkg_filters),
+        "table_owners": collect_owners(root),
+        "migrations": collect_next_migration(root),
+        "wiring": collect_routes_and_wiring(root),
+        "callers": sweep_symbol_callers(root, symbols),
+    }
+
+
+def render_markdown(sheet: dict) -> str:
+    lines: list[str] = ["# Repo Fact Sheet", ""]
+
+    # Go packages
+    pkgs = sheet["go_packages"]
+    lines.append("## Go packages")
+    if pkgs:
+        lines.append("| Package dir | Name | Files | Tests | Internal imports |")
+        lines.append("|---|---|---:|---:|---|")
+        for p in pkgs:
+            imps = ", ".join(p["internal_imports"]) if p["internal_imports"] else "—"
+            lines.append(
+                f"| `{p['dir']}` | `{p['name']}` | {p['go_files']} | {p['test_files']} | {imps} |"
+            )
+    else:
+        lines.append("_No Go packages found._")
+    lines.append("")
+
+    # Migrations & Table ownership
+    mig = sheet["migrations"]
+    lines.append("## Database & migrations")
+    if mig.get("exists"):
+        lines.append(f"- **Next migration:** `{mig['next']}` (latest: `{mig['latest'] or 'none'}`)")
+    else:
+        lines.append("- **Next migration:** `database/migrations/` not present")
+    owners = sheet["table_owners"]
+    if owners:
+        lines.append("- **Table ownership (`database/owners.yml`):**")
+        for owner, tables in sorted(owners.items()):
+            lines.append(f"  - `{owner}`: {', '.join(f'`{t}`' for t in tables)}")
+    else:
+        lines.append("- **Table ownership:** `database/owners.yml` not present or empty")
+    lines.append("")
+
+    # Wiring
+    wiring = sheet["wiring"]
+    lines.append("## Routes, consumers, testenv & webapp")
+    if wiring["backend_routes"]:
+        lines.append("### Backend routes")
+        for r in wiring["backend_routes"]:
+            lines.append(f"- `{r}`")
+    if wiring["consumers"]:
+        lines.append("### Consumers")
+        for c in wiring["consumers"]:
+            lines.append(f"- `{c}`")
+    if wiring["testenv_fakes"]:
+        lines.append("### testenv fakes")
+        for f in wiring["testenv_fakes"]:
+            lines.append(f"- `{f}`")
+    if wiring["webapp_routes"]:
+        lines.append("### Webapp routes")
+        for r in wiring["webapp_routes"]:
+            lines.append(f"- `{r}`")
+    if wiring["webapp_hooks"]:
+        lines.append("### Webapp hooks")
+        for h in wiring["webapp_hooks"]:
+            lines.append(f"- `{h}`")
+    if not any(wiring.values()):
+        lines.append("_No backend routes, consumers, testenv fakes, or webapp routes/hooks found._")
+    lines.append("")
+
+    # Callers
+    callers = sheet["callers"]
+    if callers:
+        lines.append("### Callers")
+        for sym, files in callers.items():
+            if files:
+                for fp in files:
+                    lines.append(f"- `{fp}` (`{sym}`) — TODO: assign ticket or mark `unchanged: <reason>`")
+            else:
+                lines.append(f"- `{sym}`: no callers found under {', '.join(CALLER_ROOTS)}")
+        lines.append("")
+
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def _split_csv_args(values: list[str] | None) -> list[str]:
+    out: list[str] = []
+    for raw in values or []:
+        for part in raw.split(","):
+            s = part.strip().rstrip("/")
+            if s and s not in out:
+                out.append(s)
+    return out
+
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="plan-recon",
+        description="Deterministic Repo Fact Sheet + cross-repo caller sweep.",
+    )
+    parser.add_argument("--root", help="Repository root (default: cwd git toplevel or script repo)")
+    parser.add_argument("--packages", action="append", help="Comma-separated package directory prefixes to include")
+    parser.add_argument("--symbols", action="append", help="Comma-separated symbol names to sweep for callers")
+    parser.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON instead of markdown")
+    parser.add_argument("--out", help="Write output to FILE instead of stdout")
+    args = parser.parse_args(argv)
+
+    if args.root:
+        root = Path(args.root).resolve()
+    else:
+        try:
+            top = subprocess.run(
+                ["git", "rev-parse", "--show-toplevel"],
+                capture_output=True, text=True, timeout=5,
+            )
+            root = Path(top.stdout.strip()).resolve() if top.returncode == 0 and top.stdout.strip() else HERE.parent
+        except (OSError, subprocess.SubprocessError):
+            root = HERE.parent
+
+    if not root.is_dir():
+        print(f"plan-recon: root directory not found: {root}", file=sys.stderr)
+        return 2
+
+    sheet = build_fact_sheet(root, _split_csv_args(args.packages), _split_csv_args(args.symbols))
+    output = json.dumps(sheet, indent=2, ensure_ascii=False) + "\n" if args.as_json else render_markdown(sheet)
+    if args.out:
+        out_path = Path(args.out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(output, encoding="utf-8")
+        print(str(out_path))
+    else:
+        sys.stdout.write(output)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

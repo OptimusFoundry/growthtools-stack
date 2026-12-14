@@ -1,0 +1,106 @@
+#!/usr/bin/env python3
+"""Selftest for scripts/port-copy. It copies the script and scripts/lib/card_scope.py into a
+temporary checkout, so that the script's repository root is that checkout.
+
+Covers: files are copied and import paths rewritten; a test file is left out without --tests;
+--package rewrites the package clause and keeps a `_test` suffix; --only keeps matching names; an
+existing file is kept without --force; a target outside the card scope exits 2; a missing card
+json exits 2; nothing to copy exits 1. Exit 0 when every case passes. Stdlib only.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+SCRIPTS = Path(__file__).resolve().parent.parent
+FAILURES: list = []
+
+SRC = '''package store
+
+import (
+	"context"
+
+	"app/services/core/internal/infra/store/models"
+	"app/services/core/internal/other"
+	"app/platform/db"
+)
+
+// "app/services/core/internal/other" in a comment stays as it is.
+func Get(ctx context.Context) {}
+'''
+SRC_TEST = 'package store_test\n\nimport "app/services/core/internal/infra/store"\n'
+
+
+def check(name: str, ok: bool, detail: str = "") -> None:
+    print(("ok   " if ok else "FAIL ") + name)
+    if not ok:
+        FAILURES.append(name)
+        if detail:
+            print("     " + detail.replace("\n", "\n     "))
+
+
+def main() -> int:
+    with tempfile.TemporaryDirectory() as raw:
+        root = Path(os.path.realpath(raw))
+        (root / "scripts" / "lib").mkdir(parents=True)
+        shutil.copy(SCRIPTS / "port-copy", root / "scripts" / "port-copy")
+        shutil.copy(SCRIPTS / "lib" / "card_scope.py", root / "scripts" / "lib" / "card_scope.py")
+        src = root / "services" / "core" / "internal" / "infra" / "store"
+        src.mkdir(parents=True)
+        (src / "run.go").write_text(SRC)
+        (src / "turn.go").write_text("package store\n")
+        (src / "run_test.go").write_text(SRC_TEST)
+        state = root / "state"
+        (state / "cards").mkdir(parents=True)
+        (state / "cards" / "K-1.json").write_text(json.dumps({"key": "K-1", "packages": ["services/runtime/internal/store"]}))
+        env = dict(os.environ, HARNESS_STATE_DIR=str(state))
+
+        def run(*args: str) -> subprocess.CompletedProcess:
+            return subprocess.run([sys.executable, str(root / "scripts" / "port-copy"), *args],
+                                  capture_output=True, text=True, env=env, cwd=root, timeout=30)
+
+        base = ["--card", "K-1", "--from", "services/core/internal/infra/store"]
+        dst = root / "services" / "runtime" / "internal" / "store"
+        res = run(*base, "--to", "services/runtime/internal/store",
+                  "--map", "app/services/core/internal/infra/store=app/services/runtime/internal/store",
+                  "--map", "app/services/core/internal=app/services/runtime/internal", "--package", "rtstore")
+        text = (dst / "run.go").read_text() if (dst / "run.go").exists() else ""
+        check("files are copied", res.returncode == 0 and (dst / "turn.go").exists(), res.stdout + res.stderr)
+        check("import paths are rewritten, the first matching map wins",
+              '"app/services/runtime/internal/store/models"' in text and '"app/services/runtime/internal/other"' in text
+              and '"app/platform/db"' in text, text)
+        check("text outside the imports stays", '// "app/services/core/internal/other" in a comment' in text, text)
+        check("--package rewrites the package clause", text.startswith("package rtstore\n"), text[:40])
+        check("a test file is left out without --tests", not (dst / "run_test.go").exists() and "left out run_test.go" in res.stdout, res.stdout)
+
+        res = run(*base, "--to", "services/runtime/internal/store", "--tests", "--package", "rtstore", "--only", "*_test.go")
+        text = (dst / "run_test.go").read_text() if (dst / "run_test.go").exists() else ""
+        check("--tests with --only copies the test file", res.returncode == 0 and text.startswith("package rtstore_test"), res.stdout + text[:40])
+
+        (dst / "turn.go").write_text("package rtstore // edited\n")
+        res = run(*base, "--to", "services/runtime/internal/store", "--only", "turn.go")
+        check("an existing file is kept without --force", res.returncode == 1 and "edited" in (dst / "turn.go").read_text(), res.stdout)
+        res = run(*base, "--to", "services/runtime/internal/store", "--only", "turn.go", "--force")
+        check("--force replaces it", res.returncode == 0 and "edited" not in (dst / "turn.go").read_text(), res.stdout)
+
+        res = run(*base, "--to", "services/runtime/internal/other")
+        check("a target outside the card scope exits 2", res.returncode == 2 and "outside the scope" in res.stderr, res.stderr)
+        res = run("--card", "K-9", "--from", "services/core/internal/infra/store", "--to", "services/runtime/internal/store")
+        check("a missing card json exits 2", res.returncode == 2 and "no card json" in res.stderr, res.stderr)
+        res = run(*base, "--to", "/tmp")
+        check("a path outside the repository exits 2", res.returncode == 2, res.stderr)
+    if FAILURES:
+        print(f"\n{len(FAILURES)} case(s) failed: {', '.join(FAILURES)}")
+        return 1
+    print("\nall port-copy-selftest cases passed")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

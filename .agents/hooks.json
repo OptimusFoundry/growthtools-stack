@@ -1,0 +1,60 @@
+{
+  "foundry-harness": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "sh -c 'r=$(git rev-parse --show-toplevel 2>/dev/null) || { echo \"{}\"; exit 0; }; python3 \"$r/.claude/hooks/agy/bridge.py\" SessionStart \"$r/.claude/hooks/session/session-start-check.sh\" --timeout 10 || echo \"{}\"'",
+        "timeout": 15
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "invoke_subagent",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh -c 'r=$(git rev-parse --show-toplevel 2>/dev/null) || { echo \"{\\\"decision\\\":\\\"deny\\\",\\\"reason\\\":\\\"harness guard bridge failed\\\"}\"; exit 0; }; python3 \"$r/.claude/hooks/agy/bridge.py\" PreToolUse \"$r/.claude/hooks/guards/agent-routing-guard.py\" --timeout 10 --fail-closed || echo \"{\\\"decision\\\":\\\"deny\\\",\\\"reason\\\":\\\"harness guard bridge failed\\\"}\"'",
+            "timeout": 15
+          }
+        ]
+      },
+      {
+        "matcher": "run_command|read_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh -c 'r=$(git rev-parse --show-toplevel 2>/dev/null) || { echo \"{}\"; exit 0; }; python3 \"$r/.claude/hooks/agy/bridge.py\" PreToolUse \"$r/.claude/hooks/hints/lsp-hint.py\" --timeout 10 || echo \"{}\"'",
+            "timeout": 15
+          }
+        ]
+      },
+      {
+        "matcher": "run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh -c 'r=$(git rev-parse --show-toplevel 2>/dev/null) || { echo \"{\\\"decision\\\":\\\"deny\\\",\\\"reason\\\":\\\"harness guard bridge failed\\\"}\"; exit 0; }; python3 \"$r/.claude/hooks/agy/bridge.py\" PreToolUse \"$r/.claude/hooks/guards/bash-write-guard.py\" --timeout 10 --fail-closed || echo \"{\\\"decision\\\":\\\"deny\\\",\\\"reason\\\":\\\"harness guard bridge failed\\\"}\"'",
+            "timeout": 15
+          },
+          {
+            "type": "command",
+            "command": "sh -c 'r=$(git rev-parse --show-toplevel 2>/dev/null) || { echo \"{}\"; exit 0; }; python3 \"$r/.claude/hooks/agy/bridge.py\" PreToolUse \"$r/.claude/hooks/guards/poll-guard.py\" --timeout 10 || echo \"{}\"'",
+            "timeout": 15
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "edit_file|write_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh -c 'r=$(git rev-parse --show-toplevel 2>/dev/null) || { echo \"{}\"; exit 0; }; python3 \"$r/.claude/hooks/agy/bridge.py\" PostToolUse \"$r/.claude/hooks/format/post-edit-format.py\" --timeout 10 || echo \"{}\"'",
+            "timeout": 15
+          }
+        ]
+      }
+    ]
+  }
+}

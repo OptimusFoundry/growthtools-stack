@@ -1,0 +1,735 @@
+#!/usr/bin/env python3
+"""lsp-mcp — stdlib MCP stdio shim over gopls and typescript-language-server/tsgo, for Antigravity and Claude Code.
+
+Exposes 5 read-only symbol tools over MCP stdio (JSON-RPC 2.0) while keeping language server
+processes warm per (language, workspace_root). The workspace root comes from the file of each call,
+so each checkout and each git worktree gets its own servers:
+  - lsp_definition(file, line, character)
+  - lsp_references(file, line, character, include_declaration=False)
+  - lsp_hover(file, line, character)
+  - lsp_document_symbols(file)
+  - lsp_workspace_symbols(query, file)
+
+Line and character arguments are 1-indexed (matching editor and Claude LSP conventions).
+Every `file` argument is an absolute path. A relative path does not say which checkout it is in.
+Every path in a result is absolute too, so a result goes into the next call as it is.
+
+Environment:
+  FOUNDRY_LSP_IDLE_S       stop a server after this many idle seconds (default 900, 0 = never)
+  FOUNDRY_LSP_REAP_S       seconds between two reaper passes (default: half of the idle time, at most 30).
+                           A pass also stops each server whose worktree is removed, with any idle time
+  FOUNDRY_LSP_MAX_SERVERS  most warm servers in this process (default 4); the least recently
+                           used server stops first
+  FOUNDRY_LSP_GO_CMD, FOUNDRY_LSP_TS_CMD  replace the server command
+Python 3 stdlib only.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shlex
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+SYMBOL_KINDS = {
+    1: "File", 2: "Module", 3: "Namespace", 4: "Package", 5: "Class", 6: "Method",
+    7: "Property", 8: "Field", 9: "Constructor", 10: "Enum", 11: "Interface",
+    12: "Function", 13: "Variable", 14: "Constant", 15: "String", 16: "Number",
+    17: "Boolean", 18: "Array", 19: "Object", 20: "Key", 21: "Null", 22: "EnumMember",
+    23: "Struct", 24: "Event", 25: "Operator", 26: "TypeParameter",
+}
+
+GO_EXTS = {".go"}
+TS_EXTS = {".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"}
+REQUEST_TIMEOUT_S = 30.0
+MAX_RESULTS = 200
+INSTRUCTIONS = (
+    "Code navigation for Go and TypeScript. Each tool reads the checkout or git worktree that holds "
+    "the file you pass, so pass an absolute path. Use these tools for a file in a git worktree that "
+    "is not the folder where the session started. A built-in LSP tool reads only that start folder. Each path in a result is absolute."
+)
+DEFAULT_IDLE_S = 900.0
+DEFAULT_MAX_SERVERS = 4
+
+
+def env_number(name: str, default: float, minimum: float) -> float:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        return default
+    return value if value >= minimum else default
+
+
+def path_to_uri(path: Path) -> str:
+    return path.resolve().as_uri()
+
+
+def uri_to_path(uri: str) -> Path:
+    parsed = urllib.parse.urlparse(uri)
+    return Path(urllib.request.url2pathname(parsed.path))
+
+
+def language_for_file(path: Path, default_lang: str) -> str:
+    ext = path.suffix.lower()
+    if ext in GO_EXTS:
+        return "go"
+    if ext in TS_EXTS:
+        return "ts"
+    if default_lang in ("go", "ts"):
+        return default_lang
+    raise ValueError(f"Unsupported file extension for LSP: {path.name}")
+
+
+def lsp_language_id(path: Path, lang: str) -> str:
+    ext = path.suffix.lower()
+    if lang == "go":
+        return "go"
+    if ext == ".tsx":
+        return "typescriptreact"
+    if ext == ".jsx":
+        return "javascriptreact"
+    if ext in (".js", ".mjs", ".cjs"):
+        return "javascript"
+    return "typescript"
+
+
+def checkout_root(start: Path) -> Path | None:
+    """The nearest ancestor that holds `.git`: a main checkout (a folder) or a worktree (a file)."""
+    for d in (start, *start.parents):
+        if (d / ".git").exists():
+            return d
+    return None
+
+
+def find_workspace_root(file_path: Path, lang: str, base_root: Path) -> Path:
+    start = file_path.parent if file_path.is_file() or file_path.suffix else file_path
+    start = start.resolve()
+    base = base_root.resolve()
+    # The search stops at the checkout of the file. A worktree can be a subfolder of the main
+    # checkout, and a marker above the worktree belongs to a different branch.
+    stop = checkout_root(start)
+    if stop is None:
+        stop = base if start == base or base in start.parents else start
+    candidates = []
+    for d in (start, *start.parents):
+        candidates.append(d)
+        if d == stop:
+            break
+
+    markers = ("go.work", "go.mod") if lang == "go" else ("tsconfig.json", "jsconfig.json", "package.json")
+    for marker in markers:
+        for d in candidates:
+            if (d / marker).is_file():
+                return d
+    return stop
+
+
+def server_command(lang: str) -> list[str]:
+    env_key = "FOUNDRY_LSP_GO_CMD" if lang == "go" else "FOUNDRY_LSP_TS_CMD"
+    override = os.environ.get(env_key, "").strip()
+    if override:
+        return shlex.split(override)
+    if lang == "go":
+        gopls = shutil.which("gopls")
+        if not gopls:
+            raise FileNotFoundError("gopls not found on PATH; install gopls to use Go LSP")
+        return [gopls]
+    tsgo = shutil.which("tsgo")
+    if tsgo:
+        return [tsgo, "--lsp", "--stdio"]
+    tsls = shutil.which("typescript-language-server")
+    if tsls:
+        return [tsls, "--stdio"]
+    raise FileNotFoundError(
+        "Neither tsgo nor typescript-language-server found on PATH; install one to use TypeScript LSP"
+    )
+
+
+class LspClient:
+    """Manages one long-lived LSP child process speaking Content-Length JSON-RPC 2.0."""
+
+    def __init__(self, lang: str, root: Path):
+        self.lang = lang
+        self.root = root.resolve()
+        self._cmd = server_command(lang)
+        self._proc = subprocess.Popen(
+            self._cmd,
+            cwd=str(self.root),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        )
+        self._write_lock = threading.Lock()
+        self._pending_lock = threading.Lock()
+        self._pending: dict[int, tuple[threading.Event, dict[str, Any]]] = {}
+        self._next_id = 1
+        self._opened: dict[str, tuple[int, int]] = {}  # uri -> (mtime_ns, version)
+        self._closed = False
+        self.last_used = time.monotonic()
+        self._reader = threading.Thread(target=self._read_loop, daemon=True)
+        self._reader.start()
+        self._initialize()
+
+    def alive(self) -> bool:
+        return not self._closed and self._proc.poll() is None
+
+    def _send(self, payload: dict[str, Any]) -> None:
+        raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        header = f"Content-Length: {len(raw)}\r\n\r\n".encode("ascii")
+        with self._write_lock:
+            if self._proc.stdin is None or self._proc.poll() is not None:
+                raise RuntimeError(f"LSP server {self._cmd[0]} exited unexpectedly")
+            self._proc.stdin.write(header + raw)
+            self._proc.stdin.flush()
+
+    def _read_exact(self, n: int) -> bytes | None:
+        assert self._proc.stdout is not None
+        chunks = []
+        remaining = n
+        while remaining > 0:
+            chunk = self._proc.stdout.read(remaining)
+            if not chunk:
+                return None
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        return b"".join(chunks)
+
+    def _read_message(self) -> dict[str, Any] | None:
+        assert self._proc.stdout is not None
+        content_length = None
+        while True:
+            line = self._proc.stdout.readline()
+            if not line:
+                return None
+            if line in (b"\r\n", b"\n"):
+                break
+            low = line.decode("ascii", errors="replace").strip().lower()
+            if low.startswith("content-length:"):
+                content_length = int(low.split(":", 1)[1].strip())
+        if content_length is None:
+            return None
+        body = self._read_exact(content_length)
+        if body is None:
+            return None
+        return json.loads(body.decode("utf-8"))
+
+    def _read_loop(self) -> None:
+        try:
+            while not self._closed:
+                msg = self._read_message()
+                if msg is None:
+                    break
+                if "id" in msg and "method" in msg:
+                    # Server-to-client request (e.g. workspace/configuration, registerCapability).
+                    reply: Any = [] if msg["method"] == "workspace/configuration" else None
+                    try:
+                        self._send({"jsonrpc": "2.0", "id": msg["id"], "result": reply})
+                    except OSError:
+                        break
+                    continue
+                if "id" in msg:
+                    req_id = msg["id"]
+                    with self._pending_lock:
+                        slot = self._pending.pop(req_id, None)
+                    if slot is not None:
+                        ev, box = slot
+                        box["msg"] = msg
+                        ev.set()
+        finally:
+            self._closed = True
+            with self._pending_lock:
+                for ev, box in self._pending.values():
+                    box["error"] = f"LSP server {self._cmd[0]} closed connection"
+                    ev.set()
+                self._pending.clear()
+
+    def request(self, method: str, params: Any, timeout: float = REQUEST_TIMEOUT_S) -> Any:
+        ev = threading.Event()
+        box: dict[str, Any] = {}
+        with self._pending_lock:
+            req_id = self._next_id
+            self._next_id += 1
+            self._pending[req_id] = (ev, box)
+        self._send({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params})
+        if not ev.wait(timeout):
+            with self._pending_lock:
+                self._pending.pop(req_id, None)
+            raise TimeoutError(f"LSP request {method} timed out after {timeout:.0f}s")
+        if "error" in box:
+            raise RuntimeError(box["error"])
+        msg = box["msg"]
+        if "error" in msg and msg["error"] is not None:
+            err = msg["error"]
+            raise RuntimeError(f"LSP {method} error: {err.get('message', err)}")
+        return msg.get("result")
+
+    def notify(self, method: str, params: Any) -> None:
+        self._send({"jsonrpc": "2.0", "method": method, "params": params})
+
+    def _initialize(self) -> None:
+        root_uri = path_to_uri(self.root)
+        self.request(
+            "initialize",
+            {
+                "processId": os.getpid(),
+                "rootPath": str(self.root),
+                "rootUri": root_uri,
+                "workspaceFolders": [{"uri": root_uri, "name": self.root.name}],
+                "capabilities": {
+                    "textDocument": {
+                        "definition": {"linkSupport": True},
+                        "references": {},
+                        "hover": {"contentFormat": ["markdown", "plaintext"]},
+                        "documentSymbol": {"hierarchicalDocumentSymbolSupport": True},
+                        "synchronization": {"didSave": True},
+                    },
+                    "workspace": {"symbol": {}, "workspaceFolders": True},
+                },
+            },
+        )
+        self.notify("initialized", {})
+
+    def sync_file(self, path: Path) -> str:
+        resolved = path.resolve()
+        if not resolved.is_file():
+            raise FileNotFoundError(f"File not found: {path}")
+        uri = path_to_uri(resolved)
+        mtime = resolved.stat().st_mtime_ns
+        prev = self._opened.get(uri)
+        if prev is None:
+            text = resolved.read_text(encoding="utf-8", errors="replace")
+            self.notify(
+                "textDocument/didOpen",
+                {
+                    "textDocument": {
+                        "uri": uri,
+                        "languageId": lsp_language_id(resolved, self.lang),
+                        "version": 1,
+                        "text": text,
+                    }
+                },
+            )
+            self._opened[uri] = (mtime, 1)
+        elif prev[0] != mtime:
+            version = prev[1] + 1
+            text = resolved.read_text(encoding="utf-8", errors="replace")
+            self.notify(
+                "textDocument/didChange",
+                {
+                    "textDocument": {"uri": uri, "version": version},
+                    "contentChanges": [{"text": text}],
+                },
+            )
+            self._opened[uri] = (mtime, version)
+        return uri
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self.request("shutdown", None, timeout=2.0)
+            self.notify("exit", None)
+        except Exception:
+            pass
+        try:
+            self._proc.terminate()
+            self._proc.wait(timeout=2.0)
+        except Exception:
+            try:
+                self._proc.kill()
+            except Exception:
+                pass
+
+
+class LspPool:
+    """The warm servers of this process, one per (language, workspace root)."""
+
+    def __init__(self, base_root: Path, default_lang: str,
+                 idle_s: float | None = None, max_servers: int | None = None):
+        self.base_root = base_root.resolve()
+        self.default_lang = default_lang
+        self.idle_s = env_number("FOUNDRY_LSP_IDLE_S", DEFAULT_IDLE_S, 0) if idle_s is None else idle_s
+        self.max_servers = (int(env_number("FOUNDRY_LSP_MAX_SERVERS", DEFAULT_MAX_SERVERS, 1))
+                            if max_servers is None else max_servers)
+        # A tool call holds this lock from start to end, so the reaper never stops a server in use.
+        self.lock = threading.RLock()
+        self._clients: dict[tuple[str, Path], LspClient] = {}
+        self._stop = threading.Event()
+        self._reaper: threading.Thread | None = None
+
+    def resolve_file(self, raw_path: str) -> Path:
+        p = Path(raw_path).expanduser()
+        if not p.is_absolute():
+            raise ValueError(
+                f"Pass an absolute path. '{raw_path}' is relative, and it does not say which "
+                "checkout or git worktree the file is in."
+            )
+        return p.resolve()
+
+    def client_for(self, file_path: Path) -> LspClient:
+        lang = language_for_file(file_path, self.default_lang)
+        root = find_workspace_root(file_path, lang, self.base_root)
+        key = (lang, root)
+        with self.lock:
+            client = self._clients.get(key)
+            if client is None or not client.alive():
+                self._make_room(key)
+                client = LspClient(lang, root)
+                self._clients[key] = client
+            client.last_used = time.monotonic()
+            return client
+
+    def _make_room(self, new_key: tuple[str, Path]) -> None:
+        for key in [k for k, c in self._clients.items() if k == new_key or not c.alive()]:
+            self._clients.pop(key).close()
+        while len(self._clients) >= self.max_servers:
+            oldest = min(self._clients, key=lambda k: self._clients[k].last_used)
+            self._clients.pop(oldest).close()
+
+    def reap_idle(self) -> int:
+        with self.lock:
+            # With no idle stop, a pass still stops a dead server and the server of a removed worktree.
+            cutoff = time.monotonic() - self.idle_s if self.idle_s > 0 else float("-inf")
+            stale = [k for k, c in self._clients.items()
+                     if c.last_used < cutoff or not c.alive() or not c.root.is_dir()]
+            for key in stale:
+                self._clients.pop(key).close()
+            return len(stale)
+
+    def start_reaper(self) -> None:
+        if self._reaper is not None:
+            return
+        default = min(30.0, self.idle_s / 2) if self.idle_s > 0 else 30.0
+        interval = max(0.2, env_number("FOUNDRY_LSP_REAP_S", default, 0.2))
+
+        def loop() -> None:
+            while not self._stop.wait(interval):
+                self.reap_idle()
+
+        self._reaper = threading.Thread(target=loop, daemon=True)
+        self._reaper.start()
+
+    def close_all(self) -> None:
+        self._stop.set()
+        with self.lock:
+            for client in self._clients.values():
+                client.close()
+            self._clients.clear()
+
+
+def display_path(path: Path) -> str:
+    # Absolute, so that a result goes into the `file` argument of the next call as it is.
+    return str(path.resolve())
+
+
+def read_line_snippet(path: Path, zero_line: int) -> str:
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as f:
+            for idx, line in enumerate(f):
+                if idx == zero_line:
+                    return line.strip()
+    except OSError:
+        pass
+    return ""
+
+
+def format_locations(result: Any) -> str:
+    if not result:
+        return "No results."
+    items = result if isinstance(result, list) else [result]
+    lines = []
+    for item in items[:MAX_RESULTS]:
+        if "targetUri" in item:
+            uri = item["targetUri"]
+            rng = item.get("targetSelectionRange") or item.get("targetRange") or {}
+        else:
+            uri = item.get("uri", "")
+            rng = item.get("range") or {}
+        if not uri:
+            continue
+        p = uri_to_path(uri)
+        start = rng.get("start") or {}
+        ln = int(start.get("line", 0))
+        ch = int(start.get("character", 0))
+        snippet = read_line_snippet(p, ln)
+        loc = f"{display_path(p)}:{ln + 1}:{ch + 1}"
+        lines.append(f"{loc}  {snippet}" if snippet else loc)
+    if len(items) > MAX_RESULTS:
+        lines.append(f"... ({len(items) - MAX_RESULTS} more omitted; total {len(items)})")
+    return "\n".join(lines) if lines else "No results."
+
+
+def format_hover(result: Any) -> str:
+    if not result or not result.get("contents"):
+        return "No hover information."
+    contents = result["contents"]
+    if isinstance(contents, str):
+        return contents.strip() or "No hover information."
+    if isinstance(contents, dict):
+        return str(contents.get("value", "")).strip() or "No hover information."
+    if isinstance(contents, list):
+        parts = []
+        for c in contents:
+            if isinstance(c, str):
+                parts.append(c.strip())
+            elif isinstance(c, dict):
+                parts.append(str(c.get("value", "")).strip())
+        return "\n\n".join(p for p in parts if p) or "No hover information."
+    return str(contents)
+
+
+def format_doc_symbols(result: Any, indent: int = 0) -> list[str]:
+    if not result:
+        return []
+    out: list[str] = []
+    for sym in result:
+        kind = SYMBOL_KINDS.get(sym.get("kind"), "Symbol")
+        name = sym.get("name", "")
+        if "range" in sym:
+            s = sym["range"]["start"]["line"] + 1
+            e = sym["range"]["end"]["line"] + 1
+            span = f"L{s}" if s == e else f"L{s}-L{e}"
+        else:
+            loc = sym.get("location") or {}
+            rng = loc.get("range") or {}
+            s = (rng.get("start") or {}).get("line", 0) + 1
+            span = f"L{s}"
+        detail = f" ({sym['detail']})" if sym.get("detail") else ""
+        out.append(f"{'  ' * indent}{kind} {name}{detail}  {span}")
+        if sym.get("children"):
+            out.extend(format_doc_symbols(sym["children"], indent + 1))
+    return out
+
+
+def format_workspace_symbols(result: Any) -> str:
+    if not result:
+        return "No symbols found."
+    lines = []
+    for sym in result[:MAX_RESULTS]:
+        kind = SYMBOL_KINDS.get(sym.get("kind"), "Symbol")
+        name = sym.get("name", "")
+        loc = sym.get("location") or {}
+        uri = loc.get("uri", "")
+        ln = ((loc.get("range") or {}).get("start") or {}).get("line", 0) + 1
+        rel = display_path(uri_to_path(uri)) if uri else ""
+        container = f" [{sym['containerName']}]" if sym.get("containerName") else ""
+        lines.append(f"{kind} {name}{container}  {rel}:{ln}")
+    if len(result) > MAX_RESULTS:
+        lines.append(f"... ({len(result) - MAX_RESULTS} more omitted; total {len(result)})")
+    return "\n".join(lines)
+
+
+TOOLS = [
+    {
+        "name": "lsp_definition",
+        "description": "Find the definition location of the symbol at a 1-indexed file:line:character.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "file": {"type": "string", "description": "Absolute path to the source file. A relative path is refused, because it does not say which checkout or git worktree the file is in."},
+                "line": {"type": "integer", "description": "1-indexed line number."},
+                "character": {"type": "integer", "description": "1-indexed column number."},
+            },
+            "required": ["file", "line", "character"],
+        },
+    },
+    {
+        "name": "lsp_references",
+        "description": "Find all references to the symbol at a 1-indexed file:line:character.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "file": {"type": "string", "description": "Absolute path to the source file. A relative path is refused, because it does not say which checkout or git worktree the file is in."},
+                "line": {"type": "integer", "description": "1-indexed line number."},
+                "character": {"type": "integer", "description": "1-indexed column number."},
+                "include_declaration": {"type": "boolean", "description": "Include the declaration itself (default false)."},
+            },
+            "required": ["file", "line", "character"],
+        },
+    },
+    {
+        "name": "lsp_hover",
+        "description": "Get type signature and documentation for the symbol at a 1-indexed file:line:character.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "file": {"type": "string", "description": "Absolute path to the source file. A relative path is refused, because it does not say which checkout or git worktree the file is in."},
+                "line": {"type": "integer", "description": "1-indexed line number."},
+                "character": {"type": "integer", "description": "1-indexed column number."},
+            },
+            "required": ["file", "line", "character"],
+        },
+    },
+    {
+        "name": "lsp_document_symbols",
+        "description": "List all symbols (types, functions, methods, fields) defined in a file with line ranges.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "file": {"type": "string", "description": "Absolute path to the source file. A relative path is refused, because it does not say which checkout or git worktree the file is in."},
+            },
+            "required": ["file"],
+        },
+    },
+    {
+        "name": "lsp_workspace_symbols",
+        "description": "Search symbols by name across the workspace (the Go module or TypeScript project) that holds `file`.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Symbol name or substring to search for."},
+                "file": {"type": "string", "description": "Absolute path to any source file inside the target module or project. It selects the checkout or git worktree to search."},
+            },
+            "required": ["query", "file"],
+        },
+    },
+]
+
+
+def call_tool(pool: LspPool, name: str, args: dict[str, Any]) -> str:
+    if name in ("lsp_definition", "lsp_references", "lsp_hover"):
+        path = pool.resolve_file(args["file"])
+        client = pool.client_for(path)
+        uri = client.sync_file(path)
+        pos = {"line": max(0, int(args["line"]) - 1), "character": max(0, int(args["character"]) - 1)}
+        if name == "lsp_definition":
+            res = client.request("textDocument/definition", {"textDocument": {"uri": uri}, "position": pos})
+            return format_locations(res)
+        if name == "lsp_references":
+            res = client.request(
+                "textDocument/references",
+                {
+                    "textDocument": {"uri": uri},
+                    "position": pos,
+                    "context": {"includeDeclaration": bool(args.get("include_declaration", False))},
+                },
+            )
+            return format_locations(res)
+        res = client.request("textDocument/hover", {"textDocument": {"uri": uri}, "position": pos})
+        return format_hover(res)
+
+    if name == "lsp_document_symbols":
+        path = pool.resolve_file(args["file"])
+        client = pool.client_for(path)
+        uri = client.sync_file(path)
+        res = client.request("textDocument/documentSymbol", {"textDocument": {"uri": uri}})
+        lines = format_doc_symbols(res)
+        return "\n".join(lines[:MAX_RESULTS]) if lines else "No symbols found."
+
+    if name == "lsp_workspace_symbols":
+        file_arg = (args.get("file") or "").strip()
+        if not file_arg:
+            raise ValueError(
+                "Pass `file`: the absolute path to a source file inside the module or project to search. "
+                "It selects the checkout or git worktree."
+            )
+        path = pool.resolve_file(file_arg)
+        client = pool.client_for(path)
+        client.sync_file(path)
+        res = client.request("workspace/symbol", {"query": str(args.get("query", ""))})
+        return format_workspace_symbols(res)
+
+    raise ValueError(f"Unknown tool: {name}")
+
+
+def send_mcp(msg: dict[str, Any]) -> None:
+    sys.stdout.write(json.dumps(msg, separators=(",", ":")) + "\n")
+    sys.stdout.flush()
+
+
+def read_mcp_message() -> dict[str, Any] | None:
+    while True:
+        line = sys.stdin.readline()
+        if not line:
+            return None
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if stripped.lower().startswith("content-length:"):
+            length = int(stripped.split(":", 1)[1].strip())
+            while True:
+                hdr = sys.stdin.readline()
+                if not hdr or hdr in ("\r\n", "\n"):
+                    break
+            body = sys.stdin.read(length)
+            return json.loads(body) if body else None
+        return json.loads(stripped)
+
+
+def serve(pool: LspPool) -> int:
+    pool.start_reaper()
+    try:
+        while True:
+            req = read_mcp_message()
+            if req is None:
+                return 0
+            method = req.get("method", "")
+            req_id = req.get("id")
+            if req_id is None:
+                continue  # notification
+            params = req.get("params") or {}
+            try:
+                if method == "initialize":
+                    proto = params.get("protocolVersion") or "2024-11-05"
+                    result: Any = {
+                        "protocolVersion": proto,
+                        "capabilities": {"tools": {}},
+                        "serverInfo": {"name": "foundry-lsp-mcp", "version": "1.1.0"},
+                        "instructions": INSTRUCTIONS,
+                    }
+                elif method == "ping":
+                    result = {}
+                elif method == "tools/list":
+                    result = {"tools": TOOLS}
+                elif method == "tools/call":
+                    tool_name = params.get("name", "")
+                    tool_args = params.get("arguments") or {}
+                    try:
+                        with pool.lock:
+                            text = call_tool(pool, tool_name, tool_args)
+                        result = {"content": [{"type": "text", "text": text}], "isError": False}
+                    except Exception as exc:
+                        result = {"content": [{"type": "text", "text": f"LSP error: {exc}"}], "isError": True}
+                else:
+                    send_mcp({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": {"code": -32601, "message": f"Method not found: {method}"},
+                    })
+                    continue
+                send_mcp({"jsonrpc": "2.0", "id": req_id, "result": result})
+            except Exception as exc:
+                send_mcp({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32603, "message": str(exc)},
+                })
+    finally:
+        pool.close_all()
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Stdlib MCP stdio shim for Go (gopls) and TypeScript LSP.")
+    ap.add_argument("--lang", choices=("auto", "go", "ts"), default="auto",
+                    help="Default language server when not inferred from file extension.")
+    ap.add_argument("--root", default="", help="Workspace root for a file that is in no checkout (default: current directory).")
+    args = ap.parse_args()
+    base_root = Path(args.root).resolve() if args.root else Path.cwd().resolve()
+    return serve(LspPool(base_root, args.lang))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

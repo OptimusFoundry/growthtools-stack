@@ -1,0 +1,26 @@
+{
+  "mcpServers": {
+    "playwright": {
+      "command": "npx",
+      "args": [
+        "@playwright/mcp@latest"
+      ]
+    },
+    "lsp-go": {
+      "command": "python3",
+      "args": [
+        "scripts/lsp-mcp",
+        "--lang",
+        "go"
+      ]
+    },
+    "lsp-ts": {
+      "command": "python3",
+      "args": [
+        "scripts/lsp-mcp",
+        "--lang",
+        "ts"
+      ]
+    }
+  }
+}

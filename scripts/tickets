@@ -12,19 +12,30 @@ the verb fails (exit 5) rather than guessing a key or a status from the working 
   tickets [--json] reorder KEY (--after KEY | --first)
   tickets [--json] cancel KEY
   tickets [--json] activate [PRODUCT]
-  tickets [--json] next [<scope>]
-  tickets [--json] show <KEY|ALIAS>
+  tickets [--json] next [<scope>] [--slice S] [--ignore-package-locks]
+  tickets [--json] [--no-cache] show (<KEY|ALIAS>... | --epic <EPIC_KEY>) [--history]
+                                      [--view summary|critic|builder|full] [--slice S]
+  tickets [--json] batch-patch --file PATH|- [--dry-run]
+  tickets [--json] blueprint <EPIC_KEY> [--version N --file PATH|-] [--acs-file PATH] [--slices-file PATH]
   tickets [--json] claim <KEY>
   tickets [--json] renew <KEY>
   tickets [--json] release <KEY>
   tickets [--json] handoff <KEY> "<note>"      (note "-" reads stdin)
+  tickets [--json] prove <EPIC_KEY> <AC_ID> "<proof>"
   tickets [--json] cost <KEY>|--held --agent-seconds N --input-tokens N --output-tokens N
                         --cache-read-tokens N --cache-write-tokens N --cost-usd X [--session-id S]
-  tickets [--json] template <type>
+  tickets [--json] template <type> [--shape S]
   tickets [--json] check [--key KEY] [--kind K] [--title T] ...
 
 Environment: AIJIRA_URL (default https://aijira.protoapp.xyz), AIJIRA_PRODUCT, AIJIRA_AGENT,
-CLAUDE_SESSION_URL (sent as X-Aijira-Session when it is an https:// URL).
+AIJIRA_AGENT_KEY (sent as X-Aijira-Agent-Key on agent calls; default: this Mac's serial number),
+CLAUDE_SESSION_URL (sent as X-Aijira-Session when it is an https:// URL), AIJIRA_CACHE_TTL.
+
+Product discovery (`GET /api/public/repos/...` and `/api/public/products`) is cached on disk for
+AIJIRA_CACHE_TTL seconds (default 60, 0 turns it off) under <git-common-dir>/harness-state/tickets-cache/
+(HARNESS_STATE_DIR/tickets-cache when set). `--no-cache` skips it for one call; `activate` clears it.
+Items and packages are never cached. A batch `show` prints every item it fetched, names each failed
+key on stderr, and exits with the first failure's code in request order.
 
 Exit codes:
   0  ok, warnings included
@@ -33,7 +44,7 @@ Exit codes:
   3  unknown key, product or repo (404)
   4  `show` or `claim` printed a package with unresolved rule IDs (advisory; the package is complete)
   5  Aijira unreachable; names the URL tried, nothing was written
-  6  refused: 403, or 400 AGENT_NAME_REQUIRED
+  6  refused: 401 AGENT_KEY_INVALID, 403, or 400 AGENT_NAME_REQUIRED
   7  conflict (409): CLAIM_HELD, NOT_READY, NOT_CLAIM_HOLDER, VERSION_CONFLICT, PRODUCT_NOT_MIGRATED, ...;
      message printed verbatim
   8  other server error (5xx, unparsable body)
@@ -45,52 +56,27 @@ Exit codes:
 # `python3` honest on any interpreter from 3.9 up.
 from __future__ import annotations
 
-import importlib.machinery
-import importlib.util
 import json
 import re
 import sys
 import urllib.parse
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-HERE = Path(__file__).resolve().parent
-
-
-def _load(name):
-    loader = importlib.machinery.SourceFileLoader(name, str(HERE / f"{name}.py"))
-    spec = importlib.util.spec_from_loader(name, loader)
-    module = importlib.util.module_from_spec(spec)
-    # dataclasses resolve field types through sys.modules[cls.__module__] at class creation.
-    sys.modules[name] = module
-    loader.exec_module(module)
-    return module
-
-
-corpus = _load("ticket_corpus")
-client = _load("aijira_client")
-
-DEFAULT_URL = client.DEFAULT_URL
-TIMEOUT_SECONDS = client.TIMEOUT_SECONDS
-AGENT_HEADER = client.AGENT_HEADER
-AGENT_NAME_MAX = client.AGENT_NAME_MAX
-USER_AGENT = client.USER_AGENT
-UsageError = client.UsageError
-ApiError = client.ApiError
-base_url = client.base_url
-git_output = client.git_output
-git_toplevel = client.git_toplevel
-agent_name = client.agent_name
-request = client.request
-error_for = client.error_for
-normalize_remote = client.normalize_remote
-discover_product = client.discover_product
+sys.path.insert(0, str(Path(__file__).resolve().parent / "lib"))
+import aijira_client  # noqa: E402
+import ticket_corpus as corpus  # noqa: E402
+from aijira_client import (  # noqa: E402
+    ApiError, UsageError, agent_name, clear_discovery_cache, discover_product, git_toplevel,
+    product_info, request,
+)
 
 NOTE_MAX = 4000
 RULES_DIVIDER = "--- rules ---"
 NO_VALUE = "—"
 
-USAGE = """usage: tickets [--json] <command> [args]
+USAGE = """usage: tickets [--json] [--no-cache] <command> [args]
 
   create <kind> "<title>" [--layer L] [--parent KEY] [--depends-on KEY,KEY] [--goal T]
          [--doc-path P] [--plan-path P] [--rules ID,ID] [--ac AC1,AC2] [--status backlog|ready]
@@ -102,24 +88,39 @@ USAGE = """usage: tickets [--json] <command> [args]
   reorder KEY (--after KEY | --first) [--version N]
   cancel KEY [--version N]
   activate [PRODUCT]             switch a content-free product to items
-  next [CODE|EPIC-KEY]           ready tickets in scope (default: the product code)
-  show KEY|ALIAS                 package, version and history (epics: detail, version, history)
+  next [CODE|EPIC-KEY] [--slice S] [--ignore-package-locks]
+                                 ready tickets in scope (default: the product code)
+  show (<KEY|ALIAS>... | --epic <EPIC_KEY>) [--history] [--view summary|critic|builder|full] [--slice S]
+                                 current package and version; --history adds earlier versions (epics: detail, version)
+                                 several keys: every item fetched is printed; each failure goes to stderr
+  batch-patch --file PATH|- [--dry-run]
+                                 atomically patch 1-100 items in one transaction (Aijira v3)
+  blueprint KEY [--version N --file PATH|-] [--acs-file PATH] [--slices-file PATH]
+                                 read or update an epic's versioned Blueprint (Aijira v3)
   claim KEY                      take the claim and print the dispatch package
   renew KEY                      extend your claim
   release KEY                    give the claim up
   handoff KEY "<note>"           leave a handoff note ("-" reads stdin, 1-4000 characters)
+  prove EPIC AC "<proof>"        set one blueprint AC's proven_by (e.g. AC3 "TestX PASS"); on a pre-v3
+                                 server, or an epic with no structured ACs, it leaves a handoff note
   cost KEY|--held --agent-seconds N --input-tokens N --output-tokens N --cache-read-tokens N
        --cache-write-tokens N --cost-usd X [--session-id S]
                                  report what a run cost; --held picks the ticket you hold
-  template <type>                print the body template for a kind
+  template <type> [--shape S]    print the body template for a kind (or card, blueprint, gate)
   check [--key KEY] [--kind K] [--title T] [--layer L] [--parent KEY] [--rules ID,ID]
         [--ac AC1,AC2] [--body-file PATH|-]   validate fields; exit 9 on an error"""
-NEXT_USAGE = "usage: tickets next [PARENT]"
-SHOW_USAGE = "usage: tickets show <KEY|ALIAS>"
+NEXT_USAGE = "usage: tickets next [PARENT] [--slice S] [--ignore-package-locks]"
+SHOW_USAGE = "usage: tickets show (<KEY|ALIAS>... | --epic <EPIC_KEY>) [--history] [--view summary|critic|builder|full] [--slice S]"
+BATCH_PATCH_USAGE = "usage: tickets batch-patch --file PATH|- [--dry-run]"
+BLUEPRINT_USAGE = "usage: tickets blueprint KEY [--version N (--file PATH|- | --json-file PATH|-)] [--acs-file PATH] [--slices-file PATH]"
+SHOW_VIEWS = ("summary", "critic", "builder", "full")
+CRITIC_SECTIONS = ("Goal", "Behavior", "Key tests", "Tests", "Acceptance", "Out of scope")
 CLAIM_USAGE = "usage: tickets claim <ID>"
 RENEW_USAGE = "usage: tickets renew <ID>"
 RELEASE_USAGE = "usage: tickets release <ID>"
 HANDOFF_USAGE = 'usage: tickets handoff <ID> "<note>"   (note "-" reads stdin)'
+PROVE_USAGE = 'usage: tickets prove <EPIC_KEY> <AC_ID> "<proof>"   (proof "-" reads stdin, 1-1000 characters)'
+PROOF_MAX = 1000
 COST_USAGE = (
     "usage: tickets cost <ID>|--held --agent-seconds N --input-tokens N --output-tokens N "
     "--cache-read-tokens N --cache-write-tokens N --cost-usd X [--session-id S]"
@@ -133,7 +134,100 @@ COST_INT_FLAGS = {
     "--cache-read-tokens": "cache_read_tokens",
     "--cache-write-tokens": "cache_write_tokens",
 }
-TEMPLATE_USAGE = "usage: tickets template <type>"
+TEMPLATE_USAGE = "usage: tickets template <type> [--shape S]"
+TEMPLATE_TYPES = ("initiative", "epic", "task", "feature", "bug", "chore", "spike", "gate", "card", "blueprint")
+
+FALLBACK_TEMPLATES = {
+    "card": """**Shape:** store
+
+## Goal
+One-sentence outcome this card delivers.
+
+## Package
+services/core/internal/<pkg>
+
+## Files
+- `services/core/internal/<pkg>/file.go` (new)
+- `services/core/internal/<pkg>/file_test.go` (new)
+
+## Mirrors
+`services/core/internal/<pkg>/existing.go#Symbol`, `services/core/internal/<pkg>/existing_test.go#TestSymbol`
+
+## Behavior
+1. FunctionName: WHEN <condition>, return <result>.
+
+## Key tests
+| name | setup | helpers | call | expect |
+|---|---|---|---|---|
+| TestFunctionName_happy | minimal | SetupTestStore | FunctionName(...) | ok |
+
+## Acceptance
+| AC | outcome | proven by |
+|---|---|---|
+| AC1 | Observable outcome | TestFunctionName_happy |
+""",
+    "card:contract": """**Shape:** contract
+
+## Goal
+Additive compiling contract (schema/migration, shared Go types, TS API types, or MSW stubs) for the slice.
+
+## Package
+contracts/<domain>
+
+## Files
+- `contracts/<domain>/types.go` (new)
+
+## Behavior
+1. Define additive exported types and error codes matching the Epic Blueprint.
+
+## Key tests
+| name | setup | helpers | call | expect |
+|---|---|---|---|---|
+| TestContractRoundTrip | none | none | JSON marshal/unmarshal | matches Blueprint |
+
+## Acceptance
+| AC | outcome | proven by |
+|---|---|---|
+| AC1 | Contract types compile and match Blueprint | TestContractRoundTrip |
+""",
+    "blueprint": """# <Feature> — Epic Blueprint
+
+**Epic:** <KEY>   **PRD:** docs/prds/<slug>.md   **Scope:** full-stack
+
+## Acceptance checks
+- AC1 (S1): <observable outcome>
+
+## Decisions
+- <architectural decision and rationale>
+
+## Cross-service boundaries
+1. **Error code and HTTP/RPC status mapping:** <values>
+2. **Timeout and retry budget:** <values>
+3. **Max payload and stream limits:** <values>
+4. **Auth, trace, and test-environment propagation:** <values>
+5. **Graceful shutdown order and drain budget:** <values>
+
+## Slices
+| Slice | Goal | Deploy order | Status | Gates |
+|---|---|---:|---|---|
+| S1 | <goal> | 1 | active | — |
+
+## Shared contract
+### Entities
+### Endpoints
+### Errors
+### Exemplars
+""",
+    "gate": """## Goal
+Describe the human or infrastructure prerequisite that must complete before dependent tickets run.
+
+## Acceptance
+- [ ] Concrete verification step confirming the prerequisite is live.
+
+## Out of scope
+Automated code changes.
+""",
+}
 
 
 class LocalInvariantError(Exception):
@@ -152,10 +246,50 @@ def emit_json(value):
     print(json.dumps(value, indent=2, ensure_ascii=False))
 
 
-def parse_show_args(argv):
-    if len(argv) != 1 or argv[0].startswith("-"):
+def prepare_show(argv):
+    refs = []
+    history = False
+    epic = None
+    view = None
+    slice_name = None
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg == "--history":
+            if history:
+                raise UsageError(SHOW_USAGE)
+            history = True
+            i += 1
+        elif arg == "--epic":
+            if epic is not None or i + 1 >= len(argv):
+                raise UsageError(SHOW_USAGE)
+            epic = item_key(argv[i + 1])
+            i += 2
+        elif arg == "--view":
+            if view is not None or i + 1 >= len(argv):
+                raise UsageError(SHOW_USAGE)
+            cand = argv[i + 1].strip().lower()
+            if cand not in SHOW_VIEWS:
+                raise UsageError(f"--view {cand!r} is not one of {' '.join(SHOW_VIEWS)}\n{SHOW_USAGE}")
+            view = cand
+            i += 2
+        elif arg == "--slice":
+            if slice_name is not None or i + 1 >= len(argv) or not argv[i + 1].strip():
+                raise UsageError(SHOW_USAGE)
+            slice_name = argv[i + 1].strip()
+            i += 2
+        elif arg.startswith("-"):
+            raise UsageError(SHOW_USAGE)
+        else:
+            refs.append(arg)
+            i += 1
+    if epic is not None:
+        if refs:
+            raise UsageError(SHOW_USAGE)
+        return Prepared([], data={"history": history, "epic": epic, "view": view, "slice": slice_name})
+    if not refs:
         raise UsageError(SHOW_USAGE)
-    return argv[0].strip().upper()
+    return Prepared(refs, data={"history": history, "epic": None, "view": view, "slice": slice_name})
 
 
 def ticket_arg(argv, usage):
@@ -249,10 +383,9 @@ def parse_cost_args(argv):
     return ticket, values
 
 
-ITEM_KINDS = ("initiative", "epic", "task", "feature", "bug", "chore", "spike")
-TICKET_KINDS = ("task", "feature", "bug", "chore", "spike")
-CREATE_STATUSES = ("backlog", "ready")
-MOVE_STATUSES = ("backlog", "ready", "in_progress", "in_review", "done", "canceled")
+ITEM_KINDS = ("initiative", "epic", "task", "feature", "bug", "chore", "spike", "gate")
+CREATE_STATUSES = ("backlog", "ready", "open")
+MOVE_STATUSES = ("backlog", "ready", "in_progress", "in_review", "done", "canceled", "open")
 SCOPE_CODE_RE = re.compile(r"^[A-Z]{2,5}$")
 HISTORY_DIVIDER = "--- history ---"
 
@@ -353,8 +486,7 @@ def read_body(path):
 
 def resolve_rule_ids(value):
     ids = plain_list(value)
-    registry = corpus.load_rule_registry(git_toplevel())
-    _, unknown = corpus.resolve_rules(ids, registry)
+    _, unknown = corpus.resolve_rules(ids, corpus.load_rule_registry())
     if unknown:
         raise RulesUnknown(unknown)
     return ids
@@ -364,7 +496,9 @@ def item_fields(opts):
     """The CreateItem / PATCH fields shared by create, edit and check, from parsed flags."""
     fields = {}
     for flag, name in (("--title", "title"), ("--goal", "goal"), ("--doc-path", "doc_path"),
-                       ("--plan-path", "plan_path"), ("--layer", "layer")):
+                       ("--plan-path", "plan_path"), ("--layer", "layer"), ("--shape", "shape"),
+                       ("--slice", "slice"), ("--contract-sha", "contract_sha"),
+                       ("--gate-owner", "gate_owner")):
         if flag in opts:
             fields[name] = opts[flag]
     if "--parent" in opts:
@@ -373,6 +507,20 @@ def item_fields(opts):
         fields["rules"] = resolve_rule_ids(opts["--rules"])
     if "--ac" in opts:
         fields["ac_refs"] = plain_list(opts["--ac"])
+    if "--packages" in opts:
+        fields["packages"] = plain_list(opts["--packages"])
+    if "--extra-files" in opts:
+        fields["extra_files"] = plain_list(opts["--extra-files"])
+    if "--mirrors" in opts:
+        fields["mirrors"] = plain_list(opts["--mirrors"])
+    if "--contract-version" in opts:
+        try:
+            cv = int(opts["--contract-version"])
+        except (TypeError, ValueError):
+            raise UsageError(f"--contract-version {opts['--contract-version']!r} is not a whole number") from None
+        if cv < 0:
+            raise UsageError("--contract-version must be >= 0")
+        fields["contract_version"] = cv
     if "--body-file" in opts:
         fields["body"] = read_body(opts["--body-file"])
     return fields
@@ -410,7 +558,8 @@ def finish_write(response, as_json):
 
 def prepare_create(argv):
     valued = ("--layer", "--parent", "--depends-on", "--goal", "--doc-path", "--plan-path", "--rules", "--ac",
-              "--status", "--after", "--body-file")
+              "--status", "--after", "--body-file", "--shape", "--slice", "--packages", "--extra-files",
+              "--mirrors", "--contract-sha", "--contract-version", "--gate-owner")
     positional, opts = parse_flags(argv, valued, (), CREATE_USAGE)
     if len(positional) != 2:
         raise UsageError(f'give a kind and one quoted title\n{CREATE_USAGE}')
@@ -433,8 +582,8 @@ def prepare_create(argv):
     return Prepared(argv, body)
 
 
-def items_create(prepared, info, as_json):
-    _, response = request("POST", agent_path(info["product"], "/items"), prepared.data, agent=True)
+def items_create(prepared, as_json):
+    _, response = request("POST", agent_path(product_info()["product"], "/items"), prepared.data, agent=True)
     item = written_item(response)
     if as_json:
         emit_json(response)
@@ -447,7 +596,8 @@ def items_create(prepared, info, as_json):
 
 def prepare_edit(argv):
     valued = ("--version", "--title", "--body-file", "--goal", "--doc-path", "--plan-path", "--layer", "--rules",
-              "--ac", "--parent")
+              "--ac", "--parent", "--shape", "--slice", "--packages", "--extra-files", "--mirrors",
+              "--contract-sha", "--contract-version", "--gate-owner")
     positional, opts = parse_flags(argv, valued, ("--no-parent",), EDIT_USAGE)
     if len(positional) != 1:
         raise UsageError(EDIT_USAGE)
@@ -465,7 +615,7 @@ def prepare_edit(argv):
     return Prepared(argv, (key, dict(fields, version=version)))
 
 
-def items_edit(prepared, info, as_json):
+def items_edit(prepared, as_json):
     key, body = prepared.data
     _, response = request("PATCH", items_path(key), body, agent=True)
     return finish_write(response, as_json)
@@ -485,10 +635,41 @@ def prepare_move(argv):
     return Prepared(argv, (key, dict(optional_version(opts, MOVE_USAGE), status=status)))
 
 
-def items_move(prepared, info, as_json):
+def items_move(prepared, as_json):
     key, body = prepared.data
-    _, response = request("POST", items_path(key, "/move"), body, agent=True)
+    try:
+        _, response = request("POST", items_path(key, "/move"), body, agent=True)
+    except ApiError as err:
+        if err.api_code != "NOT_CLAIM_HOLDER":
+            raise
+        detail = refused_move_detail(key)
+        if body["status"] == "in_review" and detail.get("status") == "done":
+            # The Ticket: trailer reached main first, so Aijira closed the item and ended the claim.
+            if as_json:
+                emit_json({"item": detail})
+            say(f"{key} v{detail.get('version')} (already done; nothing to move)")
+            return 0
+        raise ApiError(err.code, err.message + not_holder_hint(key, detail), err.api_code, err.details) from err
     return finish_write(response, as_json)
+
+
+def refused_move_detail(key):
+    try:
+        _, detail = request("GET", f"/api/public/items/{urllib.parse.quote(key)}")
+    except ApiError:
+        return {}
+    return detail if isinstance(detail, dict) else {}
+
+
+def not_holder_hint(key, detail):
+    claim = detail.get("claim")
+    holder = claim.get("agent_name") if isinstance(claim, dict) else None
+    if holder:
+        return f"\n{key} is claimed by {holder}; you send X-Aijira-Agent {agent_name()}"
+    if detail.get("status"):
+        return (f"\n{key} is {detail['status']} with no live claim; run `scripts/tickets claim {key}` first "
+                "(a claim refused as blocked was never taken)")
+    return ""
 
 
 def prepare_link(argv):
@@ -499,7 +680,7 @@ def prepare_link(argv):
     return Prepared(argv, (key, dict(optional_version(opts, LINK_USAGE), key=dep)))
 
 
-def items_link(prepared, info, as_json):
+def items_link(prepared, as_json):
     key, body = prepared.data
     _, response = request("POST", items_path(key, "/dependencies"), body, agent=True)
     return finish_write(response, as_json)
@@ -512,7 +693,7 @@ def prepare_unlink(argv):
     return Prepared(argv, (item_key(positional[0]), item_key(positional[1])))
 
 
-def items_unlink(prepared, info, as_json):
+def items_unlink(prepared, as_json):
     key, dep = prepared.data
     _, response = request("DELETE", items_path(key, f"/dependencies/{urllib.parse.quote(dep)}"), agent=True)
     return finish_write(response, as_json)
@@ -526,7 +707,7 @@ def prepare_reorder(argv):
     return Prepared(argv, (item_key(positional[0]), dict(optional_version(opts, REORDER_USAGE), after=after)))
 
 
-def items_reorder(prepared, info, as_json):
+def items_reorder(prepared, as_json):
     key, body = prepared.data
     _, response = request("POST", items_path(key, "/reorder"), body, agent=True)
     return finish_write(response, as_json)
@@ -539,7 +720,7 @@ def prepare_cancel(argv):
     return Prepared(argv, (item_key(positional[0]), optional_version(opts, CANCEL_USAGE)))
 
 
-def items_cancel(prepared, info, as_json):
+def items_cancel(prepared, as_json):
     key, body = prepared.data
     _, response = request("POST", items_path(key, "/cancel"), body, agent=True)
     return finish_write(response, as_json)
@@ -554,7 +735,11 @@ def prepare_activate(argv):
 
 def cmd_activate(prepared, as_json):
     product = prepared.data or discover_product()
-    _, response = request("POST", agent_path(product, "/activate"), agent=True)
+    try:
+        _, response = request("POST", agent_path(product, "/activate"), agent=True)
+    finally:
+        # Activation can change the product's registration; drop the discovery cache either way.
+        clear_discovery_cache()
     if not isinstance(response, dict):
         raise ApiError(8, "activate response is not an object")
     if as_json:
@@ -563,13 +748,35 @@ def cmd_activate(prepared, as_json):
     return 0
 
 
-def items_next(prepared, info, as_json):
-    raw = prepared.argv[0].strip().upper() if prepared.argv else info["code"]
-    if not raw:
-        raise ApiError(8, f"product {info['product']} has no code; name the scope")
+def items_next(prepared, as_json):
+    opts = prepared.data if isinstance(prepared.data, dict) else {}
+    scope_arg = opts.get("scope")
+    slice_name = opts.get("slice")
+    ignore_locks = bool(opts.get("ignore_package_locks"))
+    if scope_arg:
+        raw = scope_arg.strip().upper()
+    else:
+        info = product_info()
+        raw = info["code"]
+        if not raw:
+            raise ApiError(8, f"product {info['product']} has no code; name the scope")
     if not (SCOPE_CODE_RE.match(raw) or corpus.ITEM_KEY_RE.match(raw)):
         raise UsageError(f"scope {raw!r} is neither a product code nor an epic key\n{NEXT_USAGE}")
-    _, items = request("GET", "/api/agent/next?" + urllib.parse.urlencode({"scope": raw}), agent=True)
+    params = {"scope": raw}
+    if slice_name:
+        params["slice"] = slice_name
+    if ignore_locks:
+        params["ignore_package_locks"] = "true"
+    try:
+        _, items = request("GET", "/api/agent/next?" + urllib.parse.urlencode(params), agent=True)
+    except ApiError as exc:
+        if (slice_name or ignore_locks) and exc.code == 1:
+            # Pre-v3 server rejected v3 query filters; fall back to scope-only query + client-side slice filter.
+            _, items = request("GET", "/api/agent/next?" + urllib.parse.urlencode({"scope": raw}), agent=True)
+            if isinstance(items, list) and slice_name:
+                items = [it for it in items if isinstance(it, dict) and (it.get("slice") or "") == slice_name]
+        else:
+            raise
     if not isinstance(items, list):
         raise ApiError(8, "next response is not a list")
     if as_json:
@@ -581,7 +788,8 @@ def items_next(prepared, info, as_json):
         kind = item.get("kind") or NO_VALUE
         layer = item.get("layer") or NO_VALUE
         agent = item.get("agent") or NO_VALUE
-        print(f"{item.get('key')}  {kind}  {layer} -> {agent}  {item.get('title', '')}")
+        sl = f" [{item['slice']}]" if item.get("slice") else ""
+        print(f"{item.get('key')}  {kind}  {layer} -> {agent}{sl}  {item.get('title', '')}")
     return 0
 
 
@@ -615,44 +823,61 @@ def history_block(item):
 
 
 def item_rules(item):
-    registry = corpus.load_rule_registry(git_toplevel())
-    found, unknown = corpus.resolve_rules(list(item.get("rules") or []), registry)
-    block = corpus.render_rules_block(found, unknown, corpus.executor_namespaces(item.get("agent"), git_toplevel()))
+    # Rules resolve against the worktree this script lives in, as plan-lint and plan-assemble do,
+    # not against whatever repo the caller's shell happens to be in.
+    found, unknown = corpus.resolve_rules(list(item.get("rules") or []), corpus.load_rule_registry())
+    block = corpus.render_rules_block(found, unknown, corpus.executor_namespaces(item.get("agent")))
     return block, unknown
 
 
-def print_item_package(markdown, item, as_json, extra=None, history=True):
+def version_line(item):
+    return f"version: {item.get('version')}"
+
+
+def format_item_package(markdown, item, extra=None, history=False):
     item = item if isinstance(item, dict) else {}
     block, unknown = item_rules(item)
+    shape = {"markdown": markdown, "item": item, "rules_markdown": block, "unknown_rules": list(unknown)}
+    shape.update(extra or {})
+    # History holds earlier bodies; a reader who takes the oldest Acceptance builds the wrong thing.
+    text = "\n".join([
+        markdown.rstrip("\n"),
+        "",
+        history_block(item) if history else version_line(item),
+        "",
+        RULES_DIVIDER,
+        block,
+    ])
+    return shape, text, list(unknown)
+
+
+def print_item_package(markdown, item, as_json, extra=None, history=False):
+    shape, text, unknown = format_item_package(markdown, item, extra=extra, history=history)
     if as_json:
-        shape = {"markdown": markdown, "item": item, "rules_markdown": block, "unknown_rules": list(unknown)}
-        shape.update(extra or {})
         emit_json(shape)
     else:
-        print(markdown.rstrip("\n"))
-        print()
-        if history:
-            print(history_block(item))
-            print()
-        print(RULES_DIVIDER)
-        print(block)
+        print(text)
     return 4 if unknown else 0
 
 
-def print_container(detail, as_json):
-    """An epic or initiative has no dispatch package; show what the detail holds."""
-    if as_json:
-        emit_json({"item": detail})
-        return 0
-    print(f"# {detail.get('key')} — {detail.get('title', '')}")
+def format_container(detail, history=False):
+    """An epic or initiative has no dispatch package; format what the detail holds."""
+    lines = [f"# {detail.get('key')} — {detail.get('title', '')}"]
     if detail.get("goal"):
-        print()
-        print(f"Goal: {detail['goal']}")
+        lines.extend(["", f"Goal: {detail['goal']}"])
     if (detail.get("body") or "").strip():
-        print()
-        print(str(detail["body"]).rstrip("\n"))
-    print()
-    print(history_block(detail))
+        lines.extend(["", str(detail["body"]).rstrip("\n")])
+    lines.extend(["", history_block(detail) if history else version_line(detail)])
+    return {"item": detail}, "\n".join(lines), []
+
+
+def print_container(detail, as_json, history=False):
+    """An epic or initiative has no dispatch package; show what the detail holds."""
+    shape, text, _ = format_container(detail, history=history)
+    if as_json:
+        emit_json(shape)
+        return 0
+    print(text)
     return 0
 
 
@@ -671,20 +896,364 @@ def resolve_alias(ref, info):
     return str(matches[0].get("key"))
 
 
-def items_show(prepared, info, as_json):
-    ref = prepared.argv[0].strip()
-    upper = ref.upper()
+def _project_item_v2(detail, view):
+    """Project a full v2 ItemDetail into a v3-compatible summary/critic/builder dict locally."""
+    if view == "full" or not isinstance(detail, dict):
+        return detail
+    deps = []
+    for d in detail.get("blocked_by") or detail.get("depends_on") or []:
+        k = d.get("key") if isinstance(d, dict) else (str(d) if d else None)
+        if k and k not in deps:
+            deps.append(k)
+    parsed = corpus.parse_card(detail.get("body") or "")
+    pkgs = list(detail.get("packages") or [])
+    if not pkgs:
+        for line in parsed["sections"].get("Package", "").splitlines():
+            v = re.sub(r"^[-*]\s+", "", line.strip()).strip("`").rstrip("/")
+            if v and v not in pkgs:
+                pkgs.append(v)
+    shape = detail.get("shape") or parsed.get("shape") or ""
+    base = {
+        "key": detail.get("key"),
+        "kind": detail.get("kind"),
+        "title": detail.get("title", ""),
+        "status": detail.get("status"),
+        "parent": (detail.get("parent_ref") or {}).get("key") or detail.get("parent"),
+        "slice": detail.get("slice") or "",
+        "layer": detail.get("layer") or "",
+        "shape": shape,
+        "packages": pkgs,
+        "depends_on": deps,
+        "ac_refs": list(detail.get("ac_refs") or []),
+        "version": detail.get("version"),
+        "stale_contract": bool(detail.get("stale_contract", False)),
+    }
+    if view == "summary":
+        return base
+    extra_files = list(detail.get("extra_files") or [])
+    mirrors = list(detail.get("mirrors") or [])
+    if not mirrors and parsed["sections"].get("Mirrors"):
+        mirrors = [spec for spec, _p, _s in corpus.mirror_specs(parsed["sections"]["Mirrors"])]
+    sections = []
+    for sec_name in CRITIC_SECTIONS:
+        if sec_name in parsed["sections"]:
+            sections.append({"name": sec_name, "body": parsed["sections"][sec_name]})
+    base.update({
+        "extra_files": extra_files,
+        "mirrors": mirrors,
+        "contract_sha": detail.get("contract_sha") or "",
+        "rules": list(detail.get("rules") or []),
+        "sections": sections,
+    })
+    if view == "critic":
+        return base
+    # builder: strip legacy Mirror code section from body if present
+    parts = [p for p in corpus.split_body_sections(detail.get("body") or "") if (p[0] or "").lower() != "mirror code"]
+    base["body"] = corpus.join_body_sections(parts)
+    if "handoffs" in detail:
+        base["handoffs"] = detail["handoffs"]
+    if "subtasks" in detail:
+        base["subtasks"] = detail["subtasks"]
+    return base
+
+
+def format_projected_item(item, view):
+    """Format a v3 summary or critic item as compact human-readable text."""
+    key = item.get("key", "?")
+    title = item.get("title", "")
+    status = item.get("status") or NO_VALUE
+    sl = item.get("slice") or NO_VALUE
+    layer = item.get("layer") or NO_VALUE
+    shape = item.get("shape") or NO_VALUE
+    pkgs = ", ".join(item.get("packages") or []) or NO_VALUE
+    raw_deps = item.get("depends_on") if item.get("depends_on") is not None else item.get("blocked_by")
+    deps_list = [d.get("key") if isinstance(d, dict) else str(d) for d in (raw_deps or []) if d]
+    deps = ", ".join(deps_list) or "none"
+    acs = ", ".join(item.get("ac_refs") or []) or "none"
+    ver = item.get("version")
+    stale = " [STALE_CONTRACT]" if item.get("stale_contract") else ""
+    lines = [
+        f"# {key} — {title}{stale}",
+        f"status: {status} | slice: {sl} | layer: {layer} | shape: {shape} | version: {ver}",
+        f"packages: {pkgs} | deps: {deps} | ac_refs: {acs}",
+    ]
+    if view == "summary":
+        return item, "\n".join(lines), []
+    extra = ", ".join(item.get("extra_files") or [])
+    mirrors = ", ".join(item.get("mirrors") or [])
+    rules = ", ".join(item.get("rules") or [])
+    if extra:
+        lines.append(f"extra_files: {extra}")
+    if mirrors:
+        lines.append(f"mirrors: {mirrors}")
+    if rules:
+        lines.append(f"rules: {rules}")
+    raw_sections = item.get("sections")
+    sections = {}
+    if isinstance(raw_sections, list):
+        for entry in raw_sections:
+            if isinstance(entry, dict) and entry.get("name"):
+                sections[str(entry["name"])] = str(entry.get("body") or "")
+    elif isinstance(raw_sections, dict):
+        sections = {str(k): str(v) for k, v in raw_sections.items()}
+    if not sections and item.get("body"):
+        parsed = corpus.parse_card(item["body"])
+        sections = {k: v for k, v in parsed["sections"].items() if k in CRITIC_SECTIONS}
+    by_lower = {k.lower(): (k, v) for k, v in sections.items()}
+    for sec_name in CRITIC_SECTIONS:
+        hit = by_lower.get(sec_name.lower())
+        if hit and hit[1].strip():
+            lines.extend(["", f"## {hit[0]}", hit[1].strip()])
+    return item, "\n".join(lines), []
+
+
+def _resolve_ref_key(ref, info):
+    ref_clean = ref.strip()
+    upper = ref_clean.upper()
     match = corpus.ITEM_KEY_RE.match(upper)
-    key = upper if match and (not info["code"] or match.group(1) == info["code"]) else resolve_alias(ref, info)
-    _, detail = request("GET", f"/api/public/items/{urllib.parse.quote(key)}")
+    return upper if match and (not info["code"] or match.group(1) == info["code"]) else resolve_alias(ref_clean, info)
+
+
+def _fetch_show_item(ref, info, view=None):
+    key = _resolve_ref_key(ref, info)
+    q = f"?view={urllib.parse.quote(view)}" if view and view != "full" else ""
+    fallback_projected = False
+    try:
+        _, detail = request("GET", f"/api/public/items/{urllib.parse.quote(key)}{q}")
+    except ApiError as exc:
+        if q and exc.code == 1:
+            _, detail = request("GET", f"/api/public/items/{urllib.parse.quote(key)}")
+            fallback_projected = True
+        else:
+            raise
     if not isinstance(detail, dict):
         raise ApiError(8, "item response is not an object")
-    if detail.get("kind") not in TICKET_KINDS:
-        return print_container(detail, as_json)
-    _, package = request("GET", items_path(key, "/package"), agent=True)
+    if view in ("summary", "critic"):
+        projected = _project_item_v2(detail, view) if fallback_projected else detail
+        return key, projected, None
+    if detail.get("kind") not in corpus.TICKET_KINDS:
+        return key, detail, None
+    pkg_q = f"?view={urllib.parse.quote(view)}" if view == "builder" else ""
+    try:
+        _, package = request("GET", items_path(key, f"/package{pkg_q}"), agent=True)
+    except ApiError as exc:
+        if pkg_q and exc.code == 1:
+            _, package = request("GET", items_path(key, "/package"), agent=True)
+        else:
+            raise
     if not isinstance(package, dict) or "markdown" not in package:
         raise ApiError(8, "package response has no markdown")
-    return print_item_package(str(package["markdown"]), detail, as_json)
+    if view == "builder" and fallback_projected:
+        detail = _project_item_v2(detail, "builder")
+    return key, detail, package
+
+
+def _fetch_epic_view(epic, view, slice_name, info):
+    """Fetch epic children in one v3 call, falling back to v2 epic + parallel GET."""
+    params = {"view": view or "full"}
+    if slice_name:
+        params["slice"] = slice_name
+    try:
+        _, resp = request(
+            "GET",
+            f"/api/public/items/{urllib.parse.quote(epic)}/children?" + urllib.parse.urlencode(params),
+        )
+        raw_items = resp.get("items") if isinstance(resp, dict) else resp
+        if isinstance(raw_items, list):
+            return [it for it in raw_items if isinstance(it, dict)]
+    except ApiError as exc:
+        if exc.code not in (1, 3):
+            raise
+    # v2 fallback
+    _, detail = request("GET", f"/api/public/items/{urllib.parse.quote(epic)}")
+    if not isinstance(detail, dict):
+        raise ApiError(8, "item response is not an object")
+    keys = [c["key"] for c in detail.get("children") or [] if isinstance(c, dict) and c.get("key")]
+    if not keys:
+        return []
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        details = list(pool.map(lambda k: request("GET", f"/api/public/items/{urllib.parse.quote(k)}")[1], keys))
+    items = [_project_item_v2(d, view or "full") for d in details if isinstance(d, dict)]
+    if slice_name:
+        items = [it for it in items if (it.get("slice") or "") == slice_name]
+    return items
+
+
+def _fetch_batch_view(refs, view, info):
+    """Fetch multiple items via v3 `POST /api/public/items/batch-get`, falling back to parallel GET."""
+    resolved = []
+    for r in refs:
+        resolved.append(_resolve_ref_key(r, info))
+    try:
+        _, resp = request(
+            "POST",
+            "/api/public/items/batch-get",
+            {"keys": resolved, "view": view},
+        )
+        if isinstance(resp, dict) and isinstance(resp.get("items"), list):
+            return resp["items"], [str(m) for m in (resp.get("missing") or [])]
+    except ApiError as exc:
+        if exc.code not in (1, 3):
+            raise
+    # v2 fallback
+    found, missing = [], []
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        outcomes = list(pool.map(lambda k: _fetch_show_or_error(k, info, view=view), resolved))
+    for k, out in zip(resolved, outcomes):
+        if isinstance(out, BaseException):
+            missing.append(k)
+        else:
+            found.append(out[1])
+    return found, missing
+
+
+def items_show(prepared, as_json):
+    info = product_info()
+    opts = prepared.data if isinstance(prepared.data, dict) else {"history": bool(prepared.data), "epic": None}
+    history = bool(opts.get("history"))
+    epic = opts.get("epic")
+    view = opts.get("view")
+    slice_name = opts.get("slice")
+
+    # v3 single-call projection path for --epic with --view or --slice
+    if epic is not None and (view in ("summary", "critic", "builder") or slice_name):
+        effective_view = view or "full"
+        items = _fetch_epic_view(epic, effective_view, slice_name, info)
+        if not items:
+            if as_json:
+                emit_json([])
+            else:
+                print(f"no tickets in {epic}")
+            return 0
+        if effective_view in ("summary", "critic"):
+            if as_json:
+                emit_json(items)
+                return 0
+            for idx, it in enumerate(items):
+                if idx:
+                    print()
+                _s, text, _u = format_projected_item(it, effective_view)
+                print(f"=== {it.get('key', '?')} ===")
+                print(text)
+            return 0
+        # builder or full (with --slice): render full body/package rather than truncating to critic sections
+        shapes, any_unknown = [], False
+        for idx, it in enumerate(items):
+            key = str(it.get("key") or "?")
+            if it.get("kind") not in corpus.TICKET_KINDS:
+                shape, text, unknown = format_container(it, history=history)
+            else:
+                md = f"# {key} — {it.get('title', '')}\n\n{str(it.get('body') or '').strip()}".strip()
+                shape, text, unknown = format_item_package(md, it, history=history)
+            if unknown:
+                any_unknown = True
+            if as_json:
+                shapes.append(shape)
+            else:
+                if idx:
+                    print()
+                print(f"=== {key} ===")
+                print(text)
+        if as_json:
+            emit_json(shapes)
+        return 4 if any_unknown else 0
+
+    # v3 batch-get path for multi-key --view summary|critic
+    if epic is None and len(prepared.argv) > 1 and view in ("summary", "critic"):
+        items, missing = _fetch_batch_view(prepared.argv, view, info)
+        for m in missing:
+            print(f"tickets show: {m}: not found", file=sys.stderr)
+        if as_json:
+            emit_json(items)
+        else:
+            for idx, it in enumerate(items):
+                if idx:
+                    print()
+                _s, text, _u = format_projected_item(it, view)
+                print(f"=== {it.get('key', '?')} ===")
+                print(text)
+        return 3 if missing else 0
+
+    if epic is not None:
+        _, detail = request("GET", f"/api/public/items/{urllib.parse.quote(epic)}")
+        if not isinstance(detail, dict):
+            raise ApiError(8, "item response is not an object")
+        refs = [c["key"] for c in detail.get("children") or [] if isinstance(c, dict) and c.get("key")]
+        if not refs:
+            if as_json:
+                emit_json([])
+            else:
+                print(f"no tickets in {epic}")
+            return 0
+    else:
+        refs = prepared.argv
+
+    if epic is None and len(refs) == 1:
+        _key, detail, package = _fetch_show_item(refs[0], info, view=view)
+        if view in ("summary", "critic"):
+            shape, text, _u = format_projected_item(detail, view)
+            if as_json:
+                emit_json(shape)
+            else:
+                print(text)
+            return 0
+        if package is None:
+            return print_container(detail, as_json, history)
+        return print_item_package(str(package["markdown"]), detail, as_json, history=history)
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        fetched = list(pool.map(lambda r: _fetch_show_or_error(r, info, view=view), refs))
+
+    shapes = []
+    any_unknown = False
+    first_failure = None
+    printed = 0
+    for ref, outcome in zip(refs, fetched):
+        if isinstance(outcome, BaseException):
+            code, lines = show_error_lines(outcome)
+            print(f"tickets show: {ref.strip()}: {lines[0]}", file=sys.stderr)
+            for line in lines[1:]:
+                print(line, file=sys.stderr)
+            if first_failure is None:
+                first_failure = code
+            continue
+        key, detail, package = outcome
+        if view in ("summary", "critic"):
+            shape, text, unknown = format_projected_item(detail, view)
+        elif package is None:
+            shape, text, unknown = format_container(detail, history=history)
+        else:
+            shape, text, unknown = format_item_package(str(package["markdown"]), detail, history=history)
+        if unknown:
+            any_unknown = True
+        if as_json:
+            shapes.append(shape)
+        else:
+            if printed:
+                print()
+            print(f"=== {key} ===")
+            print(text)
+        printed += 1
+    if as_json:
+        emit_json(shapes)
+    if first_failure is not None:
+        return first_failure
+    return 4 if any_unknown else 0
+
+
+def _fetch_show_or_error(ref, info, view=None):
+    """One batch fetch: (key, detail, package), or the exception that stopped it."""
+    try:
+        return _fetch_show_item(ref, info, view=view)
+    except (ApiError, UsageError) as exc:
+        return exc
+
+
+def show_error_lines(exc):
+    """(exit code, message lines) for one failed batch fetch, as `main` would report it."""
+    if isinstance(exc, ApiError):
+        return api_error_lines(exc)
+    return 1, str(exc).splitlines() or [""]
 
 
 def items_claim_call(verb, prepared):
@@ -693,20 +1262,21 @@ def items_claim_call(verb, prepared):
     return key, response
 
 
-def items_claim(prepared, info, as_json):
+def items_claim(prepared, as_json):
+    product = product_info()["product"]
     key, response = items_claim_call("claim", prepared)
     claim, expires = claim_expiry(response)
-    record_claim(info["product"], key, expires)
+    record_claim(product, key, expires)
     package = response.get("package")
     if not isinstance(package, dict) or "markdown" not in package:
         raise ApiError(8, "claim response has no package markdown")
     item = package.get("item") if isinstance(package.get("item"), dict) else {}
-    code = print_item_package(str(package["markdown"]), item, as_json, {"claim": claim}, history="history" in item)
+    code = print_item_package(str(package["markdown"]), item, as_json, {"claim": claim})
     say(f"claimed until {expires}")
     return code
 
 
-def items_renew(prepared, info, as_json):
+def items_renew(prepared, as_json):
     _, response = items_claim_call("renew", prepared)
     claim, expires = claim_expiry(response)
     if as_json:
@@ -715,7 +1285,7 @@ def items_renew(prepared, info, as_json):
     return 0
 
 
-def items_release(prepared, info, as_json):
+def items_release(prepared, as_json):
     items_claim_call("release", prepared)
     if as_json:
         emit_json({"released": True})
@@ -733,11 +1303,59 @@ def prepare_handoff(argv):
     return Prepared([argv[0], note], note)
 
 
-def items_handoff(prepared, info, as_json):
+def items_handoff(prepared, as_json):
     key = item_key(prepared.argv[0])
     _, created = request("POST", items_path(key, "/handoffs"), {"note": prepared.data}, agent=True)
     if as_json:
         emit_json(created)
+    return 0
+
+
+def prepare_prove(argv):
+    if len(argv) != 3 or any(a.startswith("-") and a != "-" for a in argv[:2]) or not argv[1].strip():
+        raise UsageError(PROVE_USAGE)
+    proof = (sys.stdin.read() if argv[2] == "-" else argv[2]).strip()
+    if not proof:
+        raise UsageError(f"the proof is empty\n{PROVE_USAGE}")
+    if len(proof) > PROOF_MAX:
+        raise UsageError(f"the proof is {len(proof)} characters; the limit is {PROOF_MAX}")
+    return Prepared([argv[0], argv[1].strip(), proof], proof)
+
+
+def items_prove(prepared, as_json):
+    """Set `proven_by` on one AC of the epic blueprint, with the blueprint's current version. Falls back
+    to a handoff note when the server has no blueprint endpoint or the epic has no structured ACs."""
+    key = item_key(prepared.argv[0])
+    ac_id, proof = prepared.argv[1], prepared.data
+    _, detail = request("GET", f"/api/public/items/{urllib.parse.quote(key)}")
+    if not isinstance(detail, dict):
+        raise ApiError(8, "item response is not an object")
+    acs = detail.get("acs") if isinstance(detail.get("acs"), list) else []
+    match = [ac for ac in acs if isinstance(ac, dict) and str(ac.get("id", "")).strip().lower() == ac_id.lower()]
+    if acs and not match:
+        known = ", ".join(str(ac.get("id")) for ac in acs if isinstance(ac, dict)) or "none"
+        raise UsageError(f"{key} has no AC {ac_id!r}; its ACs are: {known}")
+    if match:
+        match[0]["proven_by"] = proof
+        payload = {"acs": acs, "blueprint_version": detail.get("blueprint_version", 0)}
+        if isinstance(detail.get("slices"), list):
+            payload["slices"] = detail["slices"]
+        try:
+            _, response = request("PATCH", items_path(key, "/blueprint"), payload, agent=True)
+        except ApiError as exc:
+            if exc.code != 3:
+                raise
+        else:
+            if as_json:
+                emit_json(response)
+            else:
+                say(f"{key} {ac_id}: proven_by set")
+            return 0
+    _, created = request("POST", items_path(key, "/handoffs"), {"note": f"AC proof {ac_id}: {proof}"}, agent=True)
+    if as_json:
+        emit_json(created)
+    else:
+        say(f"{key} {ac_id}: no structured AC on this server; proof left as a handoff note")
     return 0
 
 
@@ -761,12 +1379,12 @@ def items_held(product):
     return candidates[0] if candidates else None
 
 
-def items_cost(prepared, info, as_json):
+def items_cost(prepared, as_json):
     ticket, body = parse_cost_args(prepared.argv)
     if ticket:
         key = item_key(ticket)
     else:
-        key = items_held(info["product"])
+        key = items_held(product_info()["product"])
         if not key:
             say("no held or recently claimed ticket; cost not reported")
             return 0
@@ -777,20 +1395,184 @@ def items_cost(prepared, info, as_json):
     return 0
 
 
-def prepare_template(argv):
-    if len(argv) != 1 or argv[0].startswith("-"):
-        raise UsageError(TEMPLATE_USAGE)
-    kind = argv[0].strip().lower()
-    if kind not in ITEM_KINDS:
-        raise UsageError(f"type {kind!r} is not one of {' '.join(ITEM_KINDS)}")
-    return Prepared(argv, kind)
+def prepare_batch_patch(argv):
+    positional, opts = parse_flags(argv, ("--file",), ("--dry-run",), BATCH_PATCH_USAGE)
+    if positional or "--file" not in opts:
+        raise UsageError(BATCH_PATCH_USAGE)
+    raw = read_body(opts["--file"])
+    try:
+        parsed = json.loads(raw)
+    except ValueError as exc:
+        raise UsageError(f"invalid JSON in {opts['--file']}: {exc}") from None
+    patches = parsed.get("patches") if isinstance(parsed, dict) else parsed
+    if not isinstance(patches, list) or not patches:
+        raise UsageError("batch-patch JSON must contain a non-empty `patches` list")
+    return Prepared(argv, {"patches": patches, "dry_run": "--dry-run" in opts})
 
 
-def items_template(prepared, info, as_json):
-    kind = prepared.data
-    _, markdown = request("GET", f"/api/public/templates/{urllib.parse.quote(kind)}?format=body", text=True)
+def items_batch_patch(prepared, as_json):
+    product = product_info()["product"]
+    payload = {"patches": prepared.data["patches"]}
+    suffix = "/items/batch-patch?dry_run=true" if prepared.data["dry_run"] else "/items/batch-patch"
+    try:
+        _, response = request("POST", agent_path(product, suffix), payload, agent=True)
+    except ApiError as exc:
+        if exc.code == 3:
+            raise ApiError(
+                3,
+                "Aijira server does not support POST /items/batch-patch (Aijira v3 required); "
+                "use `scripts/tickets edit` per key instead",
+                exc.api_code,
+                exc.details,
+            ) from exc
+        raise
     if as_json:
-        emit_json({"type": kind, "markdown": markdown})
+        emit_json(response)
+    else:
+        items = (response or {}).get("items") if isinstance(response, dict) else []
+        prefix = "[dry-run] " if prepared.data["dry_run"] else ""
+        for entry in items or []:
+            if isinstance(entry, dict):
+                say(f"{prefix}{entry.get('key')} v{entry.get('version')}")
+                for w in entry.get("warnings") or []:
+                    if isinstance(w, dict):
+                        say(f"  {violation_line(w)}")
+    return 0
+
+
+def prepare_blueprint(argv):
+    valued = ("--version", "--file", "--json-file", "--acs-file", "--slices-file")
+    positional, opts = parse_flags(argv, valued, (), BLUEPRINT_USAGE)
+    if len(positional) != 1:
+        raise UsageError(BLUEPRINT_USAGE)
+    key = item_key(positional[0])
+    writing = any(k in opts for k in ("--file", "--json-file", "--acs-file", "--slices-file", "--version"))
+    if not writing:
+        return Prepared(argv, {"key": key, "write": False})
+    if "--file" in opts and "--json-file" in opts:
+        raise UsageError(f"give --file or --json-file, not both\n{BLUEPRINT_USAGE}")
+    payload = {}
+    if "--json-file" in opts:
+        try:
+            data = json.loads(read_body(opts["--json-file"]))
+        except ValueError as exc:
+            raise UsageError(f"invalid JSON in {opts['--json-file']}: {exc}") from None
+        if not isinstance(data, dict):
+            raise UsageError("--json-file must contain a JSON object")
+        payload.update(data)
+    if "--file" in opts:
+        payload["blueprint"] = read_body(opts["--file"])
+    if "--acs-file" in opts:
+        try:
+            payload["acs"] = json.loads(read_body(opts["--acs-file"]))
+        except ValueError as exc:
+            raise UsageError(f"invalid JSON in {opts['--acs-file']}: {exc}") from None
+    if "--slices-file" in opts:
+        try:
+            payload["slices"] = json.loads(read_body(opts["--slices-file"]))
+        except ValueError as exc:
+            raise UsageError(f"invalid JSON in {opts['--slices-file']}: {exc}") from None
+    if "--version" in opts:
+        try:
+            ver = int(opts["--version"])
+        except (TypeError, ValueError):
+            raise UsageError(f"--version {opts['--version']!r} is not a whole number\n{BLUEPRINT_USAGE}") from None
+        if ver < 0:
+            raise UsageError(f"--version must be >= 0\n{BLUEPRINT_USAGE}")
+        payload["blueprint_version"] = ver
+    elif "blueprint_version" not in payload:
+        raise UsageError(f"--version is required when updating a blueprint\n{BLUEPRINT_USAGE}")
+    return Prepared(argv, {"key": key, "write": True, "payload": payload})
+
+
+def items_blueprint(prepared, as_json):
+    key = prepared.data["key"]
+    if not prepared.data["write"]:
+        _, detail = request("GET", f"/api/public/items/{urllib.parse.quote(key)}")
+        if not isinstance(detail, dict):
+            raise ApiError(8, "item response is not an object")
+        out = {
+            "key": detail.get("key") or key,
+            "blueprint": detail.get("blueprint") or "",
+            "blueprint_version": detail.get("blueprint_version", 0),
+            "blueprint_updated_at": detail.get("blueprint_updated_at"),
+            "acs": detail.get("acs") or [],
+            "slices": detail.get("slices") or [],
+        }
+        if as_json:
+            emit_json(out)
+        else:
+            print(f"# {out['key']} Blueprint (v{out['blueprint_version']})")
+            if out["blueprint"]:
+                print()
+                print(out["blueprint"].rstrip("\n"))
+            else:
+                print("(empty)")
+        return 0
+    payload = dict(prepared.data["payload"])
+    if "acs" not in payload or "slices" not in payload:
+        try:
+            _, existing = request("GET", f"/api/public/items/{urllib.parse.quote(key)}")
+        except ApiError:
+            existing = None
+        if isinstance(existing, dict):
+            if "acs" not in payload and isinstance(existing.get("acs"), list):
+                payload["acs"] = existing["acs"]
+            if "slices" not in payload and isinstance(existing.get("slices"), list):
+                payload["slices"] = existing["slices"]
+    try:
+        _, response = request("PATCH", items_path(key, "/blueprint"), payload, agent=True)
+    except ApiError as exc:
+        if exc.code == 3:
+            raise ApiError(
+                3,
+                "Aijira server does not support PATCH /items/:key/blueprint (Aijira v3 required)",
+                exc.api_code,
+                exc.details,
+            ) from exc
+        raise
+    if as_json:
+        emit_json(response)
+    else:
+        item = (response.get("item") if isinstance(response, dict) else None) or response or {}
+        bv = item.get("blueprint_version") if isinstance(item, dict) else None
+        say(f"{key} blueprint v{bv}")
+    return 0
+
+
+def prepare_template(argv):
+    positional, opts = parse_flags(argv, ("--shape",), (), TEMPLATE_USAGE)
+    if len(positional) != 1:
+        raise UsageError(TEMPLATE_USAGE)
+    kind = positional[0].strip().lower()
+    if kind not in TEMPLATE_TYPES:
+        raise UsageError(f"type {kind!r} is not one of {' '.join(TEMPLATE_TYPES)}")
+    shape = opts.get("--shape", "").strip().lower() or None
+    if shape and kind != "card":
+        raise UsageError(f"--shape is only valid with `template card`\n{TEMPLATE_USAGE}")
+    return Prepared(argv, (kind, shape))
+
+
+def items_template(prepared, as_json):
+    kind, shape = prepared.data
+    params = {"format": "body"}
+    if shape:
+        params["shape"] = shape
+    path = f"/api/public/templates/{urllib.parse.quote(kind)}?" + urllib.parse.urlencode(params)
+    try:
+        _, markdown = request("GET", path, text=True)
+    except ApiError as exc:
+        if kind in ("card", "blueprint", "gate") and exc.code in (1, 3):
+            # Pre-v3 Aijira server: fall back to built-in canonical Planning v2 template.
+            fallback_key = f"{kind}:{shape}" if shape and f"{kind}:{shape}" in FALLBACK_TEMPLATES else kind
+            markdown = FALLBACK_TEMPLATES[fallback_key]
+        else:
+            raise
+    if as_json:
+        out = {"type": kind, "markdown": markdown}
+        if shape:
+            out["shape"] = shape
+        emit_json(out)
     else:
         sys.stdout.write(markdown)
     return 0
@@ -798,14 +1580,7 @@ def items_template(prepared, info, as_json):
 
 def prepare_check(argv):
     if not any(a.startswith("--") for a in argv):
-        if len(argv) == 1:
-            try:
-                Path(argv[0]).read_text(encoding="utf-8")
-            except (OSError, UnicodeDecodeError) as exc:
-                raise LocalInvariantError(
-                    f"cannot read {argv[0]}: {getattr(exc, 'strerror', None) or exc}"
-                ) from exc
-        return Prepared(argv, None)
+        raise UsageError(f"check validates fields, not a file\n{ITEMS_CHECK_USAGE}")
     valued = ("--key", "--kind", "--title", "--layer", "--parent", "--rules", "--ac", "--body-file")
     positional, opts = parse_flags(argv, valued, (), ITEMS_CHECK_USAGE)
     if positional:
@@ -825,9 +1600,7 @@ def prepare_check(argv):
 VALIDATE_FROM_DETAIL = ("kind", "title", "body", "goal", "doc_path", "plan_path", "layer", "rules", "ac_refs", "parent")
 
 
-def items_check(prepared, info, as_json):
-    if prepared.data is None:
-        raise UsageError(f"check validates fields, not a file\n{ITEMS_CHECK_USAGE}")
+def items_check(prepared, as_json):
     key, fields = prepared.data
     body = {}
     if key:
@@ -837,7 +1610,7 @@ def items_check(prepared, info, as_json):
         body = {f: detail[f] for f in VALIDATE_FROM_DETAIL if detail.get(f) is not None}
         body["key"] = key
     body.update(fields)
-    _, result = request("POST", agent_path(info["product"], "/items/validate"), body, agent=True)
+    _, result = request("POST", agent_path(product_info()["product"], "/items/validate"), body, agent=True)
     if not isinstance(result, dict):
         raise ApiError(8, "validate response is not an object")
     found = [v for v in (result.get("violations") or []) + (result.get("warnings") or []) if isinstance(v, dict)]
@@ -862,9 +1635,17 @@ def argv_only(check):
 
 
 def prepare_next(argv):
-    if len(argv) > 1 or any(a.startswith("-") for a in argv):
+    positional, opts = parse_flags(argv, ("--slice",), ("--ignore-package-locks",), NEXT_USAGE)
+    if len(positional) > 1:
         raise UsageError(NEXT_USAGE)
-    return Prepared(argv)
+    return Prepared(
+        argv,
+        {
+            "scope": positional[0] if positional else None,
+            "slice": opts.get("--slice"),
+            "ignore_package_locks": "--ignore-package-locks" in opts,
+        },
+    )
 
 
 COMMANDS = {
@@ -877,10 +1658,13 @@ COMMANDS = {
     "cancel": items_cancel,
     "next": items_next,
     "show": items_show,
+    "batch-patch": items_batch_patch,
+    "blueprint": items_blueprint,
     "claim": items_claim,
     "renew": items_renew,
     "release": items_release,
     "handoff": items_handoff,
+    "prove": items_prove,
     "cost": items_cost,
     "template": items_template,
     "check": items_check,
@@ -889,11 +1673,14 @@ COMMANDS = {
 # Every verb validates its arguments here, before any request, so a usage error sends nothing.
 PREPARE = {
     "next": prepare_next,
-    "show": argv_only(parse_show_args),
+    "show": prepare_show,
+    "batch-patch": prepare_batch_patch,
+    "blueprint": prepare_blueprint,
     "claim": argv_only(lambda argv: ticket_arg(argv, CLAIM_USAGE)),
     "renew": argv_only(lambda argv: ticket_arg(argv, RENEW_USAGE)),
     "release": argv_only(lambda argv: ticket_arg(argv, RELEASE_USAGE)),
     "handoff": prepare_handoff,
+    "prove": prepare_prove,
     "cost": argv_only(parse_cost_args),
     "template": prepare_template,
     "check": prepare_check,
@@ -911,7 +1698,9 @@ PREPARE = {
 def dispatch(verb, prepared, as_json):
     if verb == "activate":
         return cmd_activate(prepared, as_json)
-    return COMMANDS[verb](prepared, client.product_info(), as_json)
+    # Only the verbs that need the product ask for it, so a key-addressed verb works without an
+    # origin remote or AIJIRA_PRODUCT.
+    return COMMANDS[verb](prepared, as_json)
 
 
 def api_error_lines(exc):
@@ -933,7 +1722,9 @@ def api_error_lines(exc):
 
 def main(argv):
     as_json = "--json" in argv
-    argv = [a for a in argv if a != "--json"]
+    no_cache = "--no-cache" in argv
+    argv = [a for a in argv if a not in ("--json", "--no-cache")]
+    aijira_client.USE_CACHE = not no_cache
     if argv and argv[0] in ("-h", "--help", "help"):
         print(USAGE)
         return 0

@@ -1,0 +1,206 @@
+#!/usr/bin/env python3
+"""Prove a slice's contracts compile, and show their blast radius, before other builders start.
+
+A supervisor runs this after the slice's contract cards (migrations, contracts/*, TS API types,
+MSW stubs) are built and before it dispatches any other builder.
+
+    scripts/contract-probe [--base REF] [--go-only | --web-only] [--all]
+
+Go: scripts/lib/affected.py picks the changed Go modules plus every module that imports a changed
+package (its closure crosses modules, so a contracts/ or platform/ change reaches its users). In
+each picked module the probe runs `go test -vet=off -exec true ./...`: go builds every package and
+its test binary, and `true` stands in for each binary, so no test runs. A service with a tests/
+dir gets a second pass over ./tests/... with -tags=integration, as scripts/gate builds them.
+`go test -c -o DIR ./...` is not used: it refuses two packages with the same name, such as two
+`handler` packages. Modules compile in parallel, 4 at a time. --all picks every Go module.
+
+Webapp: when a file under webapp/ changed (or with --all), the probe runs `npm run --silent
+typecheck` if webapp/package.json has a typecheck script, else `npx --no-install tsc --noEmit -p
+.` in webapp/ if webapp/tsconfig.json exists. Without webapp/node_modules it skips with a note.
+
+Output: one line per step, `ok <step>` or `FAIL <step>` and at most 60 of its error lines, then
+one verdict line: `contract-probe: PASS (<n> modules, webapp: yes|no|skipped)` or
+`contract-probe: FAIL <steps>`. webapp is `yes` when the type check ran, `no` when nothing under
+webapp/ changed, and `skipped` when it could not run or --go-only excluded it.
+
+Exit 0 pass, 1 a step failed to compile, 2 a usage or environment error (go or npm missing).
+
+Env CONTRACT_PROBE_GO, CONTRACT_PROBE_NPM and CONTRACT_PROBE_NPX replace the go, npm and npx
+commands (split like a shell line). Env CONTRACT_PROBE_AFFECTED names a JSON file that replaces
+affected.py: {"changed_files": [...], "affected_modules": [...], "notes": [...]} (selftests).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor
+
+ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "scripts", "lib"))
+import affected  # noqa: E402
+
+WORKERS = 4
+MAX_ERROR_LINES = 60
+STEP_TIMEOUT_S = 900
+WEBAPP = "webapp"
+# Lines worth showing from a failed compile: package headers, file:line errors, FAIL lines.
+ERROR_LINE = re.compile(r"^#\s|\.(go|tsx?|mts|cts):\d+|\(\d+,\d+\):|\berror\b|^FAIL\b|cannot |undefined", re.I)
+
+
+class EnvError(Exception):
+    """A tool the probe needs is missing."""
+
+
+def cmd(env_var: str, default: str) -> list[str]:
+    return shlex.split(os.environ.get(env_var) or default)
+
+
+def run(argv: list[str], cwd: str) -> tuple[int, str]:
+    try:
+        p = subprocess.run(argv, cwd=cwd, capture_output=True, text=True, timeout=STEP_TIMEOUT_S)
+    except FileNotFoundError:
+        raise EnvError(f"{argv[0]} is not installed or not on PATH")
+    except subprocess.TimeoutExpired:
+        return 1, f"timed out after {STEP_TIMEOUT_S}s: {' '.join(argv)}"
+    return p.returncode, (p.stderr or "") + "\n" + (p.stdout or "")  # go prints compile errors to stderr
+
+
+def error_lines(output: str) -> list[str]:
+    lines = [l.rstrip() for l in output.splitlines() if l.strip()]
+    picked = [l for l in lines if ERROR_LINE.search(l) and l.strip() != "FAIL"
+              and not l.startswith(("ok ", "ok\t", "?   ", "?\t"))] or lines[-MAX_ERROR_LINES:]
+    if len(picked) > MAX_ERROR_LINES:
+        rest = len(picked) - MAX_ERROR_LINES
+        picked = picked[:MAX_ERROR_LINES] + [f"... {rest} more line(s)"]
+    return picked
+
+
+def pick_modules(args) -> tuple[list[str], list[str], list[str]]:
+    """(changed files or None-as-unknown, Go modules to compile, notes)."""
+    fixture = os.environ.get("CONTRACT_PROBE_AFFECTED")
+    if fixture:
+        try:
+            with open(fixture, encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError) as exc:
+            raise EnvError(f"CONTRACT_PROBE_AFFECTED: cannot read {fixture}: {exc}")
+        files = data.get("changed_files", [])
+        mods = data.get("affected_modules", [])
+        notes = data.get("notes", [])
+    elif args.web_only:
+        _sha, files = affected.changed(ROOT, args.base)
+        mods, notes = [], []
+        if files is None:
+            notes = [f"git could not diff against {args.base or 'origin/main'}; treating webapp/ as changed"]
+    else:
+        res = affected.analyse(ROOT, args.base)
+        files, mods, notes = res.changed_files, res.affected_modules, list(res.notes)
+        if any(n.startswith("git could not diff") for n in notes):
+            files = None
+    if args.all:
+        mods = affected.find_modules(ROOT)
+    return files, sorted(set(mods)), notes
+
+
+def go_steps(modules: list[str]) -> list[tuple[str, str, list[str]]]:
+    go = cmd("CONTRACT_PROBE_GO", "go")
+    base = [*go, "test", "-vet=off", "-exec", "true"]
+    steps = []
+    for m in modules:
+        d = os.path.join(ROOT, m)
+        if not os.path.isfile(os.path.join(d, "go.mod")):
+            continue  # deleted module
+        steps.append((f"go:{m}", d, [*base, "./..."]))
+        if m.startswith(affected.SERVICES_DIR + "/") and m.count("/") == 1 and os.path.isdir(os.path.join(d, "tests")):
+            steps.append((f"go-integ:{m}", d, [*base, "-tags=integration", "./tests/..."]))
+    return steps
+
+
+def web_step() -> tuple[tuple[str, str, list[str]] | None, str]:
+    """(step, note): the type check to run, or None and why it is skipped."""
+    web = os.path.join(ROOT, WEBAPP)
+    try:
+        with open(os.path.join(web, "package.json"), encoding="utf-8") as f:
+            scripts = json.load(f).get("scripts") or {}
+    except (OSError, ValueError, AttributeError):
+        scripts = None
+    has_tsconfig = os.path.isfile(os.path.join(web, "tsconfig.json"))
+    if scripts is None and not has_tsconfig:
+        return None, "webapp/ has no package.json or tsconfig.json"
+    if not os.path.isdir(os.path.join(web, "node_modules")):
+        return None, "webapp/node_modules is missing; run npm install in webapp/"
+    if scripts and "typecheck" in scripts:
+        return ("webapp:typecheck", web, [*cmd("CONTRACT_PROBE_NPM", "npm"), "run", "--silent", "typecheck"]), ""
+    if has_tsconfig:
+        # npx finds local binaries from its cwd upward, and tsc lives in webapp/node_modules/.bin.
+        return ("webapp:tsc", web, [*cmd("CONTRACT_PROBE_NPX", "npx"), "--no-install", "tsc", "--noEmit", "-p", "."]), ""
+    return None, "webapp/ has no typecheck script and no tsconfig.json"
+
+
+def main(argv: list[str]) -> int:
+    ap = argparse.ArgumentParser(prog="contract-probe",
+                                 description="Compile the changed Go modules with their tests, and type-check webapp/.")
+    ap.add_argument("--base", help="diff against `git merge-base HEAD BASE` (default origin/main)")
+    only = ap.add_mutually_exclusive_group()
+    only.add_argument("--go-only", action="store_true", help="skip the webapp type check")
+    only.add_argument("--web-only", action="store_true", help="skip the Go compile")
+    ap.add_argument("--all", action="store_true", help="every Go module and webapp/, ignoring the changed set")
+    try:
+        args = ap.parse_args(argv)
+    except SystemExit as exc:
+        return 2 if exc.code else 0
+
+    try:
+        files, modules, notes = pick_modules(args)
+    except EnvError as exc:
+        print(f"contract-probe: {exc}", file=sys.stderr)
+        return 2
+    for note in notes:
+        print(f"note: {note}")
+
+    steps = [] if args.web_only else go_steps(modules)
+    webapp = "no"
+    if args.go_only:
+        webapp = "skipped"
+    elif args.all or files is None or any(f.startswith(WEBAPP + "/") for f in files):
+        step, why = web_step()
+        if step:
+            steps.append(step)
+        else:
+            webapp = "skipped"
+            print(f"note: webapp type check skipped: {why}")
+
+    try:
+        with ThreadPoolExecutor(max_workers=max(1, min(WORKERS, len(steps)))) as pool:
+            results = list(pool.map(lambda s: (s[0], *run(s[2], s[1])), steps))
+    except EnvError as exc:
+        print(f"contract-probe: {exc}", file=sys.stderr)
+        return 2
+
+    failed = []
+    for name, rc, out in results:
+        if rc == 0:
+            print(f"ok {name}")
+        else:
+            failed.append(name)
+            print(f"FAIL {name}")
+            for line in error_lines(out):
+                print(f"  {line}")
+        if name.startswith("webapp:") and rc == 0:
+            webapp = "yes"
+    if failed:
+        print(f"contract-probe: FAIL {' '.join(failed)}")
+        return 1
+    n = 0 if args.web_only else len({s[0].split(":", 1)[1] for s in steps if s[0].startswith("go")})
+    print(f"contract-probe: PASS ({n} modules, webapp: {webapp})")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -1,0 +1,114 @@
+#!/usr/bin/env python3
+"""Selftest for scripts/prewarm, with fake make, go and npm on PATH."""
+
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+SCRIPTS = os.path.dirname(HERE)
+
+FAKE = """#!/bin/sh
+echo "$(basename "$0") $* @ $(pwd)" >> "%(log)s"
+[ "$(basename "$0")" = "go" ] && [ -f fail-vet ] && { echo "vet: boom"; exit 1; }
+exit 0
+"""
+
+
+class PrewarmTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = os.path.realpath(tempfile.mkdtemp(prefix="prewarm-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.repo = os.path.join(self.tmp, "repo")
+        os.makedirs(os.path.join(self.repo, "scripts", "lib"))
+        shutil.copy(os.path.join(SCRIPTS, "prewarm"), os.path.join(self.repo, "scripts"))
+        for lib in ("affected.py", "gitutil.py", "services.py", "stubs.py"):
+            src = os.path.join(SCRIPTS, "lib", lib)
+            if os.path.exists(src):
+                shutil.copy(src, os.path.join(self.repo, "scripts", "lib"))
+        self.log = os.path.join(self.tmp, "calls.log")
+        self.bin = os.path.join(self.tmp, "bin")
+        os.makedirs(self.bin)
+        for name in ("make", "go", "npm"):
+            path = os.path.join(self.bin, name)
+            with open(path, "w") as f:
+                f.write(FAKE % {"log": self.log})
+            os.chmod(path, 0o755)
+
+    def touch(self, rel, text=""):
+        full = os.path.join(self.repo, rel)
+        os.makedirs(os.path.dirname(full), exist_ok=True)
+        with open(full, "w") as f:
+            f.write(text)
+
+    def run_prewarm(self, *args):
+        env = dict(os.environ, PATH=self.bin + os.pathsep + os.environ["PATH"])
+        return subprocess.run([sys.executable, os.path.join(self.repo, "scripts", "prewarm"), *args],
+                              cwd=self.repo, env=env, capture_output=True, text=True, timeout=60)
+
+    def calls(self):
+        try:
+            with open(self.log) as f:
+                return f.read()
+        except FileNotFoundError:
+            return ""
+
+    def test_warms_stack_go_tests_stubs_and_webapp(self):
+        self.touch("services/core/Makefile", "test-up:\n\tdocker compose up -d\n")
+        self.touch("services/core/go.mod", "module core\n")
+        self.touch("services/core/tests/x/x_test.go", "package x\n")
+        self.touch("services/core/tests/testenv/cmd/buildstubs/main.go", "package main\n")
+        self.touch("services/meter/Makefile", "test-up:\n\ttrue\n")
+        self.touch("services/meter/go.mod", "module meter\n")
+        self.touch("platform/go.mod", "module platform\n")
+        self.touch("webapp/package.json", "{}")
+        env_home = os.path.join(self.tmp, "cache")
+        os.environ["HARNESS_CACHE_DIR"] = env_home
+        self.addCleanup(os.environ.pop, "HARNESS_CACHE_DIR", None)
+        p = self.run_prewarm()
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        calls = self.calls()
+        core = os.path.join(self.repo, "services/core")
+        self.assertIn("make test-up @ " + core, calls)
+        self.assertIn("make test-up @ " + os.path.join(self.repo, "services/meter"), calls)
+        self.assertIn("go vet ./... @ " + core, calls)
+        self.assertIn("go vet ./... @ " + os.path.join(self.repo, "platform"), calls)
+        self.assertIn("go test -exec true -run ^$ -count 1 ./... @ " + core, calls)
+        self.assertIn("go test -exec true -run ^$ -count 1 -tags=integration ./tests/... @ " + core, calls)
+        self.assertNotIn("-tags=integration ./tests/... @ " + os.path.join(self.repo, "services/meter"), calls)
+        self.assertIn("go run ./tests/testenv/cmd/buildstubs", calls)
+        self.assertIn("npm ci", calls)
+
+    def test_makefile_without_test_up_is_skipped(self):
+        self.touch("services/core/Makefile", "build:\n\ttrue\n")
+        self.touch("services/core/go.mod", "module core\n")
+        p = self.run_prewarm()
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertNotIn("make", self.calls())
+
+    def test_no_stack_and_existing_node_modules_skip_those_steps(self):
+        self.touch("services/core/Makefile", "test-up:\n\ttrue\n")
+        self.touch("services/core/go.mod", "module core\n")
+        self.touch("webapp/package.json", "{}")
+        os.makedirs(os.path.join(self.repo, "webapp", "node_modules"))
+        p = self.run_prewarm("--no-stack")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertNotIn("make", self.calls())
+        self.assertNotIn("npm", self.calls())
+
+    def test_failed_step_exits_1_and_shows_its_output(self):
+        self.touch("services/core/go.mod", "module core\n")
+        self.touch("services/core/fail-vet")
+        p = self.run_prewarm()
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("FAIL  go", p.stdout)
+        self.assertIn("vet: boom", p.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=1)

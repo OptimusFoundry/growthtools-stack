@@ -1,28 +1,25 @@
 ---
 name: backend-kafka-rules
-description: Use when writing, editing, testing, or reviewing event-driven code in base-server — any producer under internal/<feature>/producer/, any worker under internal/<feature>/worker/ or internal/workers/, and the bootstrap wiring that starts a consumer. Covers the five Kafka conventions — partition-key choice, context enrichment before logging, log-and-continue worker errors, context.Canceled on shutdown, and the four-part wiring a new event-driven feature needs.
+description: Gives the five Kafka rules for event-driven code in the Go services under services/ and in platform/. They cover the partition key, context fields before a log call, worker errors, a stop through context cancel and the wiring of a new consumer. Use when a task writes, edits, tests or reviews event-driven code in a service under services/. This includes a producer under `internal/[feature]/producer/`, a worker under `internal/[feature]/worker/` and the bootstrap code that starts a consumer.
 ---
 
-# Kafka Producer & Worker Rules (base-server)
+# Kafka producer and worker rules (Go services)
 
-Five rules, one line each. Each carries a depth pointer — follow it when you need the rationale or
-the worked example, not before. The code lives in the doc; this file is the checklist.
+These rules apply to each Kafka producer, each worker and each consumer entry across `services/<svc>/` and `platform/`. Each rule is one line. The arrow at the end of a rule points to the doc section that holds the worked example. When you need the example or the full reason, read that section.
 
-- **K-1** Partition key: set `EventMessage.PartitionKey` to the entity UUID when one entity's events
-  must stay ordered; leave it unset to fall back to `AccountID`. Never both empty.
-  → `base-server/docs/KAFKA_SETUP.md#producer--worker-conventions`
-- **K-2** Enrich context with `event_type` (plus the relevant IDs) via `observability.WithFields`
-  before the first log call — producer and worker alike.
-  → `base-server/docs/KAFKA_SETUP.md#producer--worker-conventions`
-- **K-3** Worker errors: log and continue. A malformed message logs and returns `nil`; never crash
-  the consume loop on one bad event.
-  → `base-server/docs/KAFKA_SETUP.md#producer--worker-conventions`
-- **K-4** Check `errors.Is(err, context.Canceled)` when the worker stops via `ctx.Done()` — a clean
-  shutdown must not log as a failure.
-  → `base-server/docs/KAFKA_SETUP.md#producer--worker-conventions`
-- **K-5** New feature wiring = `events/events.go` + `producer/producer.go` + `worker/worker.go` (own
-  `FeatureProcessor` interface) + bootstrap init + start the consumer goroutine.
-  → `base-server/docs/KAFKA_SETUP.md#producer--worker-conventions`
+## Rules
 
-Cite the rule ID when you flag a violation — `K-1: per-job event published with no partition key` is
-reviewable; "ordering problem" is not.
+- **K-1** If the events of one entity must stay in order, set `EventMessage.PartitionKey` to the entity universally unique identifier (UUID). Otherwise, leave it unset, and the key falls back to `AccountID`. Do not leave both empty, because a message with no key can go to any partition and lose its order. `→ services/core/docs/KAFKA.md#producer-and-worker-conventions`
+- **K-2** Before the first log call, add `event_type` and the relevant IDs to the context with `observability.WithFields`. This rule applies to producers and workers. `→ services/core/docs/KAFKA.md#producer-and-worker-conventions`
+- **K-3** If a worker fails on one message, log the error and continue. For a malformed message, log it and return `nil`. Do not crash the consume loop on one bad event, because the loop then stops for all other events. `→ services/core/docs/KAFKA.md#producer-and-worker-conventions`
+- **K-4** If the worker stops through `ctx.Done()`, check `errors.Is(err, context.Canceled)`. Do not log a clean shutdown as a failure, because each deploy then reports a false error. `→ services/core/docs/KAFKA.md#producer-and-worker-conventions`
+- **K-5** To add a consumer, add the structs in `events/events.go`, an `EventProcessor` in the feature package, one `consumerSpec` entry in `bootstrap.go` and its test. Do not edit the server or `Cleanup`, because the `consumerSpec` entry is the only wiring that a consumer needs. `→ services/core/docs/KAFKA.md#adding-a-consumer`
+
+## Gotchas
+
+- The reader can return `context.Canceled` wrapped in another error. A plain `err == context.Canceled` check misses it, so use `errors.Is` as K-4 says.
+- A log call before the `observability.WithFields` call has no `event_type`. A log search for that event then misses the line.
+
+## Findings
+
+When you flag a violation, cite the rule ID, for example `K-1: per-job event published with no partition key`. A reviewer can check a finding that names a rule ID. A finding such as "ordering problem" names no rule, so a reviewer cannot check it.

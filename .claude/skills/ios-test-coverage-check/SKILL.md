@@ -1,48 +1,59 @@
 ---
 name: ios-test-coverage-check
-description: Use when adding, modifying, or reviewing any code in the native SwiftUI app (ios/AITravel/) — models, AppStore state, networking, design-system components, or screens. Enforces the four-layer testing pyramid so every logic change ships a functional test, every component/screen ships a render snapshot, every screen/flow ships an XCUITest across its MockProvider scenarios. Run as ios-supervisor's commit gate.
+description: Checks that a change to the native SwiftUI app in ios/AppTemplate/ ships the tests its layers need. A logic change needs a functional test, and a component or screen needs a render snapshot. A screen or flow needs an XCUITest across its MockProvider scenarios. Use when the task adds, changes or reviews iOS models, AppStore state, networking, design-system components or screens. ios-supervisor runs it as its commit gate. Not for how to write each test (use ios-testing-rules).
 ---
 
-# iOS Test Coverage Check
+# iOS test coverage check
 
-Before any `ios/` change is committed, confirm it carries the test coverage its layers require. This is
-the commit gate `ios-supervisor` runs; it is also a review checklist for any iOS change. The pyramid +
-tools are defined in `ios/docs/engineering/07-testing.md` (all four layers).
+Before you commit a change under `ios/`, confirm that it has the tests that its layers need. `ios-supervisor` runs this check as its commit gate, and any reviewer can use it as a checklist for an iOS change. The four test layers and their tools are in `ios/docs/engineering/07-testing.md`. The rules for writing each test are in the `ios-testing-rules` skill.
 
-> **"Green build ≠ done."** A compiling, "looks-right-in-the-preview" change is *necessary, not
-> sufficient*. The layer that can catch the failure mode must be green.
+A green build is not done. A change that compiles and looks right in the preview is necessary, but not enough. The test layer that can catch the failure must also pass.
 
-## The coverage rules
+## Coverage rules
 
-Map each change to the coverage it must ship **in the same change**:
+Each change ships its tests in the same change. A DTO (data transfer object) is the `Codable` type that crosses the wire.
 
-| Change touches… | Required test(s) | Layer / §07 |
+| The change touches | Required test | Layer and doc section |
 |---|---|---|
-| `Models/`, `Store/` commands, `Networking/` (codec, `APIRequest`, mapping) | **Functional** test (Swift Testing) asserting the behavior — and for a write command, **both** the happy path **and** the rollback path (`failureRate: 1.0`) | unit/integration · §4–5 |
-| A model ↔ DTO pair | **DTO round-trip** test (`dto.toDomain().toDTO() == dto`) | unit · §4.2 |
-| A new/changed `DesignSystem/Tokens/Primitive.swift` value | **Token-parity** test vs its `foundations.css` source | unit · §4.4 |
-| New/changed `DesignSystem/Components/` entry or a `Screens/` view | **Render snapshot** covering its key states (the *lock*) | render · §6 |
-| New/changed screen or navigable flow | **XCUITest** driving the real app across its `MockScenario`s (standard / empty / each error via `failureRate`) + a `performAccessibilityAudit()` | UI/E2E · §7 |
+| `Models/`, `Store/` commands, or `Networking/` (codec, `APIRequest`, mapping) | A functional test in Swift Testing that asserts the behavior. A write command needs a happy-path test and a rollback test (`failureRate: 1.0`). | Unit and integration, `07-testing.md` sections 4 and 5 |
+| A model and its DTO | A DTO round-trip test: `dto.toDomain().toDTO() == dto` | Unit, `07-testing.md` section 4.2 |
+| A new or changed value in `DesignSystem/Tokens/Primitive.swift` | A token-parity test against its `foundations.css` source | Unit, `07-testing.md` section 4.4 |
+| A new or changed entry in `DesignSystem/Components/`, or a view in `Screens/` | A render snapshot of its key states, which locks the result | Render, `07-testing.md` section 6 |
+| A new or changed screen or navigable flow | An XCUITest that drives the real app across its `MockScenario` cases (standard, empty and each error through `failureRate`), plus `performAccessibilityAudit()` | UI and end to end, `07-testing.md` section 7 |
 
-**Not on this list — by design:**
-- **Visual fidelity** to the mockup is an **authoring-time gate** (`ios-code-reviewer`, §06 §9), not a test. The snapshot only *locks* the result.
+Visual fidelity to the mockup is not a test. `ios-code-reviewer` checks it before acceptance (rule SC-13, fidelity to the named mockup, in `ios-screens-rules`), and the render snapshot only locks the result.
 
-## The checklist (run before committing)
+## Run the check
 
-1. **List the changed files** and bucket them by layer (Models / Store / Networking / DesignSystem / Screens).
-2. **For each bucket, confirm the required test exists in the same change** per the table. A change with no matching test is a coverage gap.
-3. **Surfaces ship a `#Preview`** — every new component/screen has one (also the snapshot seed), pinning a locally-constructed seeded `AppStore` (a test-only instance, not `AppStore.shared`).
-4. **State-bearing elements carry a dot-namespaced `accessibilityIdentifier`** (§06 §10) so XCUITest can address them.
-5. **Tests are deterministic** — fixtures via `SampleData.tokyoYanaka()` + pinned `simulatedNow` (`store.loadSeed`); no live clock or real network.
-6. **Gate result:** any required test missing → **block the commit** and dispatch the matching writer (`ios-test-writer` / `ios-snapshot-test-writer` / `ios-uitest-writer`). Re-run the gate after.
+Copy this checklist into your notes and tick each step.
 
-## Do not
+```text
+- [ ] Step 1: List the changed files by layer.
+- [ ] Step 2: Match each layer to its required test.
+- [ ] Step 3: Check the previews.
+- [ ] Step 4: Check the accessibility identifiers.
+- [ ] Step 5: Check that the tests are deterministic.
+- [ ] Step 6: Run snapshot-record-check.
+- [ ] Step 7: Block or pass the commit.
+```
 
-- Do not accept "the build passes" as coverage.
-- Do not silently re-record render-snapshot baselines to make a diff pass — an intended visual change is re-recorded explicitly and reviewed (§6); never leave `record: .all` committed.
-- Do not assert on displayed text in XCUITest where an identifier exists (text is locale/copy-sensitive).
+1. List the changed files, and sort them by layer: `Models`, `Store`, `Networking`, `DesignSystem` and `Screens`.
+2. For each layer, confirm that the change holds the test that the table requires. A layer with no matching test is a coverage gap.
+3. Confirm that each new component or screen has a `#Preview`, because the preview is also the snapshot seed. The preview uses a seeded `AppStore` that it builds itself, not `AppStore.shared`.
+4. Confirm that each element that holds state carries a dot-separated `accessibilityIdentifier`, so that XCUITest can find it.
+5. Confirm that the tests are deterministic. Fixtures come from `SampleData.library()` or a named edge-state factory, with a pinned `simulatedNow`. No test reads the live clock or calls the real network.
+6. Run `.claude/skills/ios-test-coverage-check/scripts/snapshot-record-check` from the repo root. It exits 0 when clean. On a finding, it prints one tab-separated line (path, line, reason) for each finding and exits 1. A finding is a test file that enables snapshot record mode, or a `.gitignore` line that hides the snapshot baselines.
+7. If a required test is missing or step 6 fails, block the commit. Dispatch the matching writer: `ios-test-writer`, `ios-snapshot-test-writer` or `ios-uitest-writer`. Then run the check again.
 
-## Exemplars to pattern-match
+## Gotchas
 
-The reference-slice tests — a `StopRow` render snapshot, a `lockIn` command happy+rollback functional
-test, and a `DayView` XCUITest across `MockScenario`s — are the shapes new tests follow.
+- If a snapshot diff fails, find the cause first. For an intended visual change, re-record the baseline on purpose and review each diff. Do not re-record only to make the test pass, because that hides a regression. Do not commit `record: .all`, because the test then passes with no comparison. Step 6 catches it.
+- If an element has an identifier, an XCUITest asserts on the identifier, not on the displayed text. Copy and locale change the text and break the test.
+
+## Exemplars
+
+New tests copy the shape of these example tests in the product app:
+
+- The `StopRow` render snapshot.
+- The `lockIn` command functional test, with its happy path and its rollback.
+- The `DayView` XCUITest across the `MockScenario` cases.

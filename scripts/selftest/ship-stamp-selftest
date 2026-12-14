@@ -1,0 +1,467 @@
+#!/usr/bin/env python3
+"""Selftest for scripts/lib/ship_stamp.py and scripts/review-stamp (stdlib unittest)."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent.parent
+SCRIPTS = ROOT / "scripts"
+REVIEW_STAMP = SCRIPTS / "review-stamp"
+sys.path.insert(0, str(SCRIPTS / "lib"))
+
+import ship_stamp  # noqa: E402
+
+
+def git(repo: Path, *args: str) -> str:
+    p = subprocess.run(
+        ["git", "-C", str(repo), "-c", "user.email=test@example.com", "-c", "user.name=Test", *args],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return p.stdout.strip()
+
+
+def write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+
+
+def make_repo(base_dir: Path) -> Path:
+    repo = base_dir / "main"
+    repo.mkdir(parents=True)
+    git(repo, "init", "-q", "-b", "main")
+    write_text(repo / "go.work", "go 1.22\n\nuse ./services/core\n")
+    write_text(repo / "services/core/a.go", "package core\n\nfunc A() int { return 1 }\n")
+    write_text(repo / "services/core/b.go", "package core\n\nfunc B() int { return 2 }\n")
+    write_text(repo / "webapp/src/App.tsx", "export const App = () => 1;\n")
+    write_text(repo / "docs/README.md", "# Docs\n")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "init")
+    git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+    git(repo, "checkout", "-q", "-b", "feat/test")
+    return repo
+
+
+def run_review_stamp(cwd: Path, *args: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
+    full_env = os.environ.copy()
+    full_env.pop("HARNESS_STATE_DIR", None)
+    if env is not None:
+        full_env.update(env)
+    return subprocess.run(
+        [sys.executable, str(REVIEW_STAMP), *args],
+        cwd=str(cwd),
+        capture_output=True,
+        text=True,
+        env=full_env,
+    )
+
+
+class ShipStampTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._orig_state_dir = os.environ.pop("HARNESS_STATE_DIR", None)
+        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp_path = Path(self.tmp.name)
+        self.repo = make_repo(self.tmp_path)
+
+    def tearDown(self) -> None:
+        if self._orig_state_dir is not None:
+            os.environ["HARNESS_STATE_DIR"] = self._orig_state_dir
+        else:
+            os.environ.pop("HARNESS_STATE_DIR", None)
+        self.tmp.cleanup()
+
+    def test_in_scope_and_constants(self) -> None:
+        self.assertEqual(ship_stamp.REQUIRED_REVIEWERS, frozenset({"code-reviewer", "test-auditor"}))
+        self.assertEqual(ship_stamp.GO_PREFIXES, ("services/", "platform/", "contracts/", "database/"))
+        self.assertEqual(ship_stamp.GO_EXACT, ("go.work", "go.work.sum"))
+        self.assertEqual(ship_stamp.FRONTEND_PREFIXES, ("webapp/",))
+        self.assertEqual(
+            ship_stamp.PRODUCT_PREFIXES,
+            ("services/", "platform/", "contracts/", "database/", "webapp/", "ios/"),
+        )
+
+        self.assertTrue(ship_stamp.in_scope("services/core/a.go", "go"))
+        self.assertTrue(ship_stamp.in_scope("platform/log/log.go", "go"))
+        self.assertTrue(ship_stamp.in_scope("contracts/v1/api.go", "go"))
+        self.assertTrue(ship_stamp.in_scope("database/migrations/V1.sql", "go"))
+        self.assertTrue(ship_stamp.in_scope("go.work", "go"))
+        self.assertTrue(ship_stamp.in_scope("go.work.sum", "go"))
+        self.assertFalse(ship_stamp.in_scope("webapp/src/App.tsx", "go"))
+        self.assertFalse(ship_stamp.in_scope("docs/plan.md", "go"))
+
+        self.assertTrue(ship_stamp.in_scope("webapp/src/App.tsx", "frontend"))
+        self.assertFalse(ship_stamp.in_scope("services/core/a.go", "frontend"))
+
+        self.assertTrue(ship_stamp.in_scope("services/core/a.go", "product"))
+        self.assertTrue(ship_stamp.in_scope("webapp/src/App.tsx", "product"))
+        self.assertTrue(ship_stamp.in_scope("ios/App.swift", "product"))
+        self.assertTrue(ship_stamp.in_scope("go.work", "product"))
+        self.assertFalse(ship_stamp.in_scope("docs/plans/x.md", "product"))
+        self.assertFalse(ship_stamp.in_scope("scripts/ship", "product"))
+        self.assertFalse(ship_stamp.in_scope(".claude/agents/qa.md", "product"))
+        self.assertFalse(ship_stamp.in_scope(".harness/gate.json", "product"))
+
+        with self.assertRaises(ValueError):
+            ship_stamp.in_scope("services/core/a.go", "unknown")
+
+    def test_working_tree_matches_commit_after_git_commit(self) -> None:
+        # Modify existing Go file, add untracked Go file in new nested dir, modify frontend file, rename a Go file.
+        write_text(self.repo / "services/core/a.go", "package core\n\nfunc A() int { return 42 }\n")
+        write_text(self.repo / "services/newsvc/pkg/new.go", "package pkg\n\nfunc New() {}\n")
+        git(self.repo, "mv", "services/core/b.go", "services/core/b_renamed.go")
+        write_text(self.repo / "webapp/src/App.tsx", "export const App = () => 2;\n")
+        write_text(self.repo / "webapp/src/extra.ts", "export const x = 1;\n")
+
+        wt_fps = ship_stamp.fingerprints_working_tree(str(self.repo))
+        self.assertIsNotNone(wt_fps["go"])
+        self.assertIsNotNone(wt_fps["frontend"])
+        self.assertIsNotNone(wt_fps["product"])
+
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "feat: go and web changes")
+
+        commit_fps = ship_stamp.fingerprints_commit(str(self.repo), "HEAD")
+        self.assertEqual(wt_fps, commit_fps)
+
+    def test_go_work_and_ios_scope_fingerprints(self) -> None:
+        write_text(self.repo / "ios/App.swift", "struct App {}\n")
+        ios_fps = ship_stamp.fingerprints_working_tree(str(self.repo))
+        self.assertIsNone(ios_fps["go"])
+        self.assertIsNone(ios_fps["frontend"])
+        self.assertIsNotNone(ios_fps["product"])
+
+        (self.repo / "ios/App.swift").unlink()
+        write_text(self.repo / "go.work", "go 1.23\n\nuse ./services/core\n")
+        gowork_fps = ship_stamp.fingerprints_working_tree(str(self.repo))
+        self.assertIsNotNone(gowork_fps["go"])
+        self.assertIsNone(gowork_fps["frontend"])
+        self.assertIsNotNone(gowork_fps["product"])
+
+    def test_webapp_edit_leaves_go_unchanged_and_updates_frontend_and_product(self) -> None:
+        write_text(self.repo / "services/core/a.go", "package core\n\nfunc A() int { return 10 }\n")
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "feat: go change")
+
+        before = ship_stamp.fingerprints_working_tree(str(self.repo))
+        self.assertIsNotNone(before["go"])
+        self.assertIsNone(before["frontend"])
+        self.assertIsNotNone(before["product"])
+
+        write_text(self.repo / "webapp/src/App.tsx", "export const App = () => 99;\n")
+        after = ship_stamp.fingerprints_working_tree(str(self.repo))
+
+        self.assertEqual(after["go"], before["go"])
+        self.assertIsNotNone(after["frontend"])
+        self.assertNotEqual(after["product"], before["product"])
+
+    def test_docs_commit_leaves_all_product_fingerprints_unchanged(self) -> None:
+        write_text(self.repo / "services/core/a.go", "package core\n\nfunc A() int { return 7 }\n")
+        write_text(self.repo / "webapp/src/App.tsx", "export const App = () => 7;\n")
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "feat: product changes")
+
+        before_wt = ship_stamp.fingerprints_working_tree(str(self.repo))
+        before_commit = ship_stamp.fingerprints_commit(str(self.repo), "HEAD")
+        self.assertEqual(before_wt, before_commit)
+
+        write_text(self.repo / "docs/plans/x.md", "# Plan\n")
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "docs: add plan")
+
+        after_wt = ship_stamp.fingerprints_working_tree(str(self.repo))
+        after_commit = ship_stamp.fingerprints_commit(str(self.repo), "HEAD")
+        self.assertEqual(after_wt, before_wt)
+        self.assertEqual(after_commit, before_commit)
+
+    def _stamp_branch_then_move_main(self) -> dict:
+        """Commit a branch change and stamp it, then add a product commit to main. Returns the stamped fps."""
+        write_text(self.repo / "services/core/a.go", "package core\n\nfunc A() int { return 8 }\n")
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "feat: branch change")
+        wt = ship_stamp.fingerprints_working_tree(str(self.repo))
+        ship_stamp.write_stamp(str(self.repo), "go", wt["go"], {"scopes": ["backend"]})
+        ship_stamp.write_stamp(str(self.repo), "qa", wt["product"],
+                               {"reviewers": ["code-reviewer", "test-auditor"], "verdict": "APPROVE"})
+        git(self.repo, "checkout", "-q", "main")
+        write_text(self.repo / "services/core/b.go", "package core\n\nfunc B() int { return 99 }\n")
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "feat: main moves")
+        git(self.repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+        git(self.repo, "checkout", "-q", "feat/test")
+        return wt
+
+    def test_stamps_still_match_when_main_moves_without_a_merge(self) -> None:
+        wt = self._stamp_branch_then_move_main()
+        commit = ship_stamp.fingerprints_commit(str(self.repo), "HEAD", "origin/main")
+        self.assertEqual(commit, wt)
+        self.assertEqual(ship_stamp.fingerprints_working_tree(str(self.repo)), wt)
+        self.assertIsNotNone(ship_stamp.read_stamp(str(self.repo), "go", commit["go"]))
+        self.assertIsNotNone(ship_stamp.read_stamp(str(self.repo), "qa", commit["product"]))
+
+    def test_merging_main_into_the_branch_invalidates_go_and_qa_stamps(self) -> None:
+        wt = self._stamp_branch_then_move_main()
+        git(self.repo, "merge", "-q", "--no-edit", "main")
+        after_commit = ship_stamp.fingerprints_commit(str(self.repo), "HEAD", "origin/main")
+        after_wt = ship_stamp.fingerprints_working_tree(str(self.repo))
+        self.assertEqual(after_commit, after_wt)
+        self.assertNotEqual(after_commit["go"], wt["go"])
+        self.assertNotEqual(after_commit["product"], wt["product"])
+        self.assertIsNone(ship_stamp.read_stamp(str(self.repo), "go", after_commit["go"]))
+        self.assertIsNone(ship_stamp.read_stamp(str(self.repo), "qa", after_commit["product"]))
+
+    def test_rebasing_onto_a_newer_main_invalidates_go_and_qa_stamps(self) -> None:
+        wt = self._stamp_branch_then_move_main()
+        git(self.repo, "rebase", "-q", "main")
+        after = ship_stamp.fingerprints_commit(str(self.repo), "HEAD", "origin/main")
+        self.assertNotEqual(after["go"], wt["go"])
+        self.assertIsNone(ship_stamp.read_stamp(str(self.repo), "go", after["go"]))
+        self.assertIsNone(ship_stamp.read_stamp(str(self.repo), "qa", after["product"]))
+
+    def test_deleted_go_file_distinct_from_empty_bytes(self) -> None:
+        # Replace with empty bytes first.
+        (self.repo / "services/core/b.go").write_bytes(b"")
+        empty_fps = ship_stamp.fingerprints_working_tree(str(self.repo))
+        self.assertIsNotNone(empty_fps["go"])
+
+        # Now delete the file instead.
+        (self.repo / "services/core/b.go").unlink()
+        deleted_wt_fps = ship_stamp.fingerprints_working_tree(str(self.repo))
+        self.assertIsNotNone(deleted_wt_fps["go"])
+        self.assertNotEqual(deleted_wt_fps["go"], empty_fps["go"])
+        self.assertNotEqual(deleted_wt_fps["product"], empty_fps["product"])
+
+        # Commit deletion and verify commit mode matches working tree mode.
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "refactor: delete b.go")
+        deleted_commit_fps = ship_stamp.fingerprints_commit(str(self.repo), "HEAD")
+        self.assertEqual(deleted_wt_fps, deleted_commit_fps)
+
+    def test_cross_worktree_stamp_visibility_without_harness_state_dir(self) -> None:
+        self.assertNotIn("HARNESS_STATE_DIR", os.environ)
+        wt = self.tmp_path / "linked-wt"
+        git(self.repo, "worktree", "add", "-q", "-b", "feat/linked", str(wt), "main")
+
+        write_text(wt / "services/core/a.go", "package core\n\nfunc A() int { return 55 }\n")
+        fps = ship_stamp.fingerprints_working_tree(str(wt))
+        assert fps["go"] is not None
+
+        stamp_path = ship_stamp.write_stamp(str(wt), "go", fps["go"], {"scopes": ["backend"]})
+        self.assertTrue(Path(stamp_path).is_file())
+
+        # Readable from the main checkout without HARNESS_STATE_DIR.
+        loaded = ship_stamp.read_stamp(str(self.repo), "go", fps["go"])
+        self.assertIsNotNone(loaded)
+        assert loaded is not None
+        self.assertEqual(loaded["kind"], "go")
+        self.assertEqual(loaded["fingerprint"], fps["go"])
+        self.assertEqual(loaded["meta"], {"scopes": ["backend"]})
+
+        # Also check that HARNESS_STATE_DIR overrides stamp_dir when set.
+        override = str(self.tmp_path / "custom-state")
+        os.environ["HARNESS_STATE_DIR"] = override
+        self.assertEqual(ship_stamp.stamp_dir(str(self.repo)), os.path.join(override, "ship"))
+
+    def test_fingerprints_commit_missing_sha_raises_with_git_fetch_hint(self) -> None:
+        fake_sha = "deadbeef" * 5
+        with self.assertRaises(ship_stamp.StampError) as ctx:
+            ship_stamp.fingerprints_commit(str(self.repo), fake_sha)
+        self.assertIn("git fetch", str(ctx.exception))
+
+    def test_read_stamp_fails_closed_on_corrupt_or_mismatched_stamps(self) -> None:
+        fp = "a" * 64
+        self.assertIsNone(ship_stamp.read_stamp(str(self.repo), "go", fp))
+
+        path = Path(ship_stamp.write_stamp(str(self.repo), "go", fp, {"ok": True}))
+        self.assertIsNotNone(ship_stamp.read_stamp(str(self.repo), "go", fp))
+
+        # Corrupt JSON
+        path.write_text("{not-json", encoding="utf-8")
+        self.assertIsNone(ship_stamp.read_stamp(str(self.repo), "go", fp))
+
+        # Mismatched kind
+        path.write_text(json.dumps({"kind": "frontend", "fingerprint": fp, "meta": {}}), encoding="utf-8")
+        self.assertIsNone(ship_stamp.read_stamp(str(self.repo), "go", fp))
+
+        # Mismatched fingerprint
+        path.write_text(json.dumps({"kind": "go", "fingerprint": "b" * 64, "meta": {}}), encoding="utf-8")
+        self.assertIsNone(ship_stamp.read_stamp(str(self.repo), "go", fp))
+
+        # Non-dict JSON
+        path.write_text(json.dumps(["go", fp]), encoding="utf-8")
+        self.assertIsNone(ship_stamp.read_stamp(str(self.repo), "go", fp))
+
+        # Non-dict meta
+        path.write_text(json.dumps({"kind": "go", "fingerprint": fp, "meta": "bad"}), encoding="utf-8")
+        self.assertIsNone(ship_stamp.read_stamp(str(self.repo), "go", fp))
+
+        # Path traversal attempt
+        self.assertIsNone(ship_stamp.read_stamp(str(self.repo), "../go", fp))
+        self.assertIsNone(ship_stamp.read_stamp(str(self.repo), "go", "../etc"))
+
+    def assert_commit_matches_working_tree(self) -> dict:
+        wt_fps = ship_stamp.fingerprints_working_tree(str(self.repo))
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "change")
+        commit_fps = ship_stamp.fingerprints_commit(str(self.repo), "HEAD")
+        self.assertEqual(wt_fps, commit_fps)
+        self.assertEqual(ship_stamp.fingerprints_working_tree(str(self.repo)), commit_fps)
+        return commit_fps
+
+    def test_eol_crlf_attribute_matches_between_working_tree_and_commit(self) -> None:
+        write_text(self.repo / ".gitattributes", "*.go text eol=crlf\n")
+        git(self.repo, "add", ".gitattributes")
+        git(self.repo, "commit", "-q", "-m", "attrs")
+        # The checkout writes CRLF to disk while the blob keeps LF.
+        (self.repo / "services/core/c.go").write_bytes(b"package core\r\n\r\nfunc C() {}\r\n")
+        fps = self.assert_commit_matches_working_tree()
+        self.assertIsNotNone(fps["go"])
+        (self.repo / "services/core/c.go").unlink()
+        git(self.repo, "checkout", "--", "services/core/c.go")
+        self.assertIn(b"\r\n", (self.repo / "services/core/c.go").read_bytes())
+        self.assertEqual(ship_stamp.fingerprints_working_tree(str(self.repo)), fps)
+
+    def test_core_autocrlf_matches_between_working_tree_and_commit(self) -> None:
+        git(self.repo, "config", "core.autocrlf", "true")
+        (self.repo / "webapp/src/crlf.ts").write_bytes(b"export const y = 1;\r\n")
+        (self.repo / "services/core/d.go").write_bytes(b"package core\r\n")
+        fps = self.assert_commit_matches_working_tree()
+        self.assertIsNotNone(fps["frontend"])
+        self.assertIsNotNone(fps["go"])
+
+    def test_symlink_matches_its_tree_blob_and_differs_from_a_file(self) -> None:
+        link = self.repo / "services/core/link.go"
+        try:
+            os.symlink("a.go", link)
+        except OSError:
+            self.skipTest("this filesystem refuses symlinks")
+        fps = self.assert_commit_matches_working_tree()
+        # A regular file whose text is the link target is a different entry.
+        link.unlink()
+        link.write_text("a.go")
+        self.assertNotEqual(ship_stamp.fingerprints_working_tree(str(self.repo))["go"], fps["go"])
+
+    def test_non_utf8_paths_round_trip_and_do_not_crash(self) -> None:
+        name = b"services/core/caf\xe9.go"
+        self.assertEqual(ship_stamp._split_nul(name + b"\0")[0].encode("utf-8", "surrogateescape"), name)
+        full = os.path.join(os.fsencode(str(self.repo)), name)
+        try:
+            with open(full, "wb") as fh:
+                fh.write(b"package core\n")
+            on_disk = os.path.exists(full)
+        except OSError:
+            on_disk = False
+        if on_disk:
+            self.assert_commit_matches_working_tree()
+            return
+        # APFS refuses non-UTF-8 names: build the commit with plumbing and check the commit side.
+        blob = subprocess.run(["git", "-C", str(self.repo), "hash-object", "-w", "--stdin"], input=b"package core\n",
+                              capture_output=True, check=True).stdout.decode().strip()
+        subprocess.run([b"git", b"-C", os.fsencode(str(self.repo)), b"update-index", b"--add", b"--cacheinfo",
+                        b"100644," + blob.encode() + b"," + name], check=True)
+        git(self.repo, "commit", "-q", "-m", "non-utf8")
+        first = ship_stamp.fingerprints_commit(str(self.repo), "HEAD")
+        self.assertIsNotNone(first["go"])
+        self.assertEqual(ship_stamp.fingerprints_commit(str(self.repo), "HEAD"), first)
+        # The working tree lacks the file, so it reads as deleted: a different, stable fingerprint.
+        wt = ship_stamp.fingerprints_working_tree(str(self.repo))
+        self.assertNotEqual(wt["go"], first["go"])
+
+    def test_review_stamp_refuses_uncommitted_product_changes(self) -> None:
+        write_text(self.repo / "services/core/a.go", "package core\n\nfunc A() int { return 5 }\n")
+        git(self.repo, "commit", "-q", "-am", "feat: committed")
+        cases = {
+            "unstaged": lambda: write_text(self.repo / "services/core/a.go", "package core\n// edit\n"),
+            "staged": lambda: (write_text(self.repo / "webapp/src/App.tsx", "export const App = () => 3;\n"),
+                               git(self.repo, "add", "webapp/src/App.tsx")),
+            "untracked": lambda: write_text(self.repo / "ios/New.swift", "struct New {}\n"),
+        }
+        for label, make_dirty in cases.items():
+            with self.subTest(label):
+                make_dirty()
+                res = run_review_stamp(self.repo, "--reviewers", "code-reviewer,test-auditor")
+                self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+                self.assertIn("uncommitted product changes", res.stderr)
+                git(self.repo, "reset", "-q", "--hard")
+                git(self.repo, "clean", "-qfd")
+        # Uncommitted docs do not block the stamp.
+        write_text(self.repo / "docs/notes.md", "# notes\n")
+        res = run_review_stamp(self.repo, "--reviewers", "code-reviewer,test-auditor")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+    def test_review_stamp_cli_validation_and_cross_worktree_stamp(self) -> None:
+        # 1. Docs/scripts-only diff -> exit 1
+        write_text(self.repo / "docs/plans/only.md", "# Only docs\n")
+        write_text(self.repo / "scripts/helper", "#!/bin/sh\n")
+        res = run_review_stamp(self.repo, "--reviewers", "code-reviewer,test-auditor")
+        self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+
+        # Now create a linked worktree with a product change.
+        wt = self.tmp_path / "review-wt"
+        git(self.repo, "worktree", "add", "-q", "-b", "feat/review-test", str(wt), "main")
+        write_text(wt / "services/core/a.go", "package core\n\nfunc A() int { return 123 }\n")
+        git(wt, "commit", "-q", "-am", "feat: review me")
+
+        # 2. REQUEST_CHANGES -> exit 1
+        res = run_review_stamp(
+            wt,
+            "--reviewers",
+            "code-reviewer,test-auditor",
+            "--verdict",
+            "REQUEST_CHANGES",
+        )
+        self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+
+        # 2b. FAIL -> exit 1
+        res = run_review_stamp(wt, "--reviewers", "code-reviewer,test-auditor", "--verdict", "FAIL")
+        self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+
+        # 3. Missing test-auditor (or omitted --reviewers) -> exit 1
+        res = run_review_stamp(wt, "--reviewers", "code-reviewer")
+        self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+        res = run_review_stamp(wt)
+        self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+
+        # 4. Invalid --base -> exit 1
+        res = run_review_stamp(wt, "--base", "refs/heads/does-not-exist", "--reviewers", "code-reviewer,test-auditor")
+        self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+
+        # 5. Valid reviewers & default APPROVE -> exit 0, readable from both main checkout and linked worktree
+        res = run_review_stamp(wt, "--base", "main", "--reviewers", "code-reviewer,test-auditor")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+        fps = ship_stamp.fingerprints_working_tree(str(wt))
+        assert fps["product"] is not None
+        from_wt = ship_stamp.read_stamp(str(wt), "qa", fps["product"])
+        from_main = ship_stamp.read_stamp(str(self.repo), "qa", fps["product"])
+        self.assertIsNotNone(from_wt)
+        self.assertEqual(from_wt, from_main)
+        assert from_main is not None
+        self.assertEqual(from_main["meta"]["reviewers"], ["code-reviewer", "test-auditor"])
+        self.assertEqual(from_main["meta"]["verdict"], "APPROVE")
+
+        # 6. The PASS verdict of the rewritten reviewers -> exit 0, stored as APPROVE
+        res = run_review_stamp(wt, "--base", "main", "--reviewers", "code-reviewer,test-auditor", "--verdict", "PASS")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        stamp = ship_stamp.read_stamp(str(wt), "qa", fps["product"])
+        assert stamp is not None
+        self.assertEqual(stamp["meta"]["verdict"], "APPROVE")
+
+        # 7. code-reviewer's literal first line `PASS (APPROVE)` -> exit 0; `FAIL (REQUEST CHANGES)` -> exit 1
+        res = run_review_stamp(wt, "--base", "main", "--reviewers", "code-reviewer,test-auditor",
+                               "--verdict", "PASS (APPROVE)")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        res = run_review_stamp(wt, "--base", "main", "--reviewers", "code-reviewer,test-auditor",
+                               "--verdict", "FAIL (REQUEST CHANGES)")
+        self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,88 @@
+#!/usr/bin/env python3
+"""Selftest for scripts/harness/card-report, run against a fixture ledger.
+
+Covers the per-Shape table (cards, median and p90 searches, median check runs, gap/failed share),
+the top-10 list, `--since`, `--arm`, rows that are not builder rows, and the exit codes for an
+empty result, a missing ledger and a bad date. No network.
+"""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+SCRIPT = Path(__file__).resolve().parent.parent / "harness" / "card-report"
+
+
+def row(card, shape, searches, checks=1, outcome="done", ts="2026-10-20T10:00:00+0000", arm="B",
+        agent="backend-builder", lsp=0):
+    return {"ts": ts, "agent_type": agent, "agent_id": f"a-{card}", "arm": arm, "card": card, "shape": shape,
+            "searches": searches, "lsp_calls": lsp, "check_runs": checks, "outcome": outcome}
+
+
+# store: searches 2,4,6,8,40 -> median 6, p90 40. processor: one run that failed.
+FIXTURE = [
+    row("ACM-1", "store", 2), row("ACM-2", "store", 4, checks=2), row("ACM-3", "store", 6, checks=3),
+    row("ACM-4", "store", 8, outcome="card_gap"), row("ACM-5", "store", 40, checks=5, lsp=7),
+    row("ACM-6", "processor", 12, outcome="failed"),
+    row("ACM-7", "page", 3, agent="frontend-builder", ts="2026-09-01T10:00:00+0000", arm="A"),
+    {"ts": "2026-10-20T10:00:00+0000", "agent_type": "plan-critic", "agent_id": "x", "searches": 99},
+    {"ts": "2026-10-20T10:00:00+0000", "agent_type": "backend-builder", "agent_id": "old"},
+]
+
+
+def run(ledger, *args):
+    return subprocess.run([sys.executable, str(SCRIPT), "--ledger", str(ledger), *args], capture_output=True, text=True)
+
+
+def main() -> int:
+    failures = []
+
+    def check(name, ok, detail=""):
+        print(("ok   " if ok else "FAIL ") + name)
+        if not ok:
+            failures.append(name)
+            print("     " + str(detail).replace("\n", "\n     "))
+
+    with tempfile.TemporaryDirectory() as tmp:
+        ledger = Path(tmp) / "subagents.jsonl"
+        ledger.write_text("\n".join(json.dumps(r) for r in FIXTURE) + "\nnot json\n")
+
+        res = run(ledger)
+        lines = {l.split()[0]: l.split() for l in res.stdout.splitlines() if l and l.split()[0] in ("store", "processor", "page")}
+        check("report exits 0 and lists a line per shape", res.returncode == 0 and set(lines) == {"store", "processor", "page"}, res.stdout + res.stderr)
+        # columns: shape runs cards med p90 checks-med gap/failed
+        check("store: 5 runs, 5 cards, median 6, p90 40, median checks 2, 20% gap or failed",
+              lines["store"][1:] == ["5", "5", "6", "40", "2", "20%"], res.stdout)
+        check("processor: one failed run is 100%", lines["processor"][-1] == "100%", res.stdout)
+        check("rows without the searches field and non-builder rows are skipped",
+              "plan-critic" not in res.stdout and lines["store"][1] == "5", res.stdout)
+
+        top = res.stdout.split("Cards with the most searches")[1].splitlines()[1:]
+        check("top list is ordered by searches and names the LSP share",
+              top[0].split()[0] == "ACM-5" and "40 searches (7 LSP)" in top[0] and top[1].split()[0] == "ACM-6", res.stdout)
+        check("top list holds at most 10 cards", len([l for l in top if l.strip()]) <= 10 and len([l for l in top if l.strip()]) == 7, res.stdout)
+
+        res = run(ledger, "--since", "2026-10-01")
+        check("--since drops older rows", res.returncode == 0 and "page" not in res.stdout and "ACM-7" not in res.stdout, res.stdout)
+        res = run(ledger, "--arm", "A")
+        check("--arm keeps one arm", res.returncode == 0 and "ACM-7" in res.stdout and "store" not in res.stdout, res.stdout)
+        res = run(ledger, "--arm", "A", "--since", "2026-10-01")
+        check("no matching rows exits 1", res.returncode == 1 and "no builder rows" in res.stderr, res.stdout + res.stderr)
+        res = run(Path(tmp) / "missing.jsonl")
+        check("a missing ledger exits 2 and names the path", res.returncode == 2 and "missing.jsonl" in res.stderr, res.stderr)
+        res = run(ledger, "--since", "yesterday")
+        check("a bad --since exits 2", res.returncode == 2 and "YYYY-MM-DD" in res.stderr, res.stderr)
+        res = run(ledger, "--arm", "C")
+        check("a bad --arm exits 2", res.returncode == 2, res.stderr)
+
+    print("card-report-selftest:", "FAILED %d" % len(failures) if failures else "ok")
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

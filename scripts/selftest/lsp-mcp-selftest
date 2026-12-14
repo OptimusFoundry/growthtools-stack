@@ -1,0 +1,396 @@
+#!/usr/bin/env python3
+"""Selftest for scripts/lsp-mcp (MCP stdio protocol, mock LSP server, workspace root, one server per
+worktree, the idle stop, the server cap, and a gopls smoke test)."""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent.parent
+LSP_MCP = ROOT / "scripts" / "lsp-mcp"
+
+FAKE_LSP = r'''
+import json, os, sys
+
+CWD = os.getcwd()  # read once: the folder can be removed while the server runs
+
+def log(event):
+    path = os.environ.get("FAKE_LSP_LOG")
+    if path:
+        with open(path, "a") as f:
+            f.write(f"{event} {CWD}\n")
+
+log("start")
+
+def read_msg():
+    length = None
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line:
+            return None
+        if line in (b"\r\n", b"\n"):
+            break
+        if line.lower().startswith(b"content-length:"):
+            length = int(line.split(b":", 1)[1].strip())
+    if length is None:
+        return None
+    body = sys.stdin.buffer.read(length)
+    return json.loads(body.decode("utf-8"))
+
+def send_msg(obj):
+    raw = json.dumps(obj, separators=(",", ":")).encode("utf-8")
+    sys.stdout.buffer.write(f"Content-Length: {len(raw)}\r\n\r\n".encode("ascii") + raw)
+    sys.stdout.buffer.flush()
+
+opened = {}
+while True:
+    msg = read_msg()
+    if msg is None:
+        break
+    m = msg.get("method")
+    rid = msg.get("id")
+    params = msg.get("params") or {}
+    if m == "initialize":
+        # Also send a server-to-client request to ensure client replies without deadlocking.
+        send_msg({"jsonrpc": "2.0", "id": 999, "method": "workspace/configuration", "params": {"items": []}})
+        send_msg({"jsonrpc": "2.0", "id": rid, "result": {"capabilities": {}}})
+    elif m == "textDocument/didOpen":
+        td = params["textDocument"]
+        opened[td["uri"]] = td["text"]
+    elif m == "textDocument/didChange":
+        td = params["textDocument"]
+        opened[td["uri"]] = params["contentChanges"][0]["text"]
+    elif m == "textDocument/definition":
+        uri = params["textDocument"]["uri"]
+        send_msg({"jsonrpc": "2.0", "id": rid, "result": {
+            "uri": uri, "range": {"start": {"line": 2, "character": 5}, "end": {"line": 2, "character": 10}}
+        }})
+    elif m == "textDocument/references":
+        uri = params["textDocument"]["uri"]
+        send_msg({"jsonrpc": "2.0", "id": rid, "result": [
+            {"uri": uri, "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 4}}},
+            {"uri": uri, "range": {"start": {"line": 2, "character": 5}, "end": {"line": 2, "character": 10}}},
+        ]})
+    elif m == "textDocument/hover":
+        uri = params["textDocument"]["uri"]
+        text = opened.get(uri, "")
+        send_msg({"jsonrpc": "2.0", "id": rid, "result": {
+            "contents": {"kind": "markdown", "value": f"```go\nfunc Hello() string // len={len(text)} cwd={CWD}\n```"}
+        }})
+    elif m == "textDocument/documentSymbol":
+        send_msg({"jsonrpc": "2.0", "id": rid, "result": [
+            {"name": "Hello", "kind": 12, "detail": "func() string",
+             "range": {"start": {"line": 2, "character": 0}, "end": {"line": 4, "character": 1}},
+             "selectionRange": {"start": {"line": 2, "character": 5}, "end": {"line": 2, "character": 10}}}
+        ]})
+    elif m == "workspace/symbol":
+        q = params.get("query", "")
+        uri = next(iter(opened.keys()), "")
+        send_msg({"jsonrpc": "2.0", "id": rid, "result": [
+            {"name": f"Sym_{q}", "kind": 12, "containerName": "demo",
+             "location": {"uri": uri, "range": {"start": {"line": 2, "character": 0}, "end": {"line": 2, "character": 5}}}}
+        ]})
+    elif m == "shutdown":
+        log("stop")
+        send_msg({"jsonrpc": "2.0", "id": rid, "result": None})
+    elif m == "exit":
+        break
+'''
+
+FAILS = 0
+
+
+def expect(cond: bool, msg: str, detail: str = "") -> None:
+    global FAILS
+    if cond:
+        print(f"ok   {msg}")
+    else:
+        FAILS += 1
+        print(f"FAIL {msg}" + (f"\n  {detail}" if detail else ""))
+
+
+def rpc(proc: subprocess.Popen, req: dict) -> dict:
+    assert proc.stdin is not None and proc.stdout is not None
+    proc.stdin.write(json.dumps(req) + "\n")
+    proc.stdin.flush()
+    line = proc.stdout.readline()
+    assert line, "EOF waiting for MCP response"
+    return json.loads(line)
+
+
+def call(proc: subprocess.Popen, req_id: int, name: str, arguments: dict) -> dict:
+    return rpc(proc, {"jsonrpc": "2.0", "id": req_id, "method": "tools/call",
+                      "params": {"name": name, "arguments": arguments}})["result"]
+
+
+def make_checkout(root: Path, git_is_file: bool) -> Path:
+    """A fake checkout with one Go module. A worktree has a `.git` file, a main checkout a folder."""
+    mod = root / "svc"
+    mod.mkdir(parents=True)
+    if git_is_file:
+        (root / ".git").write_text("gitdir: /nowhere\n")
+    else:
+        (root / ".git").mkdir()
+    (mod / "go.mod").write_text("module example.com/svc\n\ngo 1.25\n")
+    go_file = mod / "main.go"
+    go_file.write_text('package main\n\nfunc Hello() string {\n\treturn "hi"\n}\n')
+    return go_file
+
+
+def start_shim(tmp: Path, base: Path, log: Path, **env_extra: str) -> subprocess.Popen:
+    fake = tmp / "fake_lsp.py"
+    fake.write_text(FAKE_LSP)
+    env = dict(os.environ, FOUNDRY_LSP_GO_CMD=f"{sys.executable} {fake}", FAKE_LSP_LOG=str(log), **env_extra)
+    return subprocess.Popen(
+        [sys.executable, str(LSP_MCP), "--lang", "go", "--root", str(base)],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
+    )
+
+
+def events(log: Path) -> list[str]:
+    return log.read_text().splitlines() if log.exists() else []
+
+
+def wait_for(cond, seconds: float = 5.0) -> bool:
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        if cond():
+            return True
+        time.sleep(0.05)
+    return cond()
+
+
+def stop_shim(proc: subprocess.Popen) -> None:
+    assert proc.stdin is not None
+    proc.stdin.close()
+    proc.wait(timeout=10)
+
+
+def test_worktrees(tmp: Path) -> None:
+    main = (tmp / "wt" / "main").resolve()
+    main_file = make_checkout(main, git_is_file=False)
+    # One worktree is a subfolder of the main checkout, as in .claude/worktrees/<name>. One is a sibling.
+    nested_file = make_checkout(main / ".claude" / "worktrees" / "a", git_is_file=True)
+    sibling_file = make_checkout((tmp / "wt" / "sibling").resolve(), git_is_file=True)
+    # A worktree file with no module of its own must not take the module of the main checkout.
+    bare = main / ".claude" / "worktrees" / "b"
+    bare.mkdir(parents=True)
+    (bare / ".git").write_text("gitdir: /nowhere\n")
+    (main / "go.mod").write_text("module example.com/root\n\ngo 1.25\n")
+    bare_file = bare / "loose.go"
+    bare_file.write_text("package loose\n")
+
+    log = tmp / "worktrees.log"
+    proc = start_shim(tmp, main, log)
+    try:
+        rpc(proc, {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+        for i, (label, f, root) in enumerate([
+            ("the main checkout", main_file, main_file.parent),
+            ("a worktree inside the main checkout", nested_file, nested_file.parent),
+            ("a sibling worktree", sibling_file, sibling_file.parent),
+            ("a worktree file with no module", bare_file, bare),
+        ]):
+            res = call(proc, 10 + i, "lsp_hover", {"file": str(f), "line": 1, "character": 1})
+            text = res["content"][0]["text"]
+            expect(not res["isError"] and f"cwd={root}\n" in text, f"{label} gets a server at its own root", text)
+        starts = [e for e in events(log) if e.startswith("start ")]
+        expect(len(starts) == 4 and len(set(starts)) == 4, "four roots start four servers", str(starts))
+        call(proc, 20, "lsp_hover", {"file": str(nested_file), "line": 1, "character": 1})
+        expect(len([e for e in events(log) if e.startswith("start ")]) == 4,
+               "a second call for a root reuses its warm server", str(events(log)))
+    finally:
+        stop_shim(proc)
+    expect(len([e for e in events(log) if e.startswith("stop ")]) == 4,
+           "every server stops when the shim exits", str(events(log)))
+
+
+def test_server_cap(tmp: Path) -> None:
+    files = [make_checkout((tmp / "cap" / name).resolve(), git_is_file=True) for name in ("a", "b", "c")]
+    log = tmp / "cap.log"
+    proc = start_shim(tmp, tmp / "cap", log, FOUNDRY_LSP_MAX_SERVERS="2", FOUNDRY_LSP_IDLE_S="0")
+    try:
+        rpc(proc, {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+        # Use a, then b, then a again, so b is the least recently used server when c starts.
+        for i, f in enumerate([files[0], files[1], files[0], files[2]]):
+            call(proc, 10 + i, "lsp_hover", {"file": str(f), "line": 1, "character": 1})
+            time.sleep(0.02)
+        stops = [e for e in events(log) if e.startswith("stop ")]
+        expect(stops == [f"stop {files[1].parent}"], "the cap stops the least recently used server", str(events(log)))
+        res = call(proc, 20, "lsp_hover", {"file": str(files[1]), "line": 1, "character": 1})
+        expect(not res["isError"], "a stopped server starts again on the next call", str(res))
+    finally:
+        stop_shim(proc)
+
+
+def test_idle_stop(tmp: Path) -> None:
+    go_file = make_checkout((tmp / "idle" / "a").resolve(), git_is_file=True)
+    log = tmp / "idle.log"
+    proc = start_shim(tmp, tmp / "idle", log, FOUNDRY_LSP_IDLE_S="0.4")
+    try:
+        rpc(proc, {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+        call(proc, 2, "lsp_hover", {"file": str(go_file), "line": 1, "character": 1})
+        expect(not [e for e in events(log) if e.startswith("stop ")], "a server stays warm right after a call")
+        expect(wait_for(lambda: f"stop {go_file.parent}" in events(log)),
+               "an idle server stops after FOUNDRY_LSP_IDLE_S", str(events(log)))
+        res = call(proc, 3, "lsp_hover", {"file": str(go_file), "line": 1, "character": 1})
+        expect(not res["isError"] and len([e for e in events(log) if e.startswith("start ")]) == 2,
+               "a call after the idle stop starts a new server", str(events(log)))
+    finally:
+        stop_shim(proc)
+
+
+def test_removed_worktree(tmp: Path) -> None:
+    gone_file = make_checkout((tmp / "gone" / "a").resolve(), git_is_file=True)
+    log = tmp / "gone.log"
+    # No idle stop: a server must still stop when its worktree is removed.
+    proc = start_shim(tmp, tmp / "gone", log, FOUNDRY_LSP_IDLE_S="0", FOUNDRY_LSP_REAP_S="0.2")
+    try:
+        rpc(proc, {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+        call(proc, 2, "lsp_hover", {"file": str(gone_file), "line": 1, "character": 1})
+        time.sleep(0.6)
+        expect(not [e for e in events(log) if e.startswith("stop ")], "with no idle stop, a server stays warm")
+        root = gone_file.parent
+        shutil.rmtree(root.parent)
+        expect(wait_for(lambda: f"stop {root}" in events(log)),
+               "the server of a removed worktree stops, with no idle stop", str(events(log)))
+    finally:
+        stop_shim(proc)
+
+
+def test_mock_lsp(tmp: Path) -> None:
+    fake = tmp / "fake_lsp.py"
+    fake.write_text(FAKE_LSP)
+    repo = tmp / "repo"
+    mod = repo / "svc"
+    mod.mkdir(parents=True)
+    (mod / "go.mod").write_text("module example.com/svc\n\ngo 1.25\n")
+    go_file = mod / "main.go"
+    go_file.write_text('package main\n\nfunc Hello() string {\n\treturn "hi"\n}\n')
+
+    env = dict(os.environ, FOUNDRY_LSP_GO_CMD=f"{sys.executable} {fake}")
+    proc = subprocess.Popen(
+        [sys.executable, str(LSP_MCP), "--lang", "go", "--root", str(repo)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+    )
+    try:
+        init = rpc(proc, {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}})
+        expect(init.get("result", {}).get("serverInfo", {}).get("name") == "foundry-lsp-mcp",
+               "initialize returns serverInfo", str(init))
+        expect("absolute path" in init.get("result", {}).get("instructions", ""),
+               "initialize returns the instructions", str(init))
+
+        tools = rpc(proc, {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
+        names = [t["name"] for t in tools["result"]["tools"]]
+        expect(names == ["lsp_definition", "lsp_references", "lsp_hover", "lsp_document_symbols", "lsp_workspace_symbols"],
+               "tools/list exposes all 5 LSP tools", str(names))
+
+        defn = rpc(proc, {"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                          "params": {"name": "lsp_definition", "arguments": {"file": str(go_file), "line": 3, "character": 6}}})
+        text = defn["result"]["content"][0]["text"]
+        expect(not defn["result"]["isError"] and text.startswith(f"{go_file.resolve()}:3:6") and "func Hello()" in text,
+               "lsp_definition returns an absolute 1-indexed location and snippet", text)
+        again = call(proc, 30, "lsp_hover", {"file": text.split(":")[0], "line": 3, "character": 6})
+        expect(not again["isError"], "a path from a result goes into the next call as it is", str(again))
+
+        refs = rpc(proc, {"jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                          "params": {"name": "lsp_references", "arguments": {"file": str(go_file), "line": 3, "character": 6}}})
+        rtext = refs["result"]["content"][0]["text"]
+        expect(not refs["result"]["isError"] and f"{go_file.resolve()}:1:1" in rtext and f"{go_file.resolve()}:3:6" in rtext,
+               "lsp_references returns all reference locations", rtext)
+
+        hov1 = rpc(proc, {"jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                          "params": {"name": "lsp_hover", "arguments": {"file": str(go_file), "line": 3, "character": 6}}})
+        htext1 = hov1["result"]["content"][0]["text"]
+        expect("func Hello() string" in htext1, "lsp_hover returns markdown hover", htext1)
+
+        # Modify file on disk and verify didChange updates length.
+        go_file.write_text('package main\n\nfunc Hello() string {\n\treturn "hello world"\n}\n')
+        os.utime(go_file, ns=(go_file.stat().st_atime_ns, go_file.stat().st_mtime_ns + 1_000_000))
+        hov2 = rpc(proc, {"jsonrpc": "2.0", "id": 6, "method": "tools/call",
+                          "params": {"name": "lsp_hover", "arguments": {"file": str(go_file), "line": 3, "character": 6}}})
+        htext2 = hov2["result"]["content"][0]["text"]
+        expect(htext1 != htext2, "file change triggers textDocument/didChange", f"{htext1} vs {htext2}")
+
+        syms = rpc(proc, {"jsonrpc": "2.0", "id": 7, "method": "tools/call",
+                          "params": {"name": "lsp_document_symbols", "arguments": {"file": str(go_file)}}})
+        stext = syms["result"]["content"][0]["text"]
+        expect("Function Hello (func() string)  L3-L5" in stext, "lsp_document_symbols formats hierarchy", stext)
+
+        wsyms = rpc(proc, {"jsonrpc": "2.0", "id": 8, "method": "tools/call",
+                           "params": {"name": "lsp_workspace_symbols", "arguments": {"query": "Hello", "file": str(go_file)}}})
+        wtext = wsyms["result"]["content"][0]["text"]
+        expect(f"Function Sym_Hello [demo]  {go_file.resolve()}:3" in wtext, "lsp_workspace_symbols formats matches", wtext)
+
+        rel = call(proc, 9, "lsp_hover", {"file": "svc/main.go", "line": 3, "character": 6})
+        expect(rel["isError"] and "absolute path" in rel["content"][0]["text"],
+               "a relative path is refused", str(rel))
+        nofile = call(proc, 10, "lsp_workspace_symbols", {"query": "Hello"})
+        expect(nofile["isError"] and "`file`" in nofile["content"][0]["text"],
+               "lsp_workspace_symbols without a file is refused", str(nofile))
+    finally:
+        assert proc.stdin is not None
+        proc.stdin.close()
+        proc.wait(timeout=5)
+
+
+def test_real_gopls(tmp: Path) -> None:
+    if not shutil.which("gopls"):
+        print("skip real gopls smoke test (gopls not installed)")
+        return
+    repo = tmp / "gorepo"
+    repo.mkdir()
+    (repo / "go.mod").write_text("module example.com/demo\n\ngo 1.21\n")
+    (repo / "main.go").write_text(
+        "package main\n\nfunc Greet(name string) string {\n\treturn name\n}\n\nfunc main() {\n\t_ = Greet(\"a\")\n}\n"
+    )
+    proc = subprocess.Popen(
+        [sys.executable, str(LSP_MCP), "--lang", "go", "--root", str(repo)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        rpc(proc, {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+        defn = rpc(proc, {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                          "params": {"name": "lsp_definition", "arguments": {"file": str(repo / "main.go"), "line": 8, "character": 7}}})
+        text = defn["result"]["content"][0]["text"]
+        expect(not defn["result"]["isError"] and "main.go:3:6" in text,
+               "real gopls lsp_definition resolves Greet call to line 3", text)
+        syms = rpc(proc, {"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                          "params": {"name": "lsp_document_symbols", "arguments": {"file": str(repo / "main.go")}}})
+        stext = syms["result"]["content"][0]["text"]
+        expect(not syms["result"]["isError"] and "Greet" in stext and "main" in stext,
+               "real gopls lsp_document_symbols lists Greet and main", stext)
+    finally:
+        assert proc.stdin is not None
+        proc.stdin.close()
+        proc.wait(timeout=5)
+
+
+def main() -> int:
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        test_mock_lsp(tmp)
+        test_worktrees(tmp)
+        test_server_cap(tmp)
+        test_idle_stop(tmp)
+        test_removed_worktree(tmp)
+        test_real_gopls(tmp)
+    print(f"\n{FAILS} failure(s)")
+    return 1 if FAILS else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

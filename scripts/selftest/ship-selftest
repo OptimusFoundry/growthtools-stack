@@ -1,0 +1,1211 @@
+#!/usr/bin/env python3
+"""Selftest for scripts/ship (stdlib unittest).
+
+Puts a fake `gh` first on PATH. It answers from fixture JSON and logs every call. A local HTTP
+server stands in for Aijira's public API, so the test touches no network and no real repo. A
+throwaway git repo with a bare origin stands in for the PR's branch.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SHIP = os.path.join(HERE, "ship")
+REVIEW_STAMP = os.path.join(HERE, "review-stamp")
+LIB = os.path.join(HERE, "lib")
+if LIB not in sys.path:
+    sys.path.insert(0, LIB)
+import ship_stamp  # noqa: E402
+
+FAKE_GH = '''#!%(py)s
+import json, os, sys
+fx = os.environ["GH_FIXTURE"]
+args = sys.argv[1:]
+with open(os.path.join(fx, "calls.log"), "a") as f:
+    f.write(" ".join(args).replace("\\n", "\\\\n") + "\\n")
+
+def read(name, default=None):
+    try:
+        with open(os.path.join(fx, name)) as f:
+            return f.read()
+    except OSError:
+        return default
+
+flaky = "flaky_" + "_".join(args[:2])
+n = int(read(flaky, "0"))
+if n > 0:
+    with open(os.path.join(fx, flaky), "w") as f:
+        f.write(str(n - 1))
+    sys.stderr.write("HTTP 500: Internal Server Error (https://api.github.com/graphql)\\n")
+    sys.exit(1)
+
+if args[:2] == ["pr", "view"]:
+    pr = json.loads(read("pr.json"))
+    fields = args[args.index("--json") + 1].split(",")
+    print(json.dumps({k: pr[k] for k in fields if k in pr}))
+elif args[:2] == ["pr", "merge"]:
+    if read("merge_fails"):
+        sys.stderr.write("merge blocked by required checks\\n")
+        sys.exit(1)
+    pr = json.loads(read("pr.json"))
+    pr["state"] = "MERGED"
+    with open(os.path.join(fx, "pr.json"), "w") as f:
+        json.dump(pr, f)
+elif args[:2] == ["run", "list"]:
+    n = int(read("list_count", "0"))
+    with open(os.path.join(fx, "list_count"), "w") as f:
+        f.write(str(n + 1))
+    names = sorted(x for x in os.listdir(fx) if x.startswith("runs_"))
+    print(read(names[min(n, len(names) - 1)]))
+elif args[:2] == ["run", "view"] and "--log-failed" in args:
+    if "--job" in args:
+        sys.stdout.write(read("failed_job_" + args[args.index("--job") + 1], ""))
+    else:
+        sys.stdout.write(read("failed_" + args[2], ""))
+elif args[:2] == ["run", "view"]:
+    # view_<id>_<n>.json answer in turn; the last one repeats. None: one passing test job.
+    rid = args[2]
+    names = sorted(x for x in os.listdir(fx) if x.startswith("view_" + rid + "_"))
+    if not names:
+        print(json.dumps({"status": "completed", "conclusion": "success", "url": "https://gh/run/" + rid,
+                          "jobs": [{"databaseId": int(rid) * 10, "name": "test", "status": "completed",
+                                    "conclusion": "success"}]}))
+    else:
+        n = int(read("viewcount_" + rid, "0"))
+        with open(os.path.join(fx, "viewcount_" + rid), "w") as f:
+            f.write(str(n + 1))
+        print(read(names[min(n, len(names) - 1)]))
+elif args[:1] == ["api"]:
+    code = int(read("api_fails", "0"))
+    if code:
+        sys.stderr.write(read("api_err", "HTTP 403: Resource not accessible") + "\\n")
+    sys.exit(code)
+else:
+    sys.stderr.write("fake gh: unexpected " + " ".join(args) + "\\n")
+    sys.exit(3)
+'''
+
+MERGED_SHA = "abc1234567890abc1234567890abc1234567890a"
+RUNS = [{"databaseId": 11, "workflowName": "Build and Deploy acme-server", "status": "completed", "conclusion": "success"},
+        {"databaseId": 12, "workflowName": "harness", "status": "completed", "conclusion": "success"}]
+
+
+VIEW = "run view %d --json jobs,status,conclusion,url"
+
+WORKFLOW_PATHS = """name: core
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'services/**'   # the service
+      - "contracts/**"
+      - '!services/**/*.md'
+  workflow_dispatch:
+jobs:
+  test:
+    runs-on: ubuntu-latest
+"""
+
+WORKFLOW_IGNORE = """name: web
+"on":
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - '**.md'
+      - docs/**
+  pull_request:
+jobs: {}
+"""
+
+WORKFLOW_TAGS = """on:
+  push:
+    tags: ['v*']
+jobs: {}
+"""
+
+# history actions per ticket; a key not listed answers 404.
+AIJIRA = {"ABC-1": ["create", "claim", "move"], "ABC-2": ["create", "claim"], "ABC-3": ["create", "edit"]}
+
+
+class Aijira(BaseHTTPRequestHandler):
+    def do_GET(self):
+        key = self.path.rsplit("/", 1)[-1]
+        if key not in AIJIRA:
+            self.send_response(404)
+            self.end_headers()
+            return
+        body = json.dumps({"item": {"key": key, "history": [{"action": a} for a in AIJIRA[key]]}}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args):
+        pass
+
+
+def git(cwd, *args):
+    env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t")
+    return subprocess.run(["git", *args], cwd=cwd, env=env, check=True, capture_output=True, text=True).stdout.strip()
+
+
+class ShipTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = os.path.realpath(tempfile.mkdtemp(prefix="ship-selftest-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.bin = os.path.join(self.tmp, "bin")
+        self.fx = os.path.join(self.tmp, "fx")
+        self.repo = os.path.join(self.tmp, "repo")
+        origin = os.path.join(self.tmp, "origin.git")
+        for d in (self.bin, self.fx, self.repo):
+            os.makedirs(d)
+        git(self.tmp, "init", "-q", "--bare", "-b", "main", origin)
+        git(self.repo, "init", "-q", "-b", "feat")
+        git(self.repo, "remote", "add", "origin", origin)
+        with open(os.path.join(self.repo, "a.txt"), "w") as f:
+            f.write("a\n")
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "init")
+        git(self.repo, "push", "-q", "origin", "feat")
+        gh = os.path.join(self.bin, "gh")
+        with open(gh, "w") as f:
+            f.write(FAKE_GH % {"py": sys.executable})
+        os.chmod(gh, 0o755)
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Aijira)
+        # The default 0.5 s poll makes every shutdown() wait that long.
+        threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        self.write_pr("OPEN")
+        self.write_runs(RUNS)
+
+    files = ("src/a.go",)
+
+    def write_pr(self, state, head=None, title="feat(ABC-1): add export", body="Adds export.",
+                 commits=("Ticket: ABC-1", "Ticket: ABC-2"), branch="feat"):
+        pr = {"number": 7, "baseRefName": "main", "headRefName": branch, "headRefOid": head or git(self.repo, "rev-parse", "HEAD"),
+              "state": state, "mergeCommit": {"oid": MERGED_SHA}, "title": title, "body": body,
+              "commits": [{"messageHeadline": "x", "messageBody": b} for b in commits],
+              "files": [{"path": f} for f in self.files]}
+        self.write("pr.json", json.dumps(pr))
+
+    def write(self, name, text):
+        with open(os.path.join(self.fx, name), "w") as f:
+            f.write(text)
+
+    def write_runs(self, runs, name="runs_0.json"):
+        self.write(name, json.dumps(runs))
+
+    def write_view(self, rid, n, status, jobs, conclusion=None):
+        """The n-th answer of `gh run view RID --json`; each job is (name, status, conclusion)."""
+        self.write("view_%s_%d.json" % (rid, n), json.dumps({
+            "status": status, "conclusion": conclusion, "url": "https://gh/run/%s" % rid,
+            "jobs": [{"databaseId": rid * 100 + i, "name": name, "status": st, "conclusion": c}
+                     for i, (name, st, c) in enumerate(jobs)]}))
+
+    def write_workflow(self, name, text):
+        d = os.path.join(self.repo, ".github", "workflows")
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, name), "w") as f:
+            f.write(text)
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "workflow " + name)
+        git(self.repo, "push", "-q", "origin", "feat")
+        self.write_pr("OPEN")
+
+    def ship(self, *args, wait="2", check_stamps=False, cwd=None):
+        env = dict(os.environ, PATH=self.bin + os.pathsep + os.environ["PATH"], GH_FIXTURE=self.fx,
+                   AIJIRA_URL="http://127.0.0.1:%d" % self.server.server_address[1],
+                   SHIP_WAIT_SECONDS=wait, SHIP_POLL_SECONDS="0.01", SHIP_WATCH_POLL_SECONDS="0.01",
+                   SHIP_RETRY_BASE_SECONDS="0.01")
+        env.pop("HARNESS_STATE_DIR", None)
+        if check_stamps:
+            env.pop("SHIP_SKIP_STAMPS", None)
+        else:
+            env["SHIP_SKIP_STAMPS"] = "1"
+        p = subprocess.run([sys.executable, SHIP, *args], cwd=cwd or self.repo, env=env, capture_output=True, text=True, timeout=60)
+        return p.returncode, p.stdout, p.stderr
+
+    def calls(self):
+        with open(os.path.join(self.fx, "calls.log")) as f:
+            return f.read().splitlines()
+
+    def merged(self):
+        return any(c.startswith("pr merge") for c in self.calls())
+
+    def merge_call(self):
+        return next(c for c in self.calls() if c.startswith("pr merge"))
+
+    def test_success_squashes_and_watches_every_run(self):
+        code, out, err = self.ship()
+        self.assertEqual(code, 0, out + err)
+        # This repo has the PR's branch checked out, so the merge keeps it and ship deletes the remote ref.
+        self.assertEqual(self.merge_call(), "pr merge 7 --squash --subject feat(ABC-1): add export "
+                         "--body Adds export.\\n\\nTicket: ABC-1\\nTicket: ABC-2\\n")
+        self.assertIn("api -X DELETE repos/{owner}/{repo}/git/refs/heads/feat", self.calls())
+        self.assertTrue(any(c.startswith("run list --branch main --commit " + MERGED_SHA) for c in self.calls()))
+        self.assertIn(VIEW % 11, self.calls())
+        self.assertIn(VIEW % 12, self.calls())
+        self.assertIn("passed", out)
+        self.assertIn("ship: SHIP_SKIP_STAMPS is set; stamp checks skipped (selftests only)", err)
+
+    def test_a_branch_no_worktree_has_is_deleted_by_gh(self):
+        git(self.repo, "branch", "other")
+        self.write_pr("OPEN", branch="other")
+        code, out, err = self.ship()
+        self.assertEqual(code, 0, out + err)
+        self.assertTrue(self.merge_call().endswith(" --delete-branch"), self.merge_call())
+        self.assertFalse(any(c.startswith("api ") for c in self.calls()))
+
+    def linked_worktree(self, branch="linked"):
+        wt = os.path.join(self.tmp, "wt-" + branch)
+        git(self.repo, "worktree", "add", "-q", "-b", branch, wt)
+        git(wt, "push", "-q", "origin", branch)
+        self.write_pr("OPEN", branch=branch, head=git(wt, "rev-parse", "HEAD"))
+        return wt
+
+    def test_a_merged_linked_worktree_is_removed_with_its_branch(self):
+        wt = self.linked_worktree()
+        code, out, err = self.ship()
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("removed the merged worktree", out)
+        self.assertFalse(os.path.exists(wt))
+        self.assertNotIn("linked", git(self.repo, "branch", "--list", "linked"))
+
+    def test_the_worktree_ship_runs_in_stays(self):
+        wt = self.linked_worktree()
+        code, out, err = self.ship(cwd=wt)
+        self.assertEqual(code, 0, out + err)
+        self.assertTrue(os.path.isdir(wt))
+        self.assertIn("prune-worktrees --apply", err)
+
+    def test_a_failed_remote_branch_delete_is_only_a_warning(self):
+        self.write("api_fails", "1")
+        code, out, err = self.ship()
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("could not delete the remote branch feat", err)
+
+    def test_an_already_deleted_remote_branch_is_not_a_warning(self):
+        self.write("api_fails", "1")
+        self.write("api_err", "HTTP 422: Reference does not exist")
+        code, out, err = self.ship()
+        self.assertEqual(code, 0, out + err)
+        self.assertNotIn("could not delete", err)
+
+    def test_finished_detect_job_before_tests_are_listed_is_not_done(self):
+        # GitHub lists a job only once its needs finish: first only detect-affected, then the tests.
+        self.write_view(11, 0, "in_progress", [("detect-affected", "completed", "success")])
+        self.write_view(11, 1, "in_progress", [("detect-affected", "completed", "success"), ("test", "in_progress", None)])
+        self.write_view(11, 2, "in_progress", [("detect-affected", "completed", "success"), ("test", "completed", "success"),
+                                               ("deploy", "queued", None)])
+        code, out, err = self.ship()
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(self.calls().count(VIEW % 11), 3)
+        self.assertIn("deploy continues asynchronously", out)
+
+    def test_a_running_deploy_job_does_not_block(self):
+        self.write_view(11, 0, "in_progress", [("test", "in_progress", None), ("deploy", "queued", None)])
+        self.write_view(11, 1, "in_progress", [("test", "completed", "success"), ("deploy", "in_progress", None)])
+        code, out, err = self.ship()
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("deploy continues asynchronously", out)
+        self.assertIn("https://gh/run/11", out)
+        self.assertEqual(self.calls().count(VIEW % 11), 2)
+
+    def test_a_queued_run_without_jobs_is_not_done(self):
+        self.write_view(11, 0, "queued", [])
+        self.write_view(11, 1, "completed", [("test", "completed", "success")], "success")
+        code, out, err = self.ship()
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(self.calls().count(VIEW % 11), 2)
+
+    def test_wait_deploy_waits_for_the_deploy_job(self):
+        self.write_view(11, 0, "in_progress", [("test", "completed", "success"), ("deploy", "in_progress", None)])
+        self.write_view(11, 1, "in_progress", [("test", "completed", "success"), ("deploy", "in_progress", None)])
+        self.write_view(11, 2, "completed", [("test", "completed", "success"), ("deploy", "completed", "success")],
+                        "success")
+        code, out, err = self.ship("--wait-deploy")
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("deploy jobs included", out)
+        self.assertEqual(self.calls().count(VIEW % 11), 3)
+
+    def test_wait_deploy_fails_on_a_failed_deploy_job(self):
+        self.write_view(11, 0, "completed", [("test", "completed", "success"), ("deploy", "completed", "failure")],
+                        "failure")
+        code, out, _ = self.ship("--wait-deploy", "7")
+        self.assertEqual(code, 1)
+        self.assertIn("job deploy", out)
+
+    def test_a_failed_deploy_job_without_wait_deploy_is_a_warning(self):
+        self.write_view(11, 0, "completed", [("test", "completed", "success"), ("deploy", "completed", "failure")],
+                        "failure")
+        code, out, err = self.ship()
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("deploy job(s) failed", err)
+
+    def test_a_failed_test_job_exits_before_the_other_jobs_finish(self):
+        self.write_view(11, 0, "in_progress", [("unit", "completed", "failure"), ("integ", "in_progress", None)])
+        self.write("failed_job_1100", "".join("job line %d\n" % i for i in range(1, 81)))
+        code, out, _ = self.ship()
+        self.assertEqual(code, 1)
+        self.assertIn("job unit failed", out)
+        self.assertIn("job line 80", out)
+        self.assertNotIn("job line 20\n", out)
+        self.assertIn("run view --job 1100 --log-failed", self.calls())
+        self.assertEqual(self.calls().count(VIEW % 11), 1)
+
+    def test_a_transient_http_500_is_retried(self):
+        self.write("flaky_run_view", "2")
+        code, out, err = self.ship()
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("retrying", err)
+
+    def test_a_persistent_http_500_gives_up_after_three_tries(self):
+        self.write("flaky_run_view", "9")
+        code, _, err = self.ship()
+        self.assertEqual(code, 1)
+        self.assertEqual(sum(c.startswith("run view") for c in self.calls()), 3)
+        self.assertIn("HTTP 500", err)
+
+    def test_no_ci_skips_the_watch(self):
+        code, out, err = self.ship("--no-ci")
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("--no-ci", out)
+        self.assertFalse(any(c.startswith("run ") for c in self.calls()))
+
+    def test_files_no_workflow_matches_skip_the_wait(self):
+        self.files = ("docs/guide.md", "README.md", "services/core/NOTES.md")
+        self.write_workflow("core.yml", WORKFLOW_PATHS)
+        self.write_workflow("web.yml", WORKFLOW_IGNORE)
+        self.write_workflow("tags.yml", WORKFLOW_TAGS)
+        code, out, err = self.ship(wait="30")
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("no workflow matches these paths", out)
+        self.assertFalse(any(c.startswith("run ") for c in self.calls()))
+
+    def test_a_matching_file_still_watches(self):
+        self.files = ("docs/guide.md", "services/core/main.go")
+        self.write_workflow("core.yml", WORKFLOW_PATHS)
+        code, out, err = self.ship()
+        self.assertEqual(code, 0, out + err)
+        self.assertNotIn("no workflow matches", out)
+        self.assertTrue(any(c.startswith("run list") for c in self.calls()))
+
+    def test_a_workflow_without_filters_still_watches(self):
+        self.files = ("docs/guide.md",)
+        self.write_workflow("core.yml", WORKFLOW_PATHS)
+        self.write_workflow("all.yml", "on: [push, pull_request]\njobs: {}\n")
+        code, out, err = self.ship()
+        self.assertEqual(code, 0, out + err)
+        self.assertTrue(any(c.startswith("run list") for c in self.calls()))
+
+    def test_an_unparsable_workflow_falls_back_to_the_wait(self):
+        self.files = ("docs/guide.md",)
+        self.write_workflow("core.yml", WORKFLOW_PATHS)
+        self.write_workflow("odd.yml", "on: {push: {paths: [x]}}\njobs: {}\n")
+        code, out, err = self.ship()
+        self.assertEqual(code, 0, out + err)
+        self.assertNotIn("no workflow matches", out)
+        self.assertTrue(any(c.startswith("run list") for c in self.calls()))
+
+    def test_runs_that_appear_late_are_found(self):
+        self.write_runs([], "runs_0.json")
+        self.write_runs(RUNS[:1], "runs_1.json")
+        self.write_runs(RUNS, "runs_2.json")
+        code, out, err = self.ship("7")
+        self.assertEqual(code, 0, out + err)
+        self.assertIn(VIEW % 12, self.calls())
+
+    def test_no_runs_means_no_ci_and_exit_zero(self):
+        self.write_runs([])
+        code, out, _ = self.ship(wait="0.2")  # several polls at 0.01 s; the wait length proves nothing more
+        self.assertEqual(code, 0)
+        self.assertIn("no CI for this change", out)
+        self.assertFalse(any(c.startswith("run view") for c in self.calls()))
+
+    def test_failure_prints_last_60_log_lines_and_the_next_step(self):
+        self.write_view(11, 0, "completed", [("test", "completed", "failure")], "failure")
+        self.write("failed_11", "".join("log line %d\n" % i for i in range(1, 101)))
+        code, out, _ = self.ship()
+        self.assertEqual(code, 1)
+        self.assertIn("log line 100", out)
+        self.assertIn("log line 41", out)
+        self.assertNotIn("log line 40\n", out)
+        self.assertIn("fix card", out)
+        self.assertIn("revert", out)
+        self.assertIn(VIEW % 12, self.calls())
+
+    def test_uncommitted_work_is_refused_before_the_merge(self):
+        with open(os.path.join(self.repo, "a.txt"), "w") as f:
+            f.write("changed\n")
+        code, _, err = self.ship()
+        self.assertEqual(code, 1)
+        self.assertIn("uncommitted", err)
+        self.assertFalse(self.merged())
+
+    def test_unpushed_commit_is_refused_before_the_merge(self):
+        with open(os.path.join(self.repo, "a.txt"), "w") as f:
+            f.write("changed\n")
+        git(self.repo, "commit", "-q", "-am", "local only")
+        code, _, err = self.ship()
+        self.assertEqual(code, 1)
+        self.assertIn("push it", err)
+        self.assertFalse(self.merged())
+
+    def test_a_blocked_merge_fails_loud_and_watches_nothing(self):
+        self.write("merge_fails", "1")
+        code, _, err = self.ship()
+        self.assertEqual(code, 1)
+        self.assertIn("required checks", err)
+        self.assertFalse(any(c.startswith("run ") for c in self.calls()))
+
+    def test_a_closed_pr_is_refused(self):
+        self.write_pr("CLOSED")
+        code, _, err = self.ship()
+        self.assertEqual(code, 1)
+        self.assertIn("CLOSED", err)
+        self.assertFalse(self.merged())
+
+    def test_ticket_lines_already_in_the_body_are_not_repeated(self):
+        self.write_pr("OPEN", body="Adds export.\n\nTicket: ABC-2", commits=("Ticket: ABC-1, ABC-2",))
+        code, out, err = self.ship()
+        self.assertEqual(code, 0, out + err)
+        self.assertTrue(self.merge_call().endswith("--body Adds export.\\n\\nTicket: ABC-2\\nTicket: ABC-1\\n"))
+
+    def test_a_comma_separated_ticket_line_in_the_body_counts_for_each_key(self):
+        self.write_pr("OPEN", body="Adds export.\n\nTicket: ABC-1, ABC-2", commits=("Ticket: ABC-1", "Ticket: ABC-2"))
+        code, out, err = self.ship()
+        self.assertEqual(code, 0, out + err)
+        self.assertTrue(self.merge_call().endswith("--body Adds export.\\n\\nTicket: ABC-1, ABC-2\\n"))
+
+    def test_a_title_without_a_ticket_key_is_refused(self):
+        for title in ("feat: add export", "feat(web): add export", "add export"):
+            self.write_pr("OPEN", title=title)
+            code, _, err = self.ship()
+            self.assertEqual(code, 1, title)
+            self.assertIn("<type>(<KEY>): <subject>", err)
+        self.assertFalse(self.merged())
+
+    def test_an_unclaimed_ticket_is_refused(self):
+        self.write_pr("OPEN", commits=("Ticket: ABC-3",))
+        code, _, err = self.ship()
+        self.assertEqual(code, 1)
+        self.assertIn("ABC-3 was never claimed", err)
+        self.assertIn("scripts/tickets claim ABC-3", err)
+        self.assertFalse(self.merged())
+
+    def test_an_unknown_ticket_is_refused(self):
+        self.write_pr("OPEN", title="fix(ABC-9): x", commits=())
+        code, _, err = self.ship()
+        self.assertEqual(code, 1)
+        self.assertIn("ABC-9 does not exist", err)
+        self.assertFalse(self.merged())
+
+
+class StampGateTests(unittest.TestCase):
+    def setUp(self):
+        self._orig_state_dir = os.environ.pop("HARNESS_STATE_DIR", None)
+        self.tmp = os.path.realpath(tempfile.mkdtemp(prefix="ship-stamp-gate-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.bin = os.path.join(self.tmp, "bin")
+        self.fx = os.path.join(self.tmp, "fx")
+        self.repo = os.path.join(self.tmp, "repo")
+        origin = os.path.join(self.tmp, "origin.git")
+        for d in (self.bin, self.fx, self.repo):
+            os.makedirs(d)
+        git(self.tmp, "init", "-q", "--bare", "-b", "main", origin)
+        git(self.repo, "init", "-q", "-b", "main")
+        git(self.repo, "remote", "add", "origin", origin)
+        self._write_repo_file(self.repo, "services/core/a.go", "package core\n\nfunc A() int { return 1 }\n")
+        self._write_repo_file(self.repo, "webapp/src/App.tsx", "export const App = () => 1;\n")
+        self._write_repo_file(self.repo, "docs/README.md", "# Docs\n")
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "init")
+        git(self.repo, "push", "-q", "-u", "origin", "main")
+        git(self.repo, "checkout", "-q", "-b", "feat")
+
+        gh = os.path.join(self.bin, "gh")
+        with open(gh, "w") as f:
+            f.write(FAKE_GH % {"py": sys.executable})
+        os.chmod(gh, 0o755)
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Aijira)
+        threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        self.write_runs(RUNS)
+
+    def tearDown(self):
+        if self._orig_state_dir is not None:
+            os.environ["HARNESS_STATE_DIR"] = self._orig_state_dir
+        else:
+            os.environ.pop("HARNESS_STATE_DIR", None)
+
+    def _write_repo_file(self, repo, relpath, content):
+        full = os.path.join(repo, relpath)
+        os.makedirs(os.path.dirname(full), exist_ok=True)
+        with open(full, "w", encoding="utf-8") as f:
+            f.write(content)
+
+    def commit_and_push(self, files, message="change", repo=None, branch="feat"):
+        target = repo or self.repo
+        for relpath, content in files.items():
+            self._write_repo_file(target, relpath, content)
+        git(target, "add", "-A")
+        git(target, "commit", "-q", "-m", message)
+        git(target, "push", "-q", "origin", branch)
+        return git(target, "rev-parse", "HEAD")
+
+    def write(self, name, text):
+        with open(os.path.join(self.fx, name), "w") as f:
+            f.write(text)
+
+    def write_runs(self, runs, name="runs_0.json"):
+        self.write(name, json.dumps(runs))
+
+    def write_pr(self, head=None, branch="feat", files=("services/core/a.go",), repo=None, base="main"):
+        target = repo or self.repo
+        pr = {
+            "number": 7,
+            "baseRefName": base,
+            "headRefName": branch,
+            "headRefOid": head or git(target, "rev-parse", "HEAD"),
+            "state": "OPEN",
+            "mergeCommit": {"oid": MERGED_SHA},
+            "title": "feat(ABC-1): add export",
+            "body": "Adds export.",
+            "commits": [{"messageHeadline": "x", "messageBody": "Ticket: ABC-1"}],
+            "files": [{"path": f} for f in files],
+        }
+        self.write("pr.json", json.dumps(pr))
+
+    def run_ship(self, *args, check_stamps=True, cwd=None):
+        env = dict(
+            os.environ,
+            PATH=self.bin + os.pathsep + os.environ["PATH"],
+            GH_FIXTURE=self.fx,
+            AIJIRA_URL="http://127.0.0.1:%d" % self.server.server_address[1],
+            SHIP_WAIT_SECONDS="2",
+            SHIP_POLL_SECONDS="0.01",
+            SHIP_WATCH_POLL_SECONDS="0.01",
+            SHIP_RETRY_BASE_SECONDS="0.01",
+        )
+        env.pop("HARNESS_STATE_DIR", None)
+        if check_stamps:
+            env.pop("SHIP_SKIP_STAMPS", None)
+        else:
+            env["SHIP_SKIP_STAMPS"] = "1"
+        p = subprocess.run(
+            [sys.executable, SHIP, "--no-ci", *args],
+            cwd=cwd or self.repo,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        return p.returncode, p.stdout, p.stderr
+
+    def calls(self):
+        log = os.path.join(self.fx, "calls.log")
+        if not os.path.exists(log):
+            return []
+        with open(log) as f:
+            return f.read().splitlines()
+
+    def merged(self):
+        return any(c.startswith("pr merge") for c in self.calls())
+
+    def test_docs_harness_scripts_only_pr_merges_without_stamps(self):
+        head = self.commit_and_push({
+            "docs/a.md": "# guide\n",
+            "scripts/foo": "#!/bin/sh\n",
+            ".claude/x.md": "# agent\n",
+        })
+        self.write_pr(head=head, files=("docs/a.md", "scripts/foo", ".claude/x.md"))
+        code, out, err = self.run_ship()
+        self.assertEqual(code, 0, out + err)
+        self.assertTrue(self.merged())
+
+    def test_go_pr_missing_go_and_qa_stamps_refuses_merge(self):
+        head = self.commit_and_push({"services/core/a.go": "package core\n\nfunc A() int { return 2 }\n"})
+        self.write_pr(head=head)
+        code, out, err = self.run_ship()
+        self.assertEqual(code, 1, out + err)
+        self.assertFalse(self.merged())
+        self.assertIn("scripts/gate --changed --integ", err)
+        self.assertIn("scripts/review-stamp", err)
+
+    def _review_stamp(self, *args):
+        env = dict(os.environ)
+        return subprocess.run([sys.executable, REVIEW_STAMP, *args], cwd=self.repo, env=env,
+                              capture_output=True, text=True, timeout=60)
+
+    def _slices_with_go_stamp(self):
+        base = git(self.repo, "rev-parse", "HEAD")
+        c1 = self.commit_and_push({"services/core/a.go": "package core\n\nfunc A() int { return 11 }\n"}, "slice 1")
+        c2 = self.commit_and_push({"services/core/b.go": "package core\n\nfunc B() int { return 12 }\n"}, "slice 2")
+        return base, c1, c2
+
+    def _stamp_go(self, head):
+        fps = ship_stamp.fingerprints_commit(self.repo, head)
+        ship_stamp.write_stamp(self.repo, "go", fps["go"], {"scopes": ["backend"]})
+
+    def test_range_stamps_covering_every_slice_merge(self):
+        base, c1, c2 = self._slices_with_go_stamp()
+        for start, end in ((base, c1), (c1, c2)):
+            rs = self._review_stamp("--range", f"{start}..{end}", "--reviewers", "code-reviewer,test-auditor")
+            self.assertEqual(rs.returncode, 0, rs.stdout + rs.stderr)
+        head = self.commit_and_push({"docs/notes.md": "# notes\n"}, "docs after review")
+        self._stamp_go(head)
+        unc = self._review_stamp("--uncovered")
+        self.assertEqual(unc.returncode, 0, unc.stdout + unc.stderr)
+        self.write_pr(head=head, files=("services/core/a.go", "services/core/b.go", "docs/notes.md"))
+        code, out, err = self.run_ship()
+        self.assertEqual(code, 0, out + err)
+        self.assertTrue(self.merged())
+
+    def _move_main(self, files, message="main moves"):
+        git(self.repo, "checkout", "-q", "main")
+        self.commit_and_push(files, message=message, branch="main")
+        git(self.repo, "checkout", "-q", "feat")
+
+    def test_main_moving_without_a_merge_keeps_the_stamps_valid(self):
+        head = self.commit_and_push({"services/core/a.go": "package core\n\nfunc A() int { return 13 }\n"})
+        self.stamp_all(head, "origin/main")
+        self._move_main({"services/edge/b.go": "package edge\n"})
+        self.write_pr(head=head)
+        code, out, err = self.run_ship()
+        self.assertEqual(code, 0, "main moved but was not merged: the stamps still match\n" + out + err)
+        self.assertTrue(self.merged())
+
+    def test_a_merge_of_main_needs_a_new_gate_and_review(self):
+        base, c1, c2 = self._slices_with_go_stamp()
+        for start, end in ((base, c1), (c1, c2)):
+            rs = self._review_stamp("--range", f"{start}..{end}", "--reviewers", "code-reviewer,test-auditor")
+            self.assertEqual(rs.returncode, 0, rs.stdout + rs.stderr)
+        self.stamp_all(c2, "origin/main")
+        self._move_main({"services/edge/b.go": "package edge\n"})
+        git(self.repo, "merge", "-q", "--no-edit", "main")
+        git(self.repo, "push", "-q", "origin", "feat")
+        merge = git(self.repo, "rev-parse", "HEAD")
+        self.write_pr(head=merge, files=("services/core/a.go", "services/core/b.go"))
+        code, out, err = self.run_ship()
+        self.assertEqual(code, 1, out + err)
+        self.assertFalse(self.merged())
+        self.assertIn("missing passing Go gate stamp", err)
+        # Only the merge commit is unreviewed: the slice ranges still cover c1 and c2.
+        self.assertIn("1 product commit(s) unreviewed, first %s" % merge[:12], err)
+        unc = self._review_stamp("--uncovered")
+        self.assertEqual(unc.returncode, 3, unc.stdout + unc.stderr)
+        self.assertIn(f"next range: {c2}..HEAD", unc.stdout)
+        self.assertIn("merged or rebased", err)
+        rs = self._review_stamp("--range", f"{c2}..{merge}", "--reviewers", "code-reviewer,test-auditor")
+        self.assertEqual(rs.returncode, 0, rs.stdout + rs.stderr)
+        self._stamp_go(merge)
+        code, out, err = self.run_ship()
+        self.assertEqual(code, 0, out + err)
+        self.assertTrue(self.merged())
+
+    def test_range_stamps_with_a_gap_refuse_merge(self):
+        base, c1, c2 = self._slices_with_go_stamp()
+        rs = self._review_stamp("--range", f"{base}..{c1}", "--reviewers", "code-reviewer,test-auditor")
+        self.assertEqual(rs.returncode, 0, rs.stdout + rs.stderr)
+        self._stamp_go(c2)
+        unc = self._review_stamp("--uncovered")
+        self.assertEqual(unc.returncode, 3, unc.stdout + unc.stderr)
+        self.assertIn(f"next range: {c1}..HEAD", unc.stdout)
+        self.write_pr(head=c2, files=("services/core/a.go", "services/core/b.go"))
+        code, out, err = self.run_ship()
+        self.assertEqual(code, 1, out + err)
+        self.assertFalse(self.merged())
+        self.assertIn("1 product commit(s) unreviewed", err)
+
+    def test_range_stamp_needs_both_reviewers_and_an_ancestor(self):
+        base, c1, c2 = self._slices_with_go_stamp()
+        rs = self._review_stamp("--range", f"{base}..{c2}", "--reviewers", "code-reviewer")
+        self.assertEqual(rs.returncode, 1)
+        rs = self._review_stamp("--range", f"{c2}..{c1}", "--reviewers", "code-reviewer,test-auditor")
+        self.assertEqual(rs.returncode, 1)
+        self.assertIn("not an ancestor", rs.stderr)
+
+    def test_go_pr_with_go_stamp_but_missing_qa_stamp_refuses_merge(self):
+        head = self.commit_and_push({"services/core/a.go": "package core\n\nfunc A() int { return 3 }\n"})
+        fps = ship_stamp.fingerprints_commit(self.repo, head)
+        ship_stamp.write_stamp(self.repo, "go", fps["go"], {"scopes": ["backend"]})
+        self.write_pr(head=head)
+        code, out, err = self.run_ship()
+        self.assertEqual(code, 1, out + err)
+        self.assertFalse(self.merged())
+        self.assertNotIn("scripts/gate --changed --integ", err)
+        self.assertIn("scripts/review-stamp", err)
+
+    def test_go_pr_with_partial_qa_reviewers_refuses_merge(self):
+        head = self.commit_and_push({"services/core/a.go": "package core\n\nfunc A() int { return 4 }\n"})
+        fps = ship_stamp.fingerprints_commit(self.repo, head)
+        ship_stamp.write_stamp(self.repo, "go", fps["go"], {"scopes": ["backend"]})
+        ship_stamp.write_stamp(self.repo, "qa", fps["product"], {"reviewers": ["code-reviewer"], "verdict": "APPROVE"})
+        self.write_pr(head=head)
+        code, out, err = self.run_ship()
+        self.assertEqual(code, 1, out + err)
+        self.assertFalse(self.merged())
+        self.assertIn("scripts/review-stamp", err)
+
+    def test_go_and_frontend_pr_missing_frontend_stamp_refuses_merge(self):
+        head = self.commit_and_push({
+            "services/core/a.go": "package core\n\nfunc A() int { return 5 }\n",
+            "webapp/src/App.tsx": "export const App = () => 5;\n",
+        })
+        fps = ship_stamp.fingerprints_commit(self.repo, head)
+        ship_stamp.write_stamp(self.repo, "go", fps["go"], {"scopes": ["backend"]})
+        ship_stamp.write_stamp(
+            self.repo,
+            "qa",
+            fps["product"],
+            {"reviewers": ["code-reviewer", "test-auditor"], "verdict": "APPROVE"},
+        )
+        self.write_pr(head=head, files=("services/core/a.go", "webapp/src/App.tsx"))
+        code, out, err = self.run_ship()
+        self.assertEqual(code, 1, out + err)
+        self.assertFalse(self.merged())
+        self.assertIn("scripts/gate frontend", err)
+        self.assertNotIn("scripts/gate --changed --integ", err)
+        self.assertNotIn("scripts/review-stamp", err)
+
+    def test_go_and_frontend_pr_stamped_in_linked_worktree_merges_from_main_checkout(self):
+        git(self.repo, "checkout", "-q", "main")
+        wt = os.path.join(self.tmp, "linked-wt")
+        git(self.repo, "worktree", "add", "-q", "-b", "linked-feat", wt, "main")
+        head = self.commit_and_push(
+            {
+                "services/core/a.go": "package core\n\nfunc A() int { return 10 }\n",
+                "webapp/src/App.tsx": "export const App = () => 10;\n",
+            },
+            repo=wt,
+            branch="linked-feat",
+        )
+        fps = ship_stamp.fingerprints_working_tree(wt)
+        ship_stamp.write_stamp(wt, "go", fps["go"], {"scopes": ["backend"]})
+        ship_stamp.write_stamp(wt, "frontend", fps["frontend"], {"scopes": ["frontend"]})
+        rs_env = os.environ.copy()
+        rs_env.pop("HARNESS_STATE_DIR", None)
+        rs = subprocess.run(
+            [sys.executable, REVIEW_STAMP, "--reviewers", "code-reviewer,test-auditor"],
+            cwd=wt,
+            env=rs_env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        self.assertEqual(rs.returncode, 0, rs.stdout + rs.stderr)
+        self.write_pr(head=head, branch="linked-feat", files=("services/core/a.go", "webapp/src/App.tsx"), repo=wt)
+        code, out, err = self.run_ship(cwd=self.repo)
+        self.assertEqual(code, 0, out + err)
+        self.assertTrue(self.merged())
+
+    def test_docs_only_commit_after_stamping_still_merges(self):
+        head = self.commit_and_push({"services/core/a.go": "package core\n\nfunc A() int { return 20 }\n"})
+        fps = ship_stamp.fingerprints_commit(self.repo, head)
+        ship_stamp.write_stamp(self.repo, "go", fps["go"], {"scopes": ["backend"]})
+        ship_stamp.write_stamp(
+            self.repo,
+            "qa",
+            fps["product"],
+            {"reviewers": ["code-reviewer", "test-auditor"], "verdict": "APPROVE"},
+        )
+        head_after_docs = self.commit_and_push({"docs/notes.md": "# post-stamp docs\n"}, message="docs update")
+        self.write_pr(head=head_after_docs, files=("services/core/a.go", "docs/notes.md"))
+        code, out, err = self.run_ship()
+        self.assertEqual(code, 0, out + err)
+        self.assertTrue(self.merged())
+
+    def test_go_commit_after_stamping_invalidates_go_and_qa_stamps(self):
+        head = self.commit_and_push({"services/core/a.go": "package core\n\nfunc A() int { return 30 }\n"})
+        fps = ship_stamp.fingerprints_commit(self.repo, head)
+        ship_stamp.write_stamp(self.repo, "go", fps["go"], {"scopes": ["backend"]})
+        ship_stamp.write_stamp(
+            self.repo,
+            "qa",
+            fps["product"],
+            {"reviewers": ["code-reviewer", "test-auditor"], "verdict": "APPROVE"},
+        )
+        head_after_go = self.commit_and_push(
+            {"services/core/a.go": "package core\n\nfunc A() int { return 31 }\n"},
+            message="post-stamp go edit",
+        )
+        self.write_pr(head=head_after_go)
+        code, out, err = self.run_ship()
+        self.assertEqual(code, 1, out + err)
+        self.assertFalse(self.merged())
+        self.assertIn("scripts/gate --changed --integ", err)
+        self.assertIn("scripts/review-stamp", err)
+
+    def test_head_ref_oid_not_present_locally_fails_closed_with_git_fetch_hint(self):
+        self.write_pr(head="deadbeef" * 5, branch="remote-only")
+        code, out, err = self.run_ship()
+        self.assertEqual(code, 1, out + err)
+        self.assertFalse(self.merged())
+        self.assertIn("git fetch", err)
+
+    def test_non_git_cwd_fails_closed(self):
+        outside = os.path.join(self.tmp, "not-a-repo")
+        os.makedirs(outside)
+        head = self.commit_and_push({"services/core/a.go": "package core\n\nfunc A() int { return 40 }\n"})
+        self.write_pr(head=head)
+        code, out, err = self.run_ship(cwd=outside)
+        self.assertEqual(code, 1, out + err)
+        self.assertFalse(self.merged())
+
+    def test_corrupt_qa_reviewers_type_fails_closed(self):
+        head = self.commit_and_push({"services/core/a.go": "package core\n\nfunc A() int { return 50 }\n"})
+        fps = ship_stamp.fingerprints_commit(self.repo, head)
+        ship_stamp.write_stamp(self.repo, "go", fps["go"], {"scopes": ["backend"]})
+        ship_stamp.write_stamp(self.repo, "qa", fps["product"], {"reviewers": "code-reviewer,test-auditor"})
+        self.write_pr(head=head)
+        code, out, err = self.run_ship()
+        self.assertEqual(code, 1, out + err)
+        self.assertFalse(self.merged())
+        self.assertIn("scripts/review-stamp", err)
+
+    def stamp_all(self, head, base=None):
+        fps = ship_stamp.fingerprints_commit(self.repo, head, base)
+        if fps["go"]:
+            ship_stamp.write_stamp(self.repo, "go", fps["go"], {"scopes": ["backend"]})
+        if fps["frontend"]:
+            ship_stamp.write_stamp(self.repo, "frontend", fps["frontend"], {"scopes": ["frontend"]})
+        ship_stamp.write_stamp(
+            self.repo, "qa", fps["product"], {"reviewers": ["code-reviewer", "test-auditor"], "verdict": "APPROVE"}
+        )
+        return fps
+
+    def test_a_stale_local_origin_main_is_fetched_before_fingerprinting(self):
+        # main moves on at origin with another service's file, and the branch merges it.
+        git(self.repo, "checkout", "-q", "main")
+        stale = git(self.repo, "rev-parse", "HEAD")
+        self.commit_and_push({"services/edge/b.go": "package edge\n"}, message="main moves", branch="main")
+        git(self.repo, "checkout", "-q", "feat")
+        self.commit_and_push({"services/core/a.go": "package core\n\nfunc A() int { return 60 }\n"})
+        git(self.repo, "merge", "-q", "--no-edit", "main")
+        git(self.repo, "push", "-q", "origin", "feat")
+        head = git(self.repo, "rev-parse", "HEAD")
+        # Stamps as the gate writes them after a fetch: services/edge/b.go is not the branch's change.
+        fps = self.stamp_all(head, "origin/main")
+        self.assertNotEqual(fps["go"], ship_stamp.fingerprints_commit(self.repo, head, stale)["go"])
+        git(self.repo, "update-ref", "refs/remotes/origin/main", stale)
+        self.write_pr(head=head)
+        code, out, err = self.run_ship()
+        self.assertEqual(code, 0, out + err)
+        self.assertTrue(self.merged())
+        self.assertNotEqual(git(self.repo, "rev-parse", "refs/remotes/origin/main"), stale)
+
+    def test_the_pr_base_branch_is_the_diff_base(self):
+        git(self.repo, "checkout", "-q", "-b", "release", "main")
+        self.commit_and_push({"services/edge/b.go": "package edge\n"}, message="release work", branch="release")
+        git(self.repo, "checkout", "-q", "-b", "stacked")
+        head = self.commit_and_push({"services/core/a.go": "package core\n\nfunc A() int { return 70 }\n"},
+                                    branch="stacked")
+        self.write_pr(head=head, branch="stacked", base="release")
+        # Stamped against origin/main, the stamps include release's own change: refused, and the
+        # message names the base to pass.
+        self.stamp_all(head, "origin/main")
+        code, out, err = self.run_ship()
+        self.assertEqual(code, 1, out + err)
+        self.assertFalse(self.merged())
+        self.assertIn("--base origin/release", err)
+        self.stamp_all(head, "origin/release")
+        code, out, err = self.run_ship()
+        self.assertEqual(code, 0, out + err)
+        self.assertTrue(self.merged())
+
+    def test_a_missing_base_branch_is_refused_and_names_git_fetch(self):
+        head = self.commit_and_push({"services/core/a.go": "package core\n\nfunc A() int { return 80 }\n"})
+        self.stamp_all(head, "origin/main")
+        self.write_pr(head=head, base="no-such-branch")
+        code, out, err = self.run_ship()
+        self.assertEqual(code, 1, out + err)
+        self.assertFalse(self.merged())
+        self.assertIn("git fetch origin no-such-branch", err)
+        self.assertNotIn("Traceback", err)
+
+    def test_a_head_missing_locally_is_fetched_from_its_branch(self):
+        other = os.path.join(self.tmp, "other")
+        git(self.tmp, "clone", "-q", os.path.join(self.tmp, "origin.git"), other)
+        git(other, "checkout", "-q", "-b", "elsewhere")
+        head = self.commit_and_push({"services/core/a.go": "package core\n\nfunc A() int { return 90 }\n"},
+                                    repo=other, branch="elsewhere")
+        missing = subprocess.run(["git", "cat-file", "-e", head + "^{commit}"], cwd=self.repo, capture_output=True)
+        self.assertNotEqual(missing.returncode, 0)
+        self.write_pr(head=head, branch="elsewhere")
+        code, out, err = self.run_ship()
+        self.assertEqual(code, 1, out + err)
+        # Fetched, so the refusal is about stamps, not a missing commit.
+        self.assertIn("scripts/review-stamp", err)
+        self.assertNotIn("not found locally", err)
+
+    def test_a_non_utf8_product_path_fingerprints_and_merges(self):
+        name = b"services/core/caf\xe9.go"
+        full = os.path.join(os.fsencode(self.repo), name)
+        try:
+            with open(full, "wb") as fh:
+                fh.write(b"package core\n")
+            on_disk = os.path.exists(full)
+        except OSError:
+            on_disk = False
+        if on_disk:
+            head = self.commit_and_push({})
+        else:
+            # APFS refuses non-UTF-8 names: put the path in the commit with plumbing instead.
+            blob = subprocess.run(["git", "hash-object", "-w", "--stdin"], cwd=self.repo, input=b"package core\n",
+                                  capture_output=True, check=True).stdout.decode().strip()
+            subprocess.run([b"git", b"update-index", b"--add", b"--cacheinfo", b"100644," + blob.encode() + b"," + name],
+                           cwd=self.repo, check=True)
+            git(self.repo, "commit", "-q", "-m", "non-utf8 path")
+            git(self.repo, "push", "-q", "origin", "feat")
+            head = git(self.repo, "rev-parse", "HEAD")
+            # The file is missing from disk, which reads as an uncommitted delete; leave the branch.
+            git(self.repo, "checkout", "-q", "main")
+        fps = self.stamp_all(head, "origin/main")
+        self.assertIsNotNone(fps["go"])
+        if on_disk:
+            self.assertEqual(fps, ship_stamp.fingerprints_working_tree(self.repo, "origin/main"))
+        self.write_pr(head=head)
+        code, out, err = self.run_ship()
+        self.assertEqual(code, 0, out + err)
+        self.assertNotIn("Traceback", err)
+
+    def test_an_unexpected_error_in_stamp_code_is_a_clean_refusal(self):
+        from importlib.machinery import SourceFileLoader
+        import importlib.util
+        loader = SourceFileLoader("ship_mod", SHIP)
+        mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("ship_mod", loader))
+        loader.exec_module(mod)
+        head = self.commit_and_push({"services/core/a.go": "package core\n\nfunc A() int { return 99 }\n"})
+
+        def boom(*_a, **_k):
+            raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
+
+        real = mod.ship_stamp.fingerprints_commit
+        mod.ship_stamp.fingerprints_commit = boom
+        try:
+            problems = mod.check_ship_stamps(self.repo, head, "main", "feat")
+        finally:
+            mod.ship_stamp.fingerprints_commit = real
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("cannot verify the ship stamps against origin/main", problems[0])
+        self.assertIn("git fetch origin main", problems[0])
+
+    def test_ship_skip_stamps_is_loud(self):
+        head = self.commit_and_push({"services/core/a.go": "package core\n\nfunc A() int { return 98 }\n"})
+        self.write_pr(head=head)
+        code, out, err = self.run_ship(check_stamps=False)
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("ship: SHIP_SKIP_STAMPS is set; stamp checks skipped (selftests only)", err)
+
+    # --- The verified revert path ---------------------------------------------------------------
+
+    def _bad_commit_on_main(self):
+        """A product commit lands on main; the branch starts from it. Returns its sha."""
+        git(self.repo, "checkout", "-q", "main")
+        bad = self.commit_and_push({"services/core/a.go": "package core\n\nfunc A() int { return 500 }\n",
+                                    "services/core/c.go": "package core\n\nfunc C() {}\n"},
+                                   message="feat: breaks prod", branch="main")
+        git(self.repo, "checkout", "-q", "-B", "feat", "main")
+        return bad
+
+    def _push_feat(self):
+        git(self.repo, "push", "-q", "-f", "origin", "feat")
+        return git(self.repo, "rev-parse", "HEAD")
+
+    def merge_body(self):
+        line = next(c for c in self.calls() if c.startswith("pr merge"))
+        return line.split(" --body ", 1)[1].replace("\\n", "\n")
+
+    def test_a_verified_revert_merges_without_stamps_and_records_why(self):
+        bad = self._bad_commit_on_main()
+        git(self.repo, "revert", "--no-edit", bad)
+        head = self._push_feat()
+        self.write_pr(head=head, files=("services/core/a.go", "services/core/c.go"))
+        code, out, err = self.run_ship("--revert-reason", "prod 500s on login")
+        self.assertEqual(code, 0, out + err)
+        self.assertTrue(self.merged())
+        self.assertIn("every commit is a verified revert of %s" % bad[:12], err)
+        body = self.merge_body()
+        self.assertIn("Stamps skipped: verified revert of %s\nRevert reason: prod 500s on login\n" % bad, body)
+        self.assertTrue(body.rstrip("\n").endswith("Ticket: ABC-1"), body)
+
+    def test_an_edited_revert_gets_the_normal_checks_and_says_why(self):
+        bad = self._bad_commit_on_main()
+        git(self.repo, "revert", "--no-commit", bad)
+        self._write_repo_file(self.repo, "services/core/a.go", "package core\n\nfunc A() int { return 2 }\n")
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", 'Revert "feat: breaks prod"\n\nThis reverts commit %s.' % bad)
+        head = self._push_feat()
+        self.write_pr(head=head)
+        code, out, err = self.run_ship("--revert-reason", "prod down")
+        self.assertEqual(code, 1, out + err)
+        self.assertFalse(self.merged())
+        self.assertIn("the revert path does not apply", err)
+        self.assertIn("not the exact inverse of %s" % bad[:12], err)
+        self.assertIn("missing passing Go gate stamp", err)
+
+    def test_a_revert_mixed_with_other_work_gets_the_normal_checks_and_says_why(self):
+        bad = self._bad_commit_on_main()
+        git(self.repo, "revert", "--no-edit", bad)
+        self._push_feat()
+        extra = self.commit_and_push({"services/core/d.go": "package core\n\nfunc D() {}\n"}, message="feat: more")
+        self.write_pr(head=extra)
+        code, out, err = self.run_ship("--revert-reason", "prod down")
+        self.assertEqual(code, 1, out + err)
+        self.assertFalse(self.merged())
+        self.assertIn("commit %s is not a revert" % extra[:12], err)
+        self.assertIn("missing passing Go gate stamp", err)
+
+    def test_a_revert_of_a_revert_gets_the_normal_checks(self):
+        bad = self._bad_commit_on_main()
+        git(self.repo, "revert", "--no-edit", bad)
+        git(self.repo, "push", "-q", "origin", "HEAD:main")
+        first = git(self.repo, "rev-parse", "HEAD")
+        git(self.repo, "revert", "--no-edit", first)
+        head = self._push_feat()
+        self.write_pr(head=head)
+        code, out, err = self.run_ship("--revert-reason", "re-land")
+        self.assertEqual(code, 1, out + err)
+        self.assertFalse(self.merged())
+        self.assertIn("which is itself a revert", err)
+
+    def test_a_revert_without_the_flag_needs_stamps(self):
+        bad = self._bad_commit_on_main()
+        git(self.repo, "revert", "--no-edit", bad)
+        head = self._push_feat()
+        self.write_pr(head=head)
+        code, out, err = self.run_ship()
+        self.assertEqual(code, 1, out + err)
+        self.assertFalse(self.merged())
+        self.assertIn("missing passing Go gate stamp", err)
+        self.assertNotIn("revert path", err)
+
+    def test_an_empty_revert_reason_is_refused(self):
+        code, out, err = self.run_ship("--revert-reason", " ")
+        self.assertEqual(code, 1, out + err)
+        self.assertIn("--revert-reason needs a non-empty reason", err)
+        self.assertFalse(self.merged())
+
+
+PRUNE = os.path.join(HERE, "harness", "prune-worktrees")
+
+
+class PruneWorktreesTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = os.path.realpath(tempfile.mkdtemp(prefix="prune-selftest-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.origin = os.path.join(self.tmp, "origin.git")
+        self.repo = os.path.join(self.tmp, "repo")
+        os.makedirs(self.repo)
+        git(self.tmp, "init", "-q", "--bare", "-b", "main", self.origin)
+        git(self.repo, "init", "-q", "-b", "main")
+        git(self.repo, "remote", "add", "origin", self.origin)
+        with open(os.path.join(self.repo, "a.txt"), "w") as f:
+            f.write("a\n")
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "init")
+        git(self.repo, "push", "-q", "-u", "origin", "main")
+
+    def worktree(self, branch, pushed=True, merged=True):
+        wt = os.path.join(self.tmp, "wt-" + branch)
+        git(self.repo, "worktree", "add", "-q", "-b", branch, wt)
+        if pushed:
+            git(wt, "push", "-q", "-u", "origin", branch)
+            if merged:
+                git(self.repo, "push", "-q", "origin", "--delete", branch)
+        return wt
+
+    def prune(self, *args, **env):
+        p = subprocess.run([sys.executable, PRUNE, *args], cwd=self.repo, capture_output=True, text=True, timeout=60,
+                           env=dict(os.environ, **env))
+        return p.returncode, p.stdout, p.stderr
+
+    def age(self, wt, hours=48):
+        """Set the mtimes of the worktree's admin files HOURS back, as if nobody had used it since."""
+        admin = git(wt, "rev-parse", "--absolute-git-dir")
+        when = time.time() - hours * 3600
+        for name in ("HEAD", "index", os.path.join("logs", "HEAD")):
+            if os.path.exists(os.path.join(admin, name)):
+                os.utime(os.path.join(admin, name), (when, when))
+
+    def test_lists_then_removes_only_clean_worktrees_whose_upstream_is_gone(self):
+        gone = self.worktree("gone")
+        dirty = self.worktree("dirty")
+        with open(os.path.join(dirty, "b.txt"), "w") as f:
+            f.write("b\n")
+        open_pr = self.worktree("open", merged=False)
+        fresh = self.worktree("fresh", pushed=False)
+        code, out, err = self.prune()
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("remove  %s  (gone: upstream gone)" % gone, out)
+        self.assertIn("keep    %s" % dirty, out)
+        self.assertNotIn(open_pr, out)
+        self.assertNotIn(fresh, out)
+        self.assertTrue(os.path.isdir(gone), "a dry run removes nothing")
+        code, out, err = self.prune("--apply", "--no-fetch")
+        self.assertEqual(code, 0, out + err)
+        self.assertFalse(os.path.exists(gone))
+        self.assertEqual(git(self.repo, "branch", "--list", "gone"), "")
+        for kept in (dirty, open_pr, fresh):
+            self.assertTrue(os.path.isdir(kept), kept)
+
+    def test_removes_clean_idle_worktrees_merged_into_origin_main(self):
+        fresh = self.worktree("fresh", pushed=False)
+        old = self.worktree("old", pushed=False)
+        self.age(old)
+        ahead = self.worktree("ahead", pushed=False)
+        with open(os.path.join(ahead, "c.txt"), "w") as f:
+            f.write("c\n")
+        git(ahead, "add", "-A")
+        git(ahead, "commit", "-q", "-m", "unmerged")
+        self.age(ahead)
+        dirty = self.worktree("olddirty", pushed=False)
+        with open(os.path.join(dirty, "d.txt"), "w") as f:
+            f.write("d\n")
+        self.age(dirty)
+        detached = os.path.join(self.tmp, "wt-detached")
+        git(self.repo, "worktree", "add", "-q", "--detach", detached)
+        self.age(detached)
+        code, out, err = self.prune("--no-fetch")
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("remove  %s  (old: merged into origin/main, idle 48h)" % old, out)
+        self.assertIn("remove  %s  (detached: merged into origin/main, idle 48h)" % detached, out)
+        self.assertIn("keep    %s  (olddirty: merged into origin/main, idle 48h, but it has changes)" % dirty, out)
+        self.assertNotIn(fresh, out)
+        self.assertNotIn(ahead, out)
+        self.assertEqual(self.prune("--no-fetch", "--count")[1], "2\n", "a dry run and --count change nothing")
+        code, out, err = self.prune("--apply", "--no-fetch")
+        self.assertEqual(code, 0, out + err)
+        self.assertFalse(os.path.exists(old))
+        self.assertFalse(os.path.exists(detached))
+        self.assertEqual(git(self.repo, "branch", "--list", "old"), "")
+        for kept in (fresh, ahead, dirty):
+            self.assertTrue(os.path.isdir(kept), kept)
+        self.assertNotEqual(git(self.repo, "branch", "--list", "ahead"), "")
+
+    def test_grace_window_comes_from_prune_grace_hours(self):
+        self.worktree("fresh", pushed=False)
+        self.assertEqual(self.prune("--no-fetch", "--count")[1], "0\n")
+        self.assertEqual(self.prune("--no-fetch", "--count", PRUNE_GRACE_HOURS="0")[1], "1\n")
+
+    def test_rejects_unknown_flags(self):
+        self.assertEqual(self.prune("--force")[0], 2)
+        self.assertEqual(self.prune("--apply", "--count")[0], 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

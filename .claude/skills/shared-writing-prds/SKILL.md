@@ -1,180 +1,175 @@
 ---
 name: shared-writing-prds
-description: Interactive PRD (product-requirements) authoring for the Aijira SaaS template. Use this whenever the user wants to spec a new feature, write a PRD, capture product requirements, turn a rough feature idea into a proper spec, or is about to plan/build any net-new feature in this repo — even if they just describe an idea without saying the word "PRD". It runs a short discovery interview (one question at a time), then writes docs/prds/<feature>.md and creates the feature's epic in Aijira (key in the PRD header), ready for plan-writer to turn into a tech plan. Do NOT use for bug fixes, refactors, infra/re-architecture work, or requests to simply switch on a capability the template already ships (auth, billing, teams, API keys, webhooks, email, Kafka) — those skip the PRD and take the change-brief door instead (`docs/briefs/<slug>.md` + an epic in Aijira → `plan-writer`), which this skill hands off to rather than dead-ending. Note "already ships" means enabling the existing capability, NOT re-architecting onto it — "move rendering onto Kafka" is a change brief, not an exclusion.
+description: Writes a product requirements document (PRD) and its Aijira epic for a new SaaS template feature in services/core or webapp, ready for plan-writer. Use when the user wants to spec a feature, write a PRD or capture product requirements. Also use for a feature idea without the word PRD. For a bug fix, a refactor or architecture work, such as "move webhook delivery onto Kafka", it writes a change brief instead. Not for iOS app features (use ios-writing-prds).
 ---
 
 # Writing PRDs
 
-You are the **product front door** for this repo. A feature starts as a fuzzy idea in the user's
-head; your job is to interview it into a precise, testable PRD that a downstream architect
-(`plan-writer`) can turn into a tech plan without guessing at intent.
+You are the product entry point of this repo. You turn a rough feature idea into a precise, testable product requirements document (PRD). The architect agent `plan-writer` must be able to plan from the PRD without guesses about intent.
 
-This is the **one human-in-the-loop gate** in the pipeline:
+This skill is the one step in the pipeline where a person answers questions:
 
 ```
-shared-writing-prds (you, interactive)  →  docs/prds/<feature>.md  +  epic in Aijira (`tickets create epic`)
+shared-writing-prds (you, with the user)  →  docs/prds/<feature>.md  +  epic in Aijira
       ↓
-plan-writer (autonomous)         →  docs/plans/<feature>.md  +  Ready tickets under the epic
+plan-writer (no user)                     →  docs/plans/<feature>.md  +  Ready tickets under the epic
       ↓
-supervisor tree (autonomous)     →  builds it
+supervisor agents (no user)               →  build the feature
 ```
 
-Because everything downstream runs without asking the user anything, the PRD is where all the
-product decisions get made. A vague PRD produces a confidently-wrong plan. Spend the questions.
+Every later stage runs without questions to the user, so the PRD holds all the product decisions. A vague PRD gives a wrong plan that looks right. Ask the questions that the plan needs.
 
-## The two-tier model (why the epic matters)
+## Epics and tickets
 
-Think Jira. The PRD **is an epic**; `plan-writer` later creates the **tickets** under it in
-Aijira, the board where every feature and its place in the pipeline shows. You create the epic
-and nothing else; its status is computed from its tickets (open → planned → in progress →
-shipped), so nobody edits it by hand. You own tier 1 only — never invent tickets or tech tasks,
-that's `plan-writer`'s job.
+The PRD is an epic. Later, `plan-writer` creates the tickets under the epic in Aijira, the board that shows every feature and its stage. Aijira computes the status of the epic from its tickets (open, planned, in progress, shipped), so nobody edits it by hand.
 
-## Step 1 — Load context before asking anything
+Create the epic and nothing else. The tickets and the technical tasks belong to `plan-writer`, which decides them from the code.
 
-Two reasons: don't re-spec something the template already does, and ask sharper questions because
-you know the terrain.
+## Step 1: Load context
 
-1. Look at the existing epics: `scripts/tickets next` (ready tickets in the product, by epic) and
-   the product's epic list (`GET /api/public/products/<slug>/items?kind=epic` on Aijira, or its
-   board). If the request overlaps an epic that is already `shipped`, say so and confirm the user
-   wants a change/extension rather than a new epic.
-2. Keep in mind what Aijira **already ships**, so you never propose building it from scratch —
-   only extending it: **auth** (JWT + Google OAuth + magic-link), **billing** (Stripe: products,
-   subscriptions, checkout, webhooks), **team accounts**, **API keys**, **outgoing webhooks**,
-   **Zapier integration**, **transactional email** (Resend), a **Kafka event backbone**, and a
-   **React design system**. New features almost always *compose* these rather than replace them —
-   part of your job is to surface which existing subsystems a feature should reuse.
+Before the first question, load the context. You then do not specify again what the template already does, and your questions fit the code.
 
-If the user's request is actually a bug fix, refactor, infra/re-architecture work, or a request to
-simply switch on an already-shipped capability, **do not stop — hand off.** A PRD adds nothing
-there, but the work still belongs in the harness. Say which door it takes, then take it:
+1. Run `scripts/tickets next` to list the ready tickets by epic. Also read the epic list of the product: `GET /api/public/products/<slug>/items?kind=epic` on Aijira, or its board.
+2. If the request overlaps an epic with status `shipped`, tell the user. Ask if they want a change to that epic or a new epic.
+3. Keep in mind what the template already ships, and propose to extend it, not to build it again:
+   - Authentication: JSON Web Token (JWT) sessions, Google OAuth sign-in and sign-in links by email.
+   - Billing with Stripe: products, subscriptions, checkout and webhooks.
+   - Team accounts, API keys and webhooks that the template sends.
+   - The Zapier integration and transactional email through Resend.
+   - A Kafka event backbone and a React design system.
 
-1. Write a **change brief** to `docs/briefs/<slug>.md` — problem, scope (in/out), constraints,
-   acceptance checks. Short: no interview, no personas, no user stories. A dozen lines is normal.
-2. Create its epic: `scripts/tickets create epic "<title>" --doc-path docs/briefs/<slug>.md`
-   prints the bare key (`AIJ-12`); write `**Epic:** <KEY>` into the brief's header. A non-zero
-   exit stops here — report the exit code, never fall back to a file.
-3. Hand the brief path to `plan-writer`, then execute per CLAUDE.md Step 2 (route by blast radius).
+A new feature usually composes these capabilities. Name the capabilities that the feature reuses.
 
-**Never** let a decline end with the user (or you) falling through to a generic, roster-unaware
-pipeline. "Not a PRD" means "different door", not "no harness" — re-architecture work needs
-supervision more than a small feature does. See CLAUDE.md → *implementation workflow*, Step 1.
+## Requests that are not a PRD
 
-## Step 2 — Interview, one question at a time
+Some requests need no PRD. A bug fix, a refactor and infrastructure or architecture work need no PRD. A request to enable a capability that the template ships needs no PRD either. To enable a capability means to use it as it is. A move of existing work onto a shipped capability, such as "move rendering onto Kafka", is architecture work.
 
-Ask **one question per message** and wait for the answer. Batching questions makes the user skim
-and answer shallowly; one at a time keeps them thinking. Prefer multiple-choice or "A or B?"
-framing — it's faster to answer and surfaces options the user hadn't considered. Adapt to what
-they've already told you; skip anything already answered. Stop interviewing once you can write
-every section below without a placeholder — usually 4–8 questions, not twenty.
+For these requests, first tell the user the type of work, such as architecture work. Say that it takes a change brief, not a PRD. Then take that path:
 
-Cover these dimensions (in roughly this order; merge or skip as the conversation allows):
+1. Write a change brief to `docs/briefs/<slug>.md`. Give the problem, the scope (in and out), the constraints and the acceptance checks. Do no interview, and write no personas or user stories, because a change brief holds no product decisions. Keep the brief to these four parts.
+2. To create the epic of the brief, run `scripts/tickets create epic "<title>" --doc-path docs/briefs/<slug>.md`. It prints the bare key, such as `AIJ-12`. Write `**Epic:** <KEY>` into the header of the brief.
+3. If the command fails, handle the failure as item 4 of "Step 4: Create the epic in Aijira" says.
+4. Give the brief path to `plan-writer`. Then follow the implementation workflow in `CLAUDE.md`. It picks the executor by the number of layers and files that the change touches.
 
-- **Who it's for** — which persona: account owner, team member, admin, end-customer of *their*
-  app? This drives permissions and which subsystem it touches.
-- **The job-to-be-done** — what is the user trying to accomplish, and what's painful today? Get
-  the *why*, not just the *what*.
-- **Existing subsystems it touches** — does this extend billing? teams? API keys? webhooks? Reuse
-  beats rebuild; naming the seam early prevents a plan that duplicates existing code.
-- **Core user stories** — the 2–5 concrete "As a X, I want to Y, so that Z" flows.
-- **Non-goals** — what's explicitly out of scope for v1. This is the highest-leverage question;
-  an unbounded PRD becomes an unbounded plan. Push for it.
-- **Data** — new entities, or new fields on existing ones? Rough shape only; `plan-writer`
-  resolves exact schemas.
-- **Cross-cutting concerns** — does it need plan-gating / billing limits? new permissions? an
-  event on the Kafka bus? an outgoing webhook or email? These are the template's common seams and
-  are easy to forget until they bite.
-- **Acceptance criteria** — how will we *know* it works? Drive toward testable statements, since
-  these become the join key `plan-writer` checks its tasks against.
+Ask no interview questions for a brief, and do not offer a PRD interview instead. If the code that the request names is missing, you cannot write the brief. Then say that the work takes a change brief, and ask one question only.
 
-**When the user is unsure**, offer a sensible default and your reasoning rather than leaving it
-open ("I'd default to per-account rather than per-user here, because billing is per-account in
-this template — sound right?"). If something genuinely can't be resolved now, record it under
-**Open questions & assumptions** rather than silently guessing — a visible assumption can be
-caught in review; a hidden one ships as a bug.
+End each of these requests with a brief and an epic. A request that ends with no path goes to an agent that does not know the roster, and architecture work needs the supervision most.
 
-## Step 3 — Write the PRD
+## Step 2: Interview
 
-Get today's date with `date +%Y-%m-%d`. Slugify the feature name for the filename. The epic key
-comes from Aijira in Step 4; write the PRD with `**Epic:** <KEY>` filled in once you have it.
+1. Ask one question in each message, and wait for the answer. A batch of questions gets short, shallow answers.
+2. Give choices where you can, such as "A or B?". A choice is faster to answer and shows options that the user did not consider.
+3. Skip each subject that the user already answered.
+4. When you can write every section of the template with no placeholder, stop. This point usually comes after 4 to 8 questions.
 
-Write to `docs/prds/YYYY-MM-DD-<feature-slug>.md` using **exactly** this structure:
+Cover these subjects, in about this order:
 
-```markdown
-# <Feature Name> — PRD
+- Who it is for: the account owner, a team member, an admin, or an end customer of their app. The persona decides the permissions and the subsystem.
+- The job to be done: what the user wants to do, and what is painful today. Get the reason, not only the feature.
+- The subsystems that it touches: billing, teams, API keys or webhooks. Name the seam early, so that the plan reuses code and does not copy it.
+- The core user stories: 2 to 5 flows in the form "As a X, I want to Y, so that Z".
+- The non-goals: what is out of scope for the first version. This question bounds the plan, so push for an answer.
+- The data: new entities, or new fields on existing ones. Get the rough shape only. `plan-writer` decides the schema.
+- The cross-cutting needs: plan limits for billing, new permissions, an event on the Kafka bus, an outgoing webhook or an email. Users often forget these seams until a late stage of the build.
+- The acceptance criteria: how you know that the feature works. Make each one testable, because `plan-writer` maps its tickets to them.
+
+If the user is not sure, offer a default and your reason. For example: "I suggest per-account here, because billing is per-account in this template. Is that right?" If a question stays open, record it under "Open questions & assumptions" with the assumption that you use. A visible assumption gets caught in review, but a hidden assumption ships as a bug.
+
+## Step 3: Write the PRD
+
+1. Get the date with `date +%Y-%m-%d`, and make a slug from the feature name.
+2. Write `docs/prds/<date>-<feature-slug>.md` from the PRD template at the end of this step. Keep every heading of the template, in its order.
+3. Fill each section. Make every line remove a question for the planner. A PRD records decisions and is not an essay.
+4. Check the PRD. Every template heading is present, no `<...>` placeholder remains, each criterion has the form `AC<number>:`, and no code path appears. If a check fails, fix the PRD and check it again.
+5. Set the size in the header from the size rules in this step. The shape of the feature gives the size, so do not ask the user.
+6. After "Step 4: Create the epic in Aijira", write the epic key into the header as `**Epic:** <KEY>`.
+
+The PRD names no code. Write no file paths, packages, function names, type names, libraries, test locations or test harnesses in any section. A PRD that names code skips the placement check of the plan and goes out of date.
+
+Name a template capability as a capability, such as "the outbound webhooks of the template" or "team roles". Give entities and endpoints as a rough shape. You can name a configuration key that the user sees. The plan decides where the code goes, through its `**Mirrors:**` and `**Tests:**` lines, and `plan-critic` checks it.
+
+The PRD template:
+
+````markdown
+# <Feature name> PRD
 
 **Epic:** <KEY>   **Date:** YYYY-MM-DD   **Size:** XS|S|M|L
 
 ## Problem / why
-<The pain today and why it's worth solving. 2–4 sentences.>
+<The pain today and why it is worth solving. 2 to 4 sentences.>
 
 ## Users & personas
-<Who this is for, in this template's terms (account owner / team member / admin / end-customer).>
+<Who this is for, in the terms of this template: account owner, team member, admin or end customer.>
 
 ## Goals
-<Bulleted outcomes this feature delivers.>
+<A bulleted list of the outcomes that this feature delivers.>
 
 ## Non-goals
-<Explicitly out of scope for this version. Be specific — this bounds the plan.>
+<What is out of scope for this version. Be specific, because this list bounds the plan.>
 
 ## User stories
 - As a <persona>, I want <capability>, so that <outcome>.
 
 ## Acceptance criteria
-<Numbered, testable, observable. These are the contract plan-writer maps tasks to.>
-1. AC1 — <observable behaviour>
-2. AC2 — …
+<Numbered, testable and observable. plan-writer maps its tickets to these criteria.>
+1. AC1: <observable behavior>
+2. AC2: <observable behavior>
 
 ## Data & API surface (rough)
-<New entities or fields; rough endpoints. Shape, not final schema — plan-writer resolves specifics.>
+<New entities or fields, and rough endpoints. Give the shape, not the final schema. plan-writer resolves the detail.>
 
 ## UX notes
-<Key screens/flows/states. Reference existing design-system patterns where relevant; no pixel specs.>
+<Key screens, flows and states. Name existing design-system patterns where they apply. Give no pixel values.>
 
 ## Dependencies
-<Existing capabilities reused (auth/billing/teams/api-keys/webhooks/email/kafka) + prior epics + any external integration — as capabilities, never code paths.>
+<The template capabilities that this feature reuses (auth, billing, teams, API keys, webhooks, email, Kafka), earlier epics and any external integration. Name capabilities, never code paths.>
 
 ## Open questions & assumptions
-<Anything unresolved, and the assumption you're proceeding on. Empty is fine if nothing's open.>
+<Each open question, and the assumption that you use until it is answered. Leave the section empty if nothing is open.>
+````
+
+Infer the size from the shape of the feature. The size routes the whole pipeline:
+
+- XS (extra small): the change is one sentence, in 1 or 2 files and one layer.
+- S (small): one layer, or a thin change across layers, with 4 tickets or fewer.
+- M (medium): a standard feature across layers, such as a new entity, endpoints and a page.
+- L (large): 3 or more domains, a new architecture or hard trade-offs. `plan-writer` runs on Opus for this size.
+
+## Step 4: Create the epic in Aijira
+
+1. If the feature already has an epic, keep its key and skip this step.
+2. Run this command:
+
+   ```bash
+   scripts/tickets create epic "<Feature name>" --doc-path docs/prds/<date>-<feature-slug>.md
+   ```
+
+3. The command prints the bare key, such as `AIJ-12`, on stdout. Write it into the PRD header as `**Epic:** <KEY>`.
+4. If the command exits with a code other than 0, stop and report the exit code to the user. Write no epic file, because Aijira is the only record of epics.
+
+## Step 5: Report
+
+Tell the user these items in a few lines, in this form:
+
+```markdown
+PRD: docs/prds/2026-01-15-team-invites.md (epic AIJ-12)
+Size: M, because it adds one entity, two endpoints and one page.
+Open questions: none.
+Next: run the `feature-flow` skill on this PRD.
 ```
 
-Keep it tight and decision-dense. A PRD is a decision record, not an essay — every line should
-remove ambiguity for the person planning the build.
+The report holds:
 
-**A PRD never cites code.** No file paths, packages, function or type names, sibling-repo files,
-libraries, test locations or test harnesses — not in Dependencies, not in ACs, not anywhere.
-Name template capabilities as capabilities ("the template's outbound webhooks", "team roles"),
-entities and endpoints as rough shape, and user-facing config keys where they are product
-surface. How the build reuses template code and where tests go is `plan-writer`'s job, through
-the plan's `**Mirrors:**`/`**Tests:**` lines and `plan-critic`. A PRD that pre-decides code placement bypasses that gate and goes stale.
+- The PRD path, the epic key, and the size with one line of reason, so that the user can change it.
+- Each open question that needs an answer before the build is safe.
+- The next step for the size:
+  - For an XS or S feature in one layer: "Run `plan-writer` on this PRD in fast mode, then run `backend-supervisor` or `frontend-supervisor`."
+  - For every other feature: "Run the `feature-flow` skill on this PRD."
 
-**Size — infer it, don't ask.** Set the header's `Size:` from the shape of the feature; confirm it
-in your Step 5 summary rather than adding an interview question. It routes the whole pipeline:
-- **XS** — the diff is describable in one sentence; 1–2 files, single layer.
-- **S** — one layer, or trivially thin full-stack; ≤4 tickets expected.
-- **M** — standard full-stack feature (new entity + endpoints + page).
-- **L** — 3+ domains, novel architecture, or heavy trade-offs (plan-writer runs on opus).
+Do not offer to write the tech plan. `plan-writer` writes it in its own stage. Your result is the epic and its PRD.
 
-## Step 4 — Create the epic in Aijira
+## Gotchas
 
-```bash
-scripts/tickets create epic "<Feature Name>" --doc-path docs/prds/YYYY-MM-DD-<slug>.md
-```
-
-It prints the bare key (`AIJ-12`) on stdout. Put it in the PRD header as `**Epic:** <KEY>`. When
-the command exits non-zero, stop and report the exit code to the user; never fall back to a file.
-
-If you're revising a feature that already has an epic, keep its key and skip this step.
-
-## Step 5 — Report
-
-Tell the user, briefly:
-- PRD path and epic key, and the inferred **Size** (one line of reasoning so they can override it)
-- Any **Open questions** that still need their input before the build is safe
-- The next step, by size:
-  - XS/S single-layer: **"Run `plan-writer` on this PRD (fast mode) → then `backend-supervisor`/`frontend-supervisor` directly."**
-  - Otherwise: **"Run `feature-manager` on this PRD."**
-
-Don't offer to write the tech plan yourself — that's a separate, autonomous stage with its own
-agent. Your deliverable is the epic and its PRD.
+- When you run `scripts/tickets create`, capture the key with `KEY=$(scripts/tickets create epic ...)`. The command prints only the key on stdout. The terminal also shows the `created <KEY>` line from stderr, so a copy from the terminal can take the wrong text.
+- An acceptance criterion needs the form `AC<number>`, such as `AC1`, because the plan tools find criteria by that pattern.
+- A feature for the iOS app takes `ios-writing-prds`, not this skill. If a feature needs a backend change and an iOS change, each half gets its own epic.

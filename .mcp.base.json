@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "lsp": {
+      "command": "python3",
+      "args": [
+        "${CLAUDE_PROJECT_DIR:-.}/scripts/lsp-mcp"
+      ]
+    }
+  }
+}

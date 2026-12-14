@@ -1,0 +1,370 @@
+#!/usr/bin/env python3
+"""plan-dag — deterministic Go import-graph DAG & wave verifier for Planning v2.
+
+Reads `go list -json ./...` across Go modules in the repo plus a slice's card Package assignments
+(from `docs/plans/.fragments/<slug>/` or `--cards-json <file>`) to:
+  1. Derive or verify `Depends-on` edges required by Go package imports.
+  2. Reject parallel package overlaps (two unordered cards owning the same package).
+  3. Detect dependency cycles and emit topological builder waves via `scripts/lib/waves.py`.
+
+Usage:
+    scripts/plan-dag (--fragments <slug> | --cards-json <file>) [--root DIR] [--check] [--json]
+
+Exit 0 clean, 1 DAG error (cycle, parallel package overlap, or missing import-driven dep in
+--check mode), 2 usage or unreadable input. Python 3 stdlib only.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE / "lib"))
+import ticket_corpus as corpus  # noqa: E402
+import waves  # noqa: E402
+
+SKIP_DIRS = {".git", "node_modules", "vendor", ".worktrees", ".claude", "__pycache__", "dist", "build"}
+BACKTICK_RE = re.compile(r"`([^`]+)`")
+
+
+def find_go_modules(root: Path) -> list[Path]:
+    found: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
+        if "go.mod" in filenames:
+            found.append(Path(dirpath))
+    return sorted(found)
+
+
+def decode_json_stream(text: str) -> list[dict]:
+    decoder = json.JSONDecoder()
+    idx, length = 0, len(text)
+    objs: list[dict] = []
+    while idx < length:
+        while idx < length and text[idx].isspace():
+            idx += 1
+        if idx >= length:
+            break
+        obj, end = decoder.raw_decode(text, idx)
+        if isinstance(obj, dict):
+            objs.append(obj)
+        idx = end
+    return objs
+
+
+def load_go_import_graph(root: Path) -> dict[str, set[str]]:
+    """Return {repo_rel_pkg_dir: {imported_repo_rel_pkg_dir, ...}} from `go list -json ./...`,
+    including `Imports`, `TestImports`, `XTestImports`, and a `-tags=integration` pass when
+    a module contains `tests/`."""
+    go_bin = shutil.which("go")
+    if not go_bin:
+        return {}
+    modules = find_go_modules(root)
+    if not modules:
+        return {}
+    root_resolved = root.resolve()
+    import_to_dir: dict[str, str] = {}
+    raw_imports: dict[str, set[str]] = {}
+
+    def _run_go_list(mod_dir: Path, extra_args: list[str]) -> None:
+        try:
+            proc = subprocess.run(
+                [go_bin, "list", *extra_args, "-json", "./..."],
+                cwd=str(mod_dir),
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return
+        if proc.returncode != 0 and not proc.stdout.strip():
+            return
+        for pkg in decode_json_stream(proc.stdout):
+            pkg_dir = pkg.get("Dir")
+            imp_path = str(pkg.get("ImportPath") or "")
+            if not pkg_dir or not imp_path:
+                continue
+            try:
+                rel_dir = Path(pkg_dir).resolve().relative_to(root_resolved).as_posix()
+            except ValueError:
+                continue
+            import_to_dir[imp_path] = rel_dir
+            dest = raw_imports.setdefault(rel_dir, set())
+            for field in ("Imports", "TestImports", "XTestImports"):
+                for imp in pkg.get(field) or []:
+                    if isinstance(imp, str) and imp != imp_path:
+                        dest.add(imp)
+
+    for mod_dir in modules:
+        _run_go_list(mod_dir, [])
+        if (mod_dir / "tests").is_dir():
+            _run_go_list(mod_dir, ["-tags=integration"])
+
+    graph: dict[str, set[str]] = {}
+    for rel_dir, imps in raw_imports.items():
+        targets = {import_to_dir[i] for i in imps if i in import_to_dir and import_to_dir[i] != rel_dir}
+        graph[rel_dir] = targets
+    return graph
+
+
+def _transitive_closure(graph: dict[str, set[str]]) -> dict[str, set[str]]:
+    closure: dict[str, set[str]] = {}
+    for node in graph:
+        visited: set[str] = set()
+        stack = list(graph.get(node, ()))
+        while stack:
+            cur = stack.pop()
+            if cur in visited:
+                continue
+            visited.add(cur)
+            stack.extend(graph.get(cur, ()))
+        closure[node] = visited
+    return closure
+
+
+def _reachable(deps: dict[str, list[str]], start: str) -> set[str]:
+    visited: set[str] = set()
+    stack = list(deps.get(start, ()))
+    while stack:
+        cur = stack.pop()
+        if cur in visited or cur == start:
+            continue
+        visited.add(cur)
+        stack.extend(deps.get(cur, ()))
+    return visited
+
+
+def _normalize_pkg(raw: str) -> str:
+    val = re.sub(r"^[-*]\s+", "", raw.strip())
+    m = BACKTICK_RE.search(val)
+    if m:
+        val = m.group(1)
+    return val.strip().strip("/")
+
+
+def _parse_files_section(text: str) -> list[str]:
+    out: list[str] = []
+    for line in (text or "").splitlines():
+        val = re.sub(r"^[-*]\s+", "", line.strip())
+        val = re.sub(r"\s*\([^)]*\)\s*$", "", val).strip().strip("`").strip()
+        for p in corpus.expand_braces(val) if val else []:
+            p = p.lstrip("/")
+            if p and p not in out:
+                out.append(p)
+    return out
+
+
+def load_cards_from_fragments(root: Path, slug: str) -> list[dict]:
+    """Load card metadata from `docs/plans/.fragments/<slug>/`."""
+    frag_dir = root / "docs" / "plans" / ".fragments" / slug
+    head_path = frag_dir / "_head.md"
+    if not head_path.is_file():
+        raise FileNotFoundError(f"fragment head not found: {head_path}")
+    rows, _warns = corpus.parse_plan_tables(head_path, root)
+    sections: dict[str, str] = {}
+    for frag in sorted(p for p in frag_dir.glob("*.md") if p.name != "_head.md"):
+        text = frag.read_text(encoding="utf-8")
+        lines = text.splitlines() + ["## END"]
+        flags = corpus.fence_flags(lines[:-1]) + [False]
+        current, buf = None, []
+        for line, fenced in zip(lines, flags):
+            if not fenced and corpus.SECTION_END_RE.match(line):
+                if current:
+                    sections[current] = "\n".join(buf).strip("\n")
+                m = corpus.TICKET_SECTION_RE.match(line)
+                current, buf = (m.group(1) if m else None), [line]
+            elif current:
+                buf.append(line)
+    cards: list[dict] = []
+    for row in rows:
+        sec_text = sections.get(row.local, "")
+        # Promote ### headings to ## so corpus.parse_card parses them identically.
+        promoted_lines = []
+        for line, fenced in zip(sec_text.splitlines()[1:], corpus.fence_flags(sec_text.splitlines()[1:])):
+            if not fenced and re.match(r"^###(?=\s)", line):
+                line = line[1:]
+            promoted_lines.append(line)
+        parsed = corpus.parse_card("\n".join(promoted_lines))
+        pkg_lines = parsed["sections"].get("Package", "").splitlines()
+        pkgs = [p for p in (_normalize_pkg(l) for l in pkg_lines) if p]
+        extra = _parse_files_section(parsed["sections"].get("Files", ""))
+        local_deps, key_deps, _ = corpus.parse_deps_v2(row.deps_cell)
+        cards.append({
+            "id": row.local,
+            "packages": list(dict.fromkeys(pkgs)),
+            "extra_files": extra,
+            "depends_on": list(dict.fromkeys(local_deps + key_deps)),
+        })
+    return cards
+
+
+def load_cards_from_json(path: Path) -> list[dict]:
+    data = json.loads(path.read_text(encoding="utf-8"))
+    raw_cards = data.get("cards") if isinstance(data, dict) else data
+    if not isinstance(raw_cards, list):
+        raise ValueError("cards JSON must be a list or an object with a `cards` list")
+    cards: list[dict] = []
+    for entry in raw_cards:
+        if not isinstance(entry, dict) or not entry.get("id"):
+            raise ValueError("each card entry must be an object with an `id`")
+        cards.append({
+            "id": str(entry["id"]),
+            "packages": [_normalize_pkg(str(p)) for p in (entry.get("packages") or []) if str(p).strip()],
+            "extra_files": [str(f).lstrip("/") for f in (entry.get("extra_files") or []) if str(f).strip()],
+            "depends_on": [str(d) for d in (entry.get("depends_on") or []) if str(d).strip()],
+        })
+    return cards
+
+
+def analyze_dag(
+    cards: list[dict],
+    import_graph: dict[str, set[str]],
+    *,
+    check_mode: bool = False,
+) -> dict:
+    """Analyze Go import-driven dependencies, parallel package overlaps, cycles, and waves.
+
+    Reuses `scripts/lib/waves.py` (`waves.schedule`) for wave computation and cycle detection.
+    """
+    card_ids = [c["id"] for c in cards]
+    card_pkgs = {c["id"]: list(dict.fromkeys(c.get("packages") or [])) for c in cards}
+    card_files = {c["id"]: list(dict.fromkeys(c.get("extra_files") or [])) for c in cards}
+    declared_deps = {
+        c["id"]: [d for d in (c.get("depends_on") or []) if d in card_pkgs and d != c["id"]]
+        for c in cards
+    }
+
+    # Map each package directory to the card(s) that own it.
+    pkg_owners: dict[str, list[str]] = {}
+    for cid in card_ids:
+        for pkg in card_pkgs[cid]:
+            pkg_owners.setdefault(pkg, []).append(cid)
+
+    # Transitive Go import closure across the repo.
+    closure = _transitive_closure(import_graph)
+
+    # Derive required Go import-driven Depends-on edges.
+    derived_deps: dict[str, list[str]] = {cid: [] for cid in card_ids}
+    for cid in card_ids:
+        needed: list[str] = []
+        for pkg in card_pkgs[cid]:
+            for imp_dir in sorted(closure.get(pkg, ())):
+                for owner in pkg_owners.get(imp_dir, ()):
+                    if owner != cid and owner not in needed:
+                        needed.append(owner)
+        derived_deps[cid] = needed
+
+    # In check mode, any derived edge not already reachable via declared_deps is an error.
+    missing_deps: list[dict] = []
+    for cid in card_ids:
+        reach = _reachable(declared_deps, cid)
+        for dep in derived_deps[cid]:
+            if dep not in reach:
+                missing_deps.append({"card": cid, "requires": dep})
+
+    # Merge declared + derived deps for scheduling and overlap checks.
+    effective_deps: dict[str, list[str]] = {}
+    for cid in card_ids:
+        if check_mode:
+            effective_deps[cid] = list(declared_deps[cid])
+        else:
+            effective_deps[cid] = list(dict.fromkeys(declared_deps[cid] + derived_deps[cid]))
+
+    # Compute waves and detect dependency cycles using scripts/lib/waves.py.
+    planned_waves, stuck = waves.schedule(card_pkgs, effective_deps, files=card_files)
+
+    # Detect parallel package overlaps: two cards owning the same package with no ordering between them.
+    overlaps: list[dict] = []
+    seen_pairs: set[tuple[str, str, str]] = set()
+    for pkg, owners in sorted(pkg_owners.items()):
+        if len(owners) < 2:
+            continue
+        for i, a in enumerate(owners):
+            reach_a = _reachable(effective_deps, a)
+            for b in owners[i + 1 :]:
+                reach_b = _reachable(effective_deps, b)
+                if b not in reach_a and a not in reach_b:
+                    pair_key = (pkg, min(a, b), max(a, b))
+                    if pair_key not in seen_pairs:
+                        seen_pairs.add(pair_key)
+                        overlaps.append({"package": pkg, "cards": [a, b]})
+
+    errors: list[str] = []
+    if stuck:
+        errors.append(f"dependency cycle detected involving: {', '.join(stuck)}")
+    for ov in overlaps:
+        errors.append(
+            f"parallel package overlap on `{ov['package']}` between {' and '.join(ov['cards'])} "
+            "(add a Depends-on edge or merge/split packages)"
+        )
+    if check_mode:
+        for m in missing_deps:
+            errors.append(
+                f"{m['card']} imports a Go package owned by {m['requires']} but does not depend on {m['requires']}"
+            )
+
+    return {
+        "cards": card_ids,
+        "declared_deps": declared_deps,
+        "derived_deps": derived_deps,
+        "effective_deps": effective_deps,
+        "missing_deps": missing_deps,
+        "overlaps": overlaps,
+        "waves": planned_waves,
+        "stuck": stuck,
+        "errors": errors,
+    }
+
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="plan-dag",
+        description="Derive/verify Go import-driven Depends-on edges, package disjointness, and waves.",
+    )
+    src = parser.add_mutually_exclusive_group(required=True)
+    src.add_argument("--fragments", help="Fragment slug under docs/plans/.fragments/<slug>/")
+    src.add_argument("--cards-json", help="Path to JSON file listing cards with id/packages/depends_on")
+    parser.add_argument("--root", help="Repository root (default: script repo root)")
+    parser.add_argument("--check", action="store_true", help="Fail if declared Depends-on omits Go import edges")
+    parser.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
+    args = parser.parse_args(argv)
+
+    root = Path(args.root).resolve() if args.root else HERE.parent
+    if not root.is_dir():
+        print(f"plan-dag: root not found: {root}", file=sys.stderr)
+        return 2
+
+    try:
+        if args.fragments:
+            cards = load_cards_from_fragments(root, args.fragments)
+        else:
+            cards = load_cards_from_json(Path(args.cards_json))
+    except (OSError, ValueError) as exc:
+        print(f"plan-dag: {exc}", file=sys.stderr)
+        return 2
+
+    graph = load_go_import_graph(root)
+    result = analyze_dag(cards, graph, check_mode=args.check)
+
+    if args.as_json:
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+    else:
+        for cid in result["cards"]:
+            deps = result["effective_deps"].get(cid) or []
+            print(f"deps {cid}: {', '.join(deps) if deps else 'none'}")
+        for idx, wave in enumerate(result["waves"], 1):
+            print(f"wave {idx}: {' '.join(wave)}")
+        for err in result["errors"]:
+            print(f"ERROR {err}", file=sys.stderr)
+    return 1 if result["errors"] else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

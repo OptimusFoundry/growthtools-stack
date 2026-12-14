@@ -1,0 +1,85 @@
+#!/usr/bin/env python3
+"""Selftest for scripts/harness/prompt-names-check, run against fixture content and catalogues.
+
+Each case builds its own content dir and catalogue in a temp dir outside the repo and runs the
+check as a subprocess. Covers the four rules, the spans and paths that must pass, and the exit-2
+cases for a missing or incomplete catalogue and an empty content dir. No network.
+"""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+SCRIPT = Path(__file__).resolve().parent.parent / "harness" / "prompt-names-check"
+
+TOOLS = ["memory_note", "memory_search", "artifacts_publish", "Bash", "tool_search"]
+PATHS = ["/plugins", "/tmp", "/workspace"]
+FULL = {"tools": TOOLS, "paths": PATHS}
+FENCED = "See https://example.com/a\n\n```\ncat /dev/null\n```\n"
+
+# (name, SKILL.md text or None for an empty content dir, catalogue or None for a missing file,
+#  expected exit, text the output must hold)
+CASES = [
+    ("clean skill", "Call `memory_note`. Files are in /workspace/out.", FULL, 0, "ok (1 files)"),
+    ("unknown tool in a fixture skill", "Call `memory_forget`.", FULL, 1,
+     "SKILL.md:1: `memory_forget` is not a tool in the catalogue"),
+    ("canonical name", "If `memory.note` is listed", FULL, 1,
+     "name `memory_note`, the offered name, not `memory.note`"),
+    ("retired reply", "Call `reply` once.", FULL, 1, "`reply` is not a tool"),
+    ("worktree path", "cite the Worktree Path", FULL, 1, '"worktree path"'),
+    ("unknown path root", "Read /etc/passwd.", FULL, 1, "`/etc` is not a sandbox path root"),
+    ("URL and fenced path pass", FENCED, FULL, 0, ""),
+    ("non-tool span passes", "Pass `subagent_type`.", FULL, 0, ""),
+    ("span outside every group passes", "Call `records_query`.", FULL, 0, ""),
+    ("NOT_TOOLS span passes", "Refused with `memory_limit`; pass its `run_id`.", FULL, 0, ""),
+    ("closing tag is not a path", "Use <b>bold</b> here.", FULL, 0, ""),
+    ("a ``` line does not close a ~~~ fence", "~~~\n```\nRead /etc/x\n~~~\nRead /etc/y", FULL, 1,
+     "SKILL.md:5: `/etc` is not a sandbox path root\n1 finding(s)"),
+    ("missing catalogue", "Call `memory_note`.", None, 2, "cannot read catalogue"),
+    ("incomplete catalogue", "Call `memory_note`.", {"tools": ["memory_note"], "paths": PATHS}, 2, "is incomplete"),
+    ("empty paths list", "Call `memory_note`.", {"tools": TOOLS, "paths": []}, 2, "is incomplete"),
+    ("no content files", None, FULL, 2, "no *.md files"),
+]
+
+
+def run(content, catalogue):
+    return subprocess.run([sys.executable, str(SCRIPT), "--content", str(content), "--catalogue", str(catalogue)],
+                          capture_output=True, text=True)
+
+
+def main() -> int:
+    failures = []
+
+    def check(name, ok, detail=""):
+        print(("ok   " if ok else "FAIL ") + name)
+        if not ok:
+            failures.append(name)
+            print("     " + str(detail).replace("\n", "\n     "))
+
+    for name, text, catalogue, want_exit, want_text in CASES:
+        with tempfile.TemporaryDirectory() as tmp:
+            content = Path(tmp) / "content"
+            content.mkdir()
+            if text is not None:
+                skill = content / "skills" / "a" / "SKILL.md"
+                skill.parent.mkdir(parents=True)
+                skill.write_text(text + "\n", encoding="utf-8")
+            catalogue_path = Path(tmp) / "catalogue.json"
+            if catalogue is not None:
+                catalogue_path.write_text(json.dumps(catalogue, indent=2) + "\n", encoding="utf-8")
+            res = run(content, catalogue_path)
+            output = res.stdout + res.stderr
+            check(name, res.returncode == want_exit and want_text in output,
+                  "exit %d, want %d and %r\n%s" % (res.returncode, want_exit, want_text, output))
+
+    print("%d failure(s)" % len(failures) if failures else "all %d cases passed" % len(CASES))
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

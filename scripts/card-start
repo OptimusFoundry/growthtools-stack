@@ -1,0 +1,261 @@
+#!/usr/bin/env python3
+"""card-start KEY — a builder or a test writer runs this first.
+
+Fetches the card with `scripts/tickets show KEY`, prints the whole package so the builder reads
+its card in the same call, and writes .claude/state/cards/KEY.json for the builder hooks:
+{"key", "packages": [...], "package", "files": [...], "extra_files": [...], "tests": [...], "shape"}.
+`packages` holds the 1 to 4 directories under `## Package`, one per line; `package` is the first of
+them, for readers that predate multi-package cards. `files` comes from `## Files` and `extra_files`
+from `## Extra files`; a lean card may have neither, because a builder writes any file in its
+packages. A card that owns a `migrations` package must list its migrations under `## Files`. write-scope-guard reads `packages`, `files` and `extra_files`; card-done-check reads
+`packages` and `tests`.
+
+It reads the card uncached (`tickets --no-cache show`) and retries the fetch once when Aijira is
+unreachable or returns a server error.
+
+A lane key of `scripts/lanes`, such as `backend-S3.L2`, starts a whole lane: the script prints the
+task of the lane's current stage, the research files that name the lane's packages
+(`docs/plans/.research/`), the review ledger path if one exists, and then each card of the lane.
+It writes the card json of each card and one for the lane key, with the lane's packages, files and
+test names. `red` in that json is true in the lane's red stage, so the stop hook and
+`scripts/card-verify` run `scripts/check --red`.
+
+Exit 0 ok, 1 the card has no Package (or a migrations card has no Files), 2 usage or fetch error.
+Env CARD_START_PACKAGE_FILE reads the package from a file instead of Aijira (selftests).
+Env HARNESS_STATE_DIR overrides .claude/state.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "lib"))
+import ticket_corpus  # noqa: E402
+
+KEY = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+SHAPE = re.compile(r"^\s*\*\*Shape:\*\*\s*`?([A-Za-z0-9-]+)`?", re.MULTILINE)
+BACKTICKED = re.compile(r"`([^`]+)`")
+ADVISORY_EXIT = 4  # `tickets show` printed a complete package with unresolved rule IDs
+RETRY_EXITS = (5, 8)  # `tickets`: Aijira unreachable, or a server error
+RETRY_DELAY_S = float(os.environ.get("CARD_START_RETRY_DELAY", "2"))
+
+
+def section(body: str, name: str) -> list:
+    """Lines under the first heading named `name`, up to the next heading of the same or higher level."""
+    lines = body.splitlines()
+    for head in ticket_corpus.md_sections(body):
+        if head["title"].rstrip("#").strip().lower() == name:
+            return lines[head["start"] + 1 : head["end"]]
+    return []
+
+
+def parse_packages(lines: list) -> list:
+    """Each non-blank line is one directory, backticked or bare, with an optional bullet."""
+    out = []
+    for line in lines:
+        text = re.sub(r"^[-*]\s+", "", line.strip())
+        if text:
+            m = BACKTICKED.search(text)
+            pkg = (m.group(1) if m else text).strip().strip("/")
+            if pkg and pkg not in out:
+                out.append(pkg)
+    return out
+
+
+def parse_files(lines: list) -> list:
+    files = []
+    for line in lines:
+        m = re.match(r"^\s*[-*]\s+(.*)$", line)
+        if not m:
+            continue
+        ticks = BACKTICKED.search(m.group(1))
+        if ticks:
+            files.append(ticks.group(1).strip())
+    return files
+
+
+def parse_tests(lines: list) -> list:
+    table = ticket_corpus.table_first_column("\n".join(lines))
+    if table is None or table[0].lower() != "name":
+        return []
+    return [name for name in (cell.strip("`").strip() for cell in table[1]) if name]
+
+
+def fetch(key: str, root: str):
+    src = os.environ.get("CARD_START_PACKAGE_FILE")
+    if src:
+        with open(src, encoding="utf-8") as fh:
+            return fh.read()
+    # --no-cache: a builder re-dispatched after a CARD GAP must see the card as just edited, even
+    # when the edit ran from another checkout whose cache this one never hears about.
+    cmd = [os.path.join(root, "scripts", "tickets"), "--no-cache", "show", key]
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120, cwd=root)
+    if proc.returncode in RETRY_EXITS:
+        # Aijira unreachable or a 5xx: retry once, so a passing blip does not cost the builder a turn.
+        time.sleep(RETRY_DELAY_S)
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120, cwd=root)
+    if proc.returncode not in (0, ADVISORY_EXIT):
+        sys.stderr.write(proc.stdout + proc.stderr)
+        print(f"card-start: `scripts/tickets show {key}` failed (exit {proc.returncode})", file=sys.stderr)
+        return None
+    return proc.stdout
+
+
+LANE_KEY = re.compile(r"^([A-Za-z0-9][A-Za-z0-9_-]*)\.(L\d+)$")
+RESEARCH_MAX = 8
+
+
+def plan_slugs(root: str, base: str, cards: list) -> list:
+    """The research folders of the plan that holds the lane's cards. A plan file under docs/plans/
+    names its card keys. If no plan file names one, use the folder that changed last."""
+    plans = os.path.join(root, "docs", "plans")
+    slugs = sorted(d for d in os.listdir(base) if os.path.isdir(os.path.join(base, d)))
+    named = []
+    files = sorted(n for n in os.listdir(plans) if n.endswith(".md"))
+    for slug in slugs:
+        for name in (n for n in files if slug in n):
+            try:
+                with open(os.path.join(plans, name), encoding="utf-8", errors="replace") as fh:
+                    text = fh.read()
+            except OSError:
+                continue
+            if any(re.search(rf"(?<![A-Za-z0-9-]){re.escape(c)}(?![A-Za-z0-9])", text) for c in cards):
+                named.append(slug)
+                break
+    if named or not slugs:
+        return named
+    return [max(slugs, key=lambda d: os.path.getmtime(os.path.join(base, d)))]
+
+
+def research_files(root: str, packages: list, cards: list) -> list:
+    """(path, mentions) of each research file of the lane's plan that names a lane package."""
+    base = os.path.join(root, "docs", "plans", ".research")
+    found = []
+    if not packages or not os.path.isdir(base):
+        return found
+    for slug in plan_slugs(root, base, cards):
+        folder = os.path.join(base, slug)
+        for name in sorted(os.listdir(folder)):
+            if not name.endswith(".md") or name == "fact-sheet.md":
+                continue
+            try:
+                with open(os.path.join(folder, name), encoding="utf-8", errors="replace") as fh:
+                    text = fh.read()
+            except OSError:
+                continue
+            mentions = sum(text.count(p) for p in packages)
+            if mentions:
+                found.append((os.path.join("docs", "plans", ".research", slug, name), mentions))
+    return sorted(found, key=lambda f: (-f[1], f[0]))[:RESEARCH_MAX]
+
+
+def start_lane(key: str, root: str, state: str) -> int:
+    """`key` is a lane key of scripts/lanes: print each card of the lane and write the card jsons."""
+    name, lane_id = LANE_KEY.match(key).groups()
+    try:
+        with open(os.path.join(state, "lanes", f"{name}.json"), encoding="utf-8") as fh:
+            lanes = json.load(fh)
+        lane = lanes["lanes"][lane_id]
+    except (OSError, ValueError, KeyError) as err:
+        print(f"card-start: cannot read lane {key}: {err}", file=sys.stderr)
+        return 2
+    stage = lane.get("stage", "")
+    layer = lanes.get("layer", "backend")
+    if layer == "frontend":
+        role = {"red": "write the stubs and the Playwright specs",
+                "fix": "fix the open rows of the review ledger"}.get(stage, "implement the UI and hooks")
+    else:
+        role = {"red": "write the stubs and the failing tests",
+                "fix": "fix the open rows of the review ledger"}.get(stage, "make the tests pass")
+    sys.stdout.write(f"Worktree: {root}\nUse repo-relative paths or paths under {root}.\n\n")
+    sys.stdout.write(f"Lane {key}: {len(lane['cards'])} card(s), stage {stage or 'not known'}. Your task: {role}.\n")
+    sys.stdout.write(f"Cards, in build order: {' '.join(lane['cards'])}\n")
+    sys.stdout.write(f"Packages: {' '.join(lane['packages'])}\n")
+    ledger = os.path.join(state, "review", name, f"{lane_id}.md")
+    if os.path.exists(ledger):
+        sys.stdout.write(f"Review ledger: {ledger}\n")
+    found = research_files(root, lane["packages"], lane["cards"])
+    if found:
+        sys.stdout.write("\nResearch files that name these packages. Read the `## Summary` of each first:\n")
+        for path, mentions in found:
+            sys.stdout.write(f"- {path} ({mentions} mentions)\n")
+    worst = 0
+    for card_key in lane["cards"]:
+        sys.stdout.write(f"\n===== {card_key} =====\n")
+        sys.stdout.flush()
+        worst = max(worst, start_card(card_key, root, state, banner=False))
+    cards = os.path.join(state, "cards")
+    os.makedirs(cards, exist_ok=True)
+    card = {"key": key, "packages": lane["packages"], "package": lane["packages"][0] if lane["packages"] else "",
+            "files": lane.get("files") or [], "extra_files": [], "tests": lane.get("tests") or [],
+            "shape": "lane", "cards": lane["cards"], "red": stage == "red"}
+    with open(os.path.join(cards, f"{key}.json"), "w", encoding="utf-8") as fh:
+        json.dump(card, fh, indent=2)
+        fh.write("\n")
+    print(f"card-start: lane {key} cards={len(lane['cards'])} packages={','.join(lane['packages'])} "
+          f"tests={len(card['tests'])} red={'yes' if card['red'] else 'no'}", file=sys.stderr)
+    return worst
+
+
+def main(argv: list) -> int:
+    if len(argv) != 2 or not KEY.match(argv[1]):
+        print("usage: scripts/card-start KEY", file=sys.stderr)
+        return 2
+    key = argv[1]
+    root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+    state = os.environ.get("HARNESS_STATE_DIR") or os.path.join(root, ".claude", "state")
+    if LANE_KEY.match(key) and os.path.exists(os.path.join(state, "lanes", f"{LANE_KEY.match(key).group(1)}.json")):
+        return start_lane(key, root, state)
+    return start_card(key, root, state)
+
+
+def start_card(key: str, root: str, state: str, banner: bool = True) -> int:
+    try:
+        body = fetch(key, root)
+    except (OSError, subprocess.SubprocessError) as err:
+        print(f"card-start: could not fetch {key}: {err}", file=sys.stderr)
+        return 2
+    if body is None:
+        return 2
+    if banner:
+        sys.stdout.write(f"Worktree: {root}\nUse repo-relative paths or paths under {root}.\n\n")
+    sys.stdout.write(body if body.endswith("\n") else body + "\n")
+
+    shape = SHAPE.search(body)
+    packages = parse_packages(section(body, "package"))
+    card = {
+        "key": key,
+        "packages": packages,
+        "package": packages[0] if packages else "",
+        "files": parse_files(section(body, "files")),
+        "extra_files": parse_files(section(body, "extra files")),
+        "tests": parse_tests(section(body, "tests") or section(body, "key tests")),
+        "shape": shape.group(1) if shape else "",
+    }
+    if not card["package"]:
+        print(f"card-start: card {key} has no usable Package section; "
+              f"report `CARD GAP {key}: missing Package` and stop.", file=sys.stderr)
+        return 1
+    if not card["files"] and any(os.path.basename(p) == "migrations" for p in packages):
+        # write-scope-guard allows only listed migrations, so a migration card must list them.
+        print(f"card-start: card {key} owns a migrations package but has no usable Files section; "
+              f"report `CARD GAP {key}: missing Files` and stop.", file=sys.stderr)
+        return 1
+
+    cards = os.path.join(state, "cards")
+    os.makedirs(cards, exist_ok=True)
+    with open(os.path.join(cards, f"{key}.json"), "w", encoding="utf-8") as fh:
+        json.dump(card, fh, indent=2)
+        fh.write("\n")
+    print(f"card-start: {key} packages={','.join(card['packages'])} files={len(card['files'])} tests={len(card['tests'])}",
+          file=sys.stderr)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

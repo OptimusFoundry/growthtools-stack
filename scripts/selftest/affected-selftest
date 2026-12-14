@@ -1,0 +1,266 @@
+#!/usr/bin/env python3
+"""Selftest for scripts/lib/affected.py: runs it against a fixture repo with a go.work and four modules.
+
+Covers the reverse-dependency closure across modules, a test-only change, the tests/ domain and
+direct-import rules, the helper-under-tests rule, the store packages per service (both store dirs), the go.mod, go.work and migrations fallbacks,
+and --service output. Needs go on PATH; without it the last line is `skipped: go not installed`.
+Exit 0 when every case passes. Stdlib only.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+AFFECTED = Path(__file__).resolve().parent.parent / "lib" / "affected.py"
+
+GO_ENV = {"GOTOOLCHAIN": "local", "GOFLAGS": "", "GOWORK": "", "GOPROXY": "off"}
+
+FILES = {
+    "go.work": "go 1.22\n\nuse (\n\t./platform\n\t./contracts\n\t./services/core\n\t./services/edge\n)\n",
+    "platform/go.mod": "module example.com/platform\n\ngo 1.22\n",
+    "platform/log/log.go": "package log\n\nfunc L() {}\n",
+    "platform/util/util.go": "package util\n\nfunc U() {}\n",
+    "contracts/go.mod": "module example.com/contracts\n\ngo 1.22\n\nrequire example.com/platform v0.0.0\n",
+    "contracts/run/run.go": "package run\n\nimport \"example.com/platform/log\"\n\nfunc R() { log.L() }\n",
+    "services/core/go.mod": ("module example.com/core\n\ngo 1.22\n\nrequire (\n\texample.com/contracts v0.0.0\n"
+                             "\texample.com/platform v0.0.0\n)\n"),
+    "services/core/internal/plugins/handler/h.go": ("package handler\n\nimport \"example.com/contracts/run\"\n\n"
+                                                    "func H() { run.R() }\n"),
+    "services/core/internal/plugins/handler/h_test.go": "package handler\n\nimport \"testing\"\n\nfunc TestH(t *testing.T) { H() }\n",
+    "services/core/internal/billing/b.go": "package billing\n\nimport \"example.com/platform/util\"\n\nfunc B() { util.U() }\n",
+    "services/core/tests/plugins/plugins_test.go": ("//go:build integration\n\npackage plugins\n\nimport (\n\t\"testing\"\n\n"
+                                                    "\t\"example.com/core/internal/plugins/handler\"\n)\n\n"
+                                                    "func TestP(t *testing.T) { handler.H() }\n"),
+    "services/core/tests/billing/billing_test.go": "//go:build integration\n\npackage billing\n\nimport \"testing\"\n\nfunc TestB(t *testing.T) {}\n",
+    "services/core/tests/testenv/env.go": "package testenv\n\nfunc Up() {}\n",
+    "services/core/tests/other/other_test.go": ("//go:build integration\n\npackage other\n\nimport (\n\t\"testing\"\n\n"
+                                                "\t\"example.com/core/tests/testenv\"\n)\n\nfunc TestO(t *testing.T) { testenv.Up() }\n"),
+    "services/edge/go.mod": "module example.com/edge\n\ngo 1.22\n\nrequire example.com/platform v0.0.0\n",
+    "services/edge/internal/api/api.go": "package api\n\nimport \"example.com/platform/log\"\n\nfunc A() { log.L() }\n",
+    "database/migrations/V1__init.sql": "select 1;\n",
+    # core and meter own a store (under two different dirs), edge does not: a migration skips edge
+    "services/core/internal/infra/store/store.go": ("package store\n\nimport \"example.com/platform/util\"\n\n"
+                                                    "func S() { util.U() }\n"),
+    "services/meter/go.mod": "module example.com/meter\n\ngo 1.22\n",
+    "services/meter/internal/store/store.go": "package store\n\nfunc S() {}\n",
+    "services/edge/README.md": "# edge\n",
+    "README.md": "fixture\n",
+}
+
+
+def git(repo: Path, *args: str) -> None:
+    subprocess.run(["git", "-C", str(repo), "-c", "user.email=t@t", "-c", "user.name=t", *args],
+                   check=True, capture_output=True)
+
+
+def make_repo(tmp: Path) -> Path:
+    repo = tmp / "repo"
+    for rel, text in FILES.items():
+        (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+        (repo / rel).write_text(text)
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "init")
+    git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+    return repo
+
+
+def run(repo: Path, *args: str, env=None) -> tuple:
+    p = subprocess.run([sys.executable, str(AFFECTED), *args], cwd=repo, capture_output=True, text=True,
+                       env={**os.environ, **GO_ENV, **(env or {})})
+    return p.returncode, p.stdout, p.stderr
+
+
+def touch(repo: Path, rel: str) -> None:
+    path = repo / rel
+    path.write_text(path.read_text() + "\n// changed\n" if rel.endswith(".go") else path.read_text() + "\n")
+
+
+def reset(repo: Path) -> None:
+    git(repo, "checkout", "-q", "--", ".")
+    git(repo, "clean", "-qfd")
+
+
+def main() -> int:
+    if not shutil.which("go"):
+        print("skipped: go not installed")
+        return 0
+    failures = 0
+
+    def check(name, ok, detail=""):
+        nonlocal failures
+        failures += not ok
+        print(("ok   " if ok else "FAIL ") + name + ("" if ok else "\n     " + str(detail)[-1200:]))
+
+    def analyse(*changed: str) -> dict:
+        reset(repo)
+        for rel in changed:
+            touch(repo, rel)
+        rc, out, err = run(repo, "--json")
+        if rc != 0:
+            return {"error": err}
+        return json.loads(out)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = make_repo(Path(tmp))
+
+        r = analyse()
+        check("a clean branch affects nothing", r.get("affected_modules") == [], r)
+
+        r = analyse("platform/log/log.go")
+        check("a platform change reaches its importers in every module",
+              r.get("unit_pkgs") == {"contracts": ["./run"], "platform": ["./log"],
+                                     "services/core": ["./internal/plugins/handler"],
+                                     "services/edge": ["./internal/api"]}, r)
+        check("a package the change does not reach is left out",
+              "./internal/billing" not in r.get("unit_pkgs", {}).get("services/core", []), r)
+        check("a closure-only change picks no tests/ package", r.get("integ_pkgs") == {}, r)
+
+        r = analyse("services/core/internal/plugins/handler/h.go")
+        check("a service change affects only that service",
+              r.get("affected_modules") == ["services/core"]
+              and r.get("unit_pkgs") == {"services/core": ["./internal/plugins/handler"]}, r)
+        check("a tests/ package that imports the changed package, or shares its domain, is picked",
+              r.get("integ_pkgs") == {"core": ["./tests/plugins"]}, r)
+
+        r = analyse("services/core/internal/billing/b.go")
+        check("the domain rule picks tests/billing for internal/billing",
+              r.get("integ_pkgs") == {"core": ["./tests/billing"]}, r)
+
+        r = analyse("services/core/internal/plugins/handler/h_test.go")
+        check("a _test.go change affects only its own package",
+              r.get("unit_pkgs") == {"services/core": ["./internal/plugins/handler"]}, r)
+
+        # The directory stays because it still holds a Dockerfile, but `go test` has nothing to run there.
+        reset(repo)
+        (repo / "services/core/internal/billing/b.go").unlink()
+        (repo / "services/core/internal/billing/Dockerfile").write_text("FROM scratch\n")
+        rc, out, err = run(repo, "--json")
+        r = json.loads(out) if rc == 0 else {"error": err}
+        check("a package whose last Go file is deleted is left out, although its directory stays",
+              "./internal/billing" not in r.get("unit_pkgs", {"services/core": ["./internal/billing"]}).get("services/core", []), r)
+
+        r = analyse("services/core/tests/billing/billing_test.go")
+        check("an edited tests/ package is picked, and no unit package",
+              r.get("integ_pkgs") == {"core": ["./tests/billing"]} and r.get("unit_pkgs") == {}, r)
+
+        r = analyse("services/core/tests/testenv/env.go")
+        check("a shared helper under tests/ picks every tests/ package",
+              r.get("integ_pkgs") == {"core": ["./tests/..."]}, r)
+
+        r = analyse("contracts/go.mod")
+        check("a go.mod change makes its module full and reaches importers",
+              r.get("full_modules") == ["contracts"]
+              and r.get("unit_pkgs", {}).get("services/core") == ["./internal/plugins/handler"]
+              and "platform" not in r.get("affected_modules", []), r)
+
+        r = analyse("go.work")
+        check("a go.work change makes every module full",
+              r.get("full_modules") == ["contracts", "platform", "services/core", "services/edge",
+                                        "services/meter"], r)
+
+        r = analyse("database/migrations/V1__init.sql")
+        check("a migration makes every service that owns a store full, with all of its tests/",
+              r.get("full_modules") == ["services/core", "services/meter"]
+              and r.get("integ_pkgs") == {"core": ["./tests/..."]}, r)
+        check("a full service lists every store dir it owns, internal/infra/store or internal/store",
+              r.get("store_pkgs") == {"core": ["./internal/infra/store/..."], "meter": ["./internal/store/..."]}, r)
+
+        # When database/owners.yml maps every table in the changed migration, only its owning service is full.
+        reset(repo)
+        (repo / "database" / "owners.yml").write_text("services:\n  - core\n  - meter\ntables:\n  widgets: core\n  budgets: meter\n")
+        (repo / "database" / "migrations" / "V2__widgets.sql").write_text("ALTER TABLE widgets ADD COLUMN name TEXT;\n")
+        rc, out, err = run(repo, "--json")
+        r = json.loads(out) if rc == 0 else {}
+        check("a migration touching a core-owned table in owners.yml makes only services/core full",
+              r.get("full_modules") == ["services/core"] and r.get("store_pkgs") == {"core": ["./internal/infra/store/..."]}, r)
+
+        # A foreign key action is not a table, so ON UPDATE CASCADE does not force the fallback.
+        (repo / "database" / "migrations" / "V2__widgets.sql").write_text(
+            "ALTER TABLE widgets ADD COLUMN b INT REFERENCES widgets(id) ON UPDATE CASCADE ON DELETE CASCADE;\n")
+        rc, out, err = run(repo, "--json")
+        r = json.loads(out) if rc == 0 else {}
+        check("ON UPDATE CASCADE in a migration is not read as a table",
+              r.get("full_modules") == ["services/core"], r)
+
+        # meter's store reads widgets, which core owns, so a widgets migration makes meter full too.
+        reader = repo / "services" / "meter" / "internal" / "store" / "readonly_core.go"
+        reader.write_text("package store\n\nconst q = `SELECT id FROM widgets`\n")
+        rc, out, err = run(repo, "--json")
+        r = json.loads(out) if rc == 0 else {}
+        check("a store-owning service whose store reads the migrated table is full too",
+              r.get("full_modules") == ["services/core", "services/meter"], r)
+        reader.unlink()
+
+        (repo / "database" / "migrations" / "V3__unmapped.sql").write_text("CREATE TABLE mystery (id INT);\n")
+        rc, out, err = run(repo, "--json")
+        r = json.loads(out) if rc == 0 else {}
+        check("a migration touching an unmapped table falls back to every store-owning service",
+              r.get("full_modules") == ["services/core", "services/meter"], r)
+        (repo / "database" / "owners.yml").unlink()
+        (repo / "database" / "migrations" / "V2__widgets.sql").unlink()
+        (repo / "database" / "migrations" / "V3__unmapped.sql").unlink()
+
+        r = analyse("services/core/internal/infra/store/store.go")
+        check("a store change picks the store package of that service",
+              r.get("store_pkgs") == {"core": ["./internal/infra/store"]}, r)
+
+        r = analyse("platform/util/util.go")
+        check("a change the store imports picks the store package",
+              r.get("store_pkgs") == {"core": ["./internal/infra/store"]}, r)
+
+        r = analyse("services/meter/internal/store/store.go")
+        check("a service whose store is under internal/store is found too",
+              r.get("store_pkgs") == {"meter": ["./internal/store"]}, r)
+
+        r = analyse("services/core/internal/billing/b.go")
+        check("a change the store does not reach picks no store package", r.get("store_pkgs") == {}, r)
+
+        r = analyse("README.md")
+        check("a non-Go change affects nothing", r.get("affected_modules") == [], r)
+
+        reset(repo)
+        touch(repo, "platform/log/log.go")
+        git(repo, "commit", "-qam", "platform work")
+        rc, out, err = run(repo, "--json")
+        r = json.loads(out) if rc == 0 else {}
+        check("committed branch work counts against origin/main", "platform" in r.get("affected_modules", []), out + err)
+        rc, out, err = run(repo, "--service", "edge")
+        check("--service prints affected=true for a service the closure reaches", out.strip() == "affected=true", out + err)
+        git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+
+        def service(svc: str, *changed: str, env=None) -> str:
+            reset(repo)
+            for rel in changed:
+                touch(repo, rel)
+            return run(repo, "--service", svc, env=env)[1].strip()
+
+        check("--service is false for a service the change does not reach",
+              service("edge", "services/core/internal/billing/b.go") == "affected=false")
+        check("--service is true for the changed service",
+              service("core", "services/core/internal/billing/b.go") == "affected=true")
+        check("--service is true when database/ changed and the service owns a store",
+              service("core", "database/migrations/V1__init.sql") == "affected=true")
+        check("--service is true on a database/ change for a service with its store under internal/store",
+              service("meter", "database/migrations/V1__init.sql") == "affected=true")
+        check("--service is false on a database/ change for a service with no store",
+              service("edge", "database/migrations/V1__init.sql") == "affected=false")
+        check("--service ignores a docs-only change under the service",
+              service("edge", "services/edge/README.md") == "affected=false")
+        check("--service is true on workflow_dispatch",
+              service("edge", env={"GITHUB_EVENT_NAME": "workflow_dispatch"}) == "affected=true")
+        rc, out, err = run(repo, "--service", "edge", "--base", "no-such-ref")
+        check("an unknown base reads as affected, never as nothing", out.strip() == "affected=true", out + err)
+        check("an unknown base says why on stderr", "fetch-depth" in err, err)
+    print("\n%d failure(s)" % failures)
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

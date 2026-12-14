@@ -1,0 +1,258 @@
+#!/usr/bin/env python3
+"""Commit one layer's files of a slice, safely while another supervisor commits in the same worktree.
+
+    scripts/slice-commit --layer backend  -m "feat(ABC-1): subject" -m "Ticket: ABC-1"
+    scripts/slice-commit --layer frontend -m "feat(ABC-2): subject" -m "Ticket: ABC-2"
+    scripts/slice-commit --layer backend --dry-run    # list what it would commit
+    scripts/slice-commit --layer backend --extra Makefile --extra .github/workflows/ci.yml -m ...
+    scripts/slice-commit --layer backend --no-cards -m "chore: bump go.work"   # completes no ticket
+
+feature-flow runs the frontend supervisor of slice N while the backend supervisor builds slice
+N+1, in one worktree. A plain `git add` then `git commit` can sweep the other layer's staged
+files into this commit, or fail on `.git/index.lock`. This script:
+- takes an exclusive lock per worktree, so the two supervisors commit one at a time,
+- stages only the layer's paths (backend: services/ platform/ contracts/ database/ go.work
+  go.work.sum; frontend: webapp/),
+- commits only those paths (`git commit -- <paths>`), so the other layer's staged files stay
+  staged and out of this commit,
+- retries for up to a minute when another git process holds `index.lock`.
+
+A layer path that the slice deleted still counts: the script stages the deletion. --extra PATH
+adds a file or folder outside the layer, such as a Makefile or a CI workflow; repeat it as needed.
+After the commit, it warns on stderr about each changed file outside both layers that is still
+uncommitted, so a file outside the layer never goes missing without a warning.
+
+Before it stages anything, the script checks the commit against its cards. It reads each
+`Ticket: KEY` line of the message and loads the card json `.claude/state/cards/KEY.json`
+from this checkout or from any worktree of the repository. Each changed layer path must be in
+the scope of one of these cards, or under an `--extra` path. A `go.sum` or `go.work.sum` file
+in any directory needs no card, because the Go toolchain writes it. A deleted file counts as a
+change. For a rename, the script checks the new path. The card scope is the same as in
+`write-scope-guard.py`. It holds the files that the card lists. It also holds the `*_test.go`
+files and the `testdata/` files in the card's packages. A listed migration with a new version
+number is in the scope too. If one or more paths are
+outside the scope, the script names up to 8 of them, stages nothing and exits 1. If a card
+json is missing, it names the key and exits 1. If the message has no `Ticket:` line, it exits 2.
+Give `--no-cards` only for a commit that completes no ticket; the script then skips the check.
+With `--no-cards`, a `Ticket:` line in the message exits 2.
+`--dry-run` skips the check too.
+
+Each -m is one message paragraph, as with git commit. The commit-msg hook still runs.
+Exit status: 0 committed, 1 nothing to commit, a path outside the cards, a missing card json or
+git failed, 2 bad usage, no `Ticket:` line, or `--no-cards` with a `Ticket:` line.
+"""
+
+from __future__ import annotations
+
+import argparse
+import fcntl
+import os
+import subprocess
+import sys
+import time
+
+_LIB_DIR = os.path.join(os.path.dirname(os.path.realpath(__file__)), "lib")
+if _LIB_DIR not in sys.path:
+    sys.path.insert(0, _LIB_DIR)
+import card_scope  # noqa: E402
+import ship_stamp  # noqa: E402
+
+LAYERS = {
+    "backend": tuple(p.rstrip("/") for p in ship_stamp.GO_PREFIXES) + ship_stamp.GO_EXACT,
+    "frontend": tuple(p.rstrip("/") for p in ship_stamp.FRONTEND_PREFIXES),
+}
+GO_SUM_FILES = ("go.sum", "go.work.sum")  # the Go toolchain writes these; no card lists them
+LOCK_WAIT_S = float(os.environ.get("SLICE_COMMIT_LOCK_WAIT", "600"))
+INDEX_RETRY_S = float(os.environ.get("SLICE_COMMIT_INDEX_RETRY", "60"))
+
+
+def git(root: str, *args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(["git", "-C", root, *args], capture_output=True, text=True)
+
+
+def git_retry(root: str, *args: str) -> subprocess.CompletedProcess:
+    """Run git, retrying while another process holds index.lock."""
+    deadline = time.monotonic() + INDEX_RETRY_S
+    while True:
+        proc = git(root, *args)
+        if proc.returncode == 0 or "index.lock" not in proc.stderr or time.monotonic() > deadline:
+            return proc
+        time.sleep(0.5)
+
+
+def take_lock(git_dir: str):
+    fh = open(os.path.join(git_dir, "harness-slice-commit.lock"), "w")
+    deadline = time.monotonic() + LOCK_WAIT_S
+    while True:
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fh
+        except BlockingIOError:
+            if time.monotonic() > deadline:
+                fh.close()
+                return None
+            time.sleep(0.5)
+
+
+def warn_leftovers(root: str, extra: list[str]) -> None:
+    """Warn about changed files outside both layers and --extra, which no supervisor commits."""
+    owned = tuple(p for layer in LAYERS.values() for p in layer) + tuple(extra)
+    status = git(root, "status", "--porcelain", "--untracked-files=all")
+    left = []
+    for line in status.stdout.splitlines():
+        path = line[3:].split(" -> ")[-1].strip('"')
+        if not any(path == p or path.startswith(p + "/") for p in owned):
+            left.append(path)
+    if left:
+        shown = ", ".join(left[:8]) + (f" and {len(left) - 8} more" if len(left) > 8 else "")
+        print(f"slice-commit: warning: changed files outside the layers stay uncommitted: {shown}. "
+              "If the slice made them, commit them with --extra PATH.", file=sys.stderr)
+
+
+def changed_paths(root: str, paths: list[str]) -> list[str] | None:
+    """Each changed path under paths: staged or not, untracked, deleted, or both paths of a staged
+    rename (the source path is deleted). None when `git status` fails."""
+    status = git(root, "status", "--porcelain", "-z", "--untracked-files=all", "--", *paths)
+    if status.returncode != 0:
+        return None
+    fields = status.stdout.split("\0")
+    out, i = [], 0
+    while i < len(fields):
+        entry = fields[i]
+        i += 1
+        if len(entry) < 4:
+            continue
+        out.append(entry[3:])
+        if entry[0] in "RC":
+            # The next field is the source path. A rename deletes it, so the cards must allow it.
+            if entry[0] == "R" and i < len(fields) and fields[i]:
+                out.append(fields[i])
+            i += 1
+    return out
+
+
+def check_cards(root: str, messages: list[str], paths: list[str], extra: list[str]) -> int:
+    """0 when every changed path is in a card of the message's Ticket lines or under `--extra`."""
+    keys = card_scope.ticket_keys(messages)
+    if not keys:
+        print("slice-commit: give Ticket trailers or --no-cards: the message has no `Ticket: <KEY>` line. "
+              "Give `--no-cards` only for a commit that completes no ticket.", file=sys.stderr)
+        return 2
+    cards = []
+    for key in keys:
+        try:
+            card = card_scope.load_card(key, root)
+        except (OSError, ValueError) as exc:
+            print(f"slice-commit: cannot read the card json of {key}: {exc}. "
+                  f"Run `scripts/card-start {key}` again.", file=sys.stderr)
+            return 1
+        if card is None:
+            print(f"slice-commit: no card json for {key} in .claude/state/cards/ of any worktree. "
+                  f"Run `scripts/card-start {key}` in the worktree where its builder ran.", file=sys.stderr)
+            return 1
+        cards.append(card)
+    listed = changed_paths(root, paths)
+    if listed is None:
+        print("slice-commit: git status failed, so the changed paths are unknown. Nothing is staged.",
+              file=sys.stderr)
+        return 1
+    changed = [p for p in listed
+               if os.path.basename(p) not in GO_SUM_FILES
+               and not any(p == e or p.startswith(e + "/") for e in extra)]
+    stray = card_scope.outside(changed, cards)
+    if stray:
+        shown = ", ".join(stray[:8]) + (f" and {len(stray) - 8} more" if len(stray) > 8 else "")
+        print(f"slice-commit: {len(stray)} changed path(s) are outside the cards of {', '.join(keys)}: {shown}. "
+              "Nothing is staged. Add the path to the card, commit it with `--extra PATH`, "
+              "or revert it.", file=sys.stderr)
+        return 1
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="slice-commit", description=__doc__.split("\n\n")[0])
+    ap.add_argument("--layer", required=True, choices=sorted(LAYERS))
+    ap.add_argument("-m", dest="messages", action="append", default=[], help="message paragraph")
+    ap.add_argument("--extra", action="append", default=[], metavar="PATH",
+                    help="also commit this path outside the layer (repeatable)")
+    ap.add_argument("--dry-run", action="store_true", help="list the layer's changed files; commit nothing")
+    ap.add_argument("--no-cards", action="store_true",
+                    help="skip the card check, for a commit that completes no ticket")
+    args = ap.parse_args(argv)
+    if not args.dry_run and not args.messages:
+        print("slice-commit: give the commit message with -m", file=sys.stderr)
+        return 2
+
+    top = git(os.getcwd(), "rev-parse", "--show-toplevel", "--absolute-git-dir")
+    if top.returncode != 0:
+        print("slice-commit: not inside a git repository", file=sys.stderr)
+        return 1
+    root, git_dir = top.stdout.splitlines()[:2]
+    extra = [os.path.normpath(p).rstrip("/") for p in args.extra]
+    layer_roots = {q for layer in LAYERS.values() for q in layer}
+    for p in extra:
+        if p in ("", ".", "..") or p.startswith("../") or os.path.isabs(p):
+            print(f"slice-commit: --extra {p!r} is not a file or folder inside the checkout; "
+                  "name the path, not the repo root", file=sys.stderr)
+            return 2
+        other = [q for q in layer_roots if q not in LAYERS[args.layer] and (q == p or q.startswith(p + "/") or p.startswith(q + "/"))]
+        if other:
+            print(f"slice-commit: --extra {p!r} holds another layer's path ({other[0]}); "
+                  "that supervisor commits it", file=sys.stderr)
+            return 2
+    # A path counts if it is on disk or tracked in HEAD, so a deleted folder or file gets staged.
+    paths = [p for p in list(LAYERS[args.layer]) + extra
+             if os.path.lexists(os.path.join(root, p)) or git(root, "ls-tree", "-r", "--name-only", "HEAD", "--", p).stdout.strip()]
+    if not paths:
+        print(f"slice-commit: no {args.layer} paths in this checkout", file=sys.stderr)
+        return 1
+
+    if args.dry_run:
+        status = git(root, "status", "--porcelain", "--untracked-files=all", "--", *paths)
+        print(status.stdout, end="")
+        return 0
+
+    if args.no_cards and card_scope.ticket_keys(args.messages):
+        print("slice-commit: --no-cards is only for a commit that completes no ticket, and this message "
+              "has a `Ticket:` line. Drop `--no-cards`; the cards of the tickets set the files.",
+              file=sys.stderr)
+        return 2
+    lock = take_lock(git_dir)
+    if lock is None:
+        print(f"slice-commit: another commit held the lock for {LOCK_WAIT_S:.0f}s; try again", file=sys.stderr)
+        return 1
+    try:
+        # Check the cards under the lock, right before staging, so a file written while this
+        # commit waited for the lock is checked too.
+        if not args.no_cards:
+            refused = check_cards(root, args.messages, paths, extra)
+            if refused:
+                return refused
+        added = git_retry(root, "add", "-A", "--", *paths)
+        if added.returncode != 0:
+            print(f"slice-commit: git add failed: {added.stderr.strip()}", file=sys.stderr)
+            return 1
+        # `git commit -- <path>` fails on a path git knows no file under (an empty dir).
+        paths = [p for p in paths if git(root, "ls-files", "--", p).stdout.strip()
+                 or git(root, "diff", "--cached", "--name-only", "--", p).stdout.strip()]
+        staged = git(root, "diff", "--cached", "--name-only", "--", *paths) if paths else None
+        if staged is None or not staged.stdout.strip():
+            print(f"slice-commit: no {args.layer} changes to commit", file=sys.stderr)
+            return 1
+        message = []
+        for m in args.messages:
+            message += ["-m", m]
+        done = git_retry(root, "commit", "-q", *message, "--", *paths)
+        if done.returncode != 0:
+            print(f"slice-commit: git commit failed: {(done.stderr or done.stdout).strip()}", file=sys.stderr)
+            return 1
+        head = git(root, "log", "-1", "--format=%h %s").stdout.strip()
+        print(f"slice-commit: committed {head}")
+        warn_leftovers(root, extra)
+        return 0
+    finally:
+        lock.close()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
