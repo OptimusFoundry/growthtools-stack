@@ -128,7 +128,7 @@ func Start(_ *testing.M) *Env {
 	// Load config (picks up DB settings + mock URLs from environment).
 	// Must set GO_ENV=test so config.Load doesn't try to read env.local.
 	os.Setenv("GO_ENV", "test")
-	cfg, err := config.Load()
+	cfg, err := config.Load(config.DevSet()...)
 	if err != nil {
 		panic(fmt.Sprintf("testenv: failed to load config: %v", err))
 	}

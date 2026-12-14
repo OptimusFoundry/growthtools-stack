@@ -14,7 +14,7 @@ dev-up:
 dev-down:
 	docker compose -f ../../docker-compose.yml down -v
 
-# Start the server + Stripe webhook forwarder together via hivemind (Procfile).
+# Start the server (go run ./cmd/dev) + Stripe webhook forwarder together via hivemind (Procfile).
 # Install once: brew install hivemind.
 dev-run:
 	hivemind

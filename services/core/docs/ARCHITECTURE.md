@@ -32,9 +32,17 @@ services/core/
 │   ├── settings/          # handler/, processor/
 │   └── workers/           # Background workers
 ├── tests/                 # Integration tests (//go:build integration)
-├── main.go
+├── cmd/                   # api, workers, dev (each main calls server.Run)
 └── go.mod
 ```
+
+## Roles
+
+| Command | Role set | Serves routes | Starts timer workers and Kafka components |
+|---------|----------|---------------|-------------------------------------------|
+| `cmd/api` | `api` | all routes | no |
+| `cmd/workers` | `workers` | `GET /health` only | yes |
+| `cmd/dev` | `api`, `workers` | all routes | yes |
 
 ## Package Roles
 

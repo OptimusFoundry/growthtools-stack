@@ -28,13 +28,18 @@ type stopSteps struct {
 	HTTP func(ctx context.Context) error
 	// Cancel ends the worker context.
 	Cancel func()
-	// Consumers stop in parallel.
-	Consumers []func()
+	// Consumers stop in parallel. It also holds the timer workers.
+	// stopInOrder waits for them at most ConsumersWithin.
+	Consumers       []func()
+	ConsumersWithin time.Duration
 	// Publisher stops after all consumers. stopInOrder waits for it at most PublisherWithin.
 	Publisher       func()
 	PublisherWithin time.Duration
-	// Cleanup closes the dependencies.
-	Cleanup func()
+	// Cleanup closes the dependencies. stopInOrder waits for it at most CleanupWithin.
+	Cleanup       func()
+	CleanupWithin time.Duration
+	// OnTimeout gets "consumers", "publisher" or "cleanup" when that step reaches its limit.
+	OnTimeout func(step string)
 }
 
 // stopInOrder runs each step of steps in order: HTTP, Cancel, Consumers,
@@ -59,25 +64,96 @@ func stopInOrder(ctx context.Context, steps stopSteps) error {
 			stop()
 		}()
 	}
-	consumers.Wait()
+	consumersDone := make(chan struct{})
+	go func() {
+		defer close(consumersDone)
+		consumers.Wait()
+	}()
+	waitBounded(consumersDone, steps.ConsumersWithin, "consumers", steps.OnTimeout)
 
 	publisherDone := make(chan struct{})
 	go func() {
 		defer close(publisherDone)
 		steps.Publisher()
 	}()
-	timer := time.NewTimer(steps.PublisherWithin)
-	select {
-	case <-publisherDone:
-	case <-timer.C:
-	}
-	timer.Stop()
+	waitBounded(publisherDone, steps.PublisherWithin, "publisher", steps.OnTimeout)
 
-	steps.Cleanup()
+	cleanupDone := make(chan struct{})
+	go func() {
+		defer close(cleanupDone)
+		steps.Cleanup()
+	}()
+	waitBounded(cleanupDone, steps.CleanupWithin, "cleanup", steps.OnTimeout)
+
 	return firstErr
 }
 
-const httpShutdownTimeout = 5 * time.Second
+// waitBounded waits for done at most within, and then reports the step name to onTimeout.
+func waitBounded(done <-chan struct{}, within time.Duration, step string, onTimeout func(step string)) {
+	timer := time.NewTimer(within)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
+		if onTimeout != nil {
+			onTimeout(step)
+		}
+	}
+}
+
+// The limits sum to 29 seconds, so a stop ends before the 30 second task stop.
+const (
+	httpShutdownTimeout = 5 * time.Second
+	consumersStopBound  = 11 * time.Second
+	publisherStopBound  = 6 * time.Second
+	cleanupStopBound    = 7 * time.Second
+)
+
+// startSet returns the components that Start runs for the roles of cfg.
+func startSet(cfg *config.Config, deps *bootstrap.Dependencies) []platformbootstrap.Component {
+	components := make([]platformbootstrap.Component, 0)
+	if !cfg.Runs(config.DeployWorkers) {
+		return components
+	}
+	if deps.WorkerManager != nil {
+		manager := deps.WorkerManager
+		components = append(components, platformbootstrap.Component{
+			Name:  "timer-workers",
+			Start: platformbootstrap.NoErr(manager.StartAll),
+			Stop:  manager.Stop,
+		})
+	}
+	return append(components, deps.Components()...)
+}
+
+// Shutdown runs the stop steps.
+func (s *Server) Shutdown(ctx context.Context) error {
+	parallel, last := platformbootstrap.StopOrder(s.components)
+	steps := stopSteps{
+		HTTP:            s.httpServer.Shutdown,
+		Cancel:          func() {},
+		ConsumersWithin: consumersStopBound,
+		PublisherWithin: publisherStopBound,
+		Publisher: func() {
+			for _, c := range last {
+				c.Stop()
+			}
+		},
+		Cleanup:       s.deps.Cleanup,
+		CleanupWithin: cleanupStopBound,
+		OnTimeout: func(step string) {
+			s.logger.Warn(observability.WithFields(ctx, observability.Field{Key: "step", Value: step}), "stop step reached its limit")
+		},
+	}
+	if s.cancel != nil {
+		steps.Cancel = s.cancel
+	}
+	for _, c := range parallel {
+		steps.Consumers = append(steps.Consumers, c.Stop)
+	}
+
+	return stopInOrder(context.Background(), steps)
+}
 
 // Server encapsulates the HTTP server and its dependencies
 type Server struct {
@@ -125,8 +201,14 @@ func (s *Server) Setup() {
 	s.router = gin.New()
 	s.router.Use(s.middleware()...)
 
-	// Register routes
 	rootRouter := s.router.Group("/")
+	if !s.config.Runs(config.DeployAPI) {
+		rootRouter.GET("/health", func(c *gin.Context) {
+			c.JSON(http.StatusOK, gin.H{"message": "ok"})
+		})
+		s.router.NoRoute(notFound)
+		return
+	}
 	api := apisetup.New(
 		rootRouter,
 		s.deps.AdminHandler,
@@ -146,11 +228,13 @@ func (s *Server) Setup() {
 	api.RegisterRoutes()
 
 	// Handle 404 for unmatched routes
-	s.router.NoRoute(func(c *gin.Context) {
-		c.JSON(http.StatusNotFound, gin.H{
-			"error": "The requested resource was not found",
-			"code":  "NOT_FOUND",
-		})
+	s.router.NoRoute(notFound)
+}
+
+func notFound(c *gin.Context) {
+	c.JSON(http.StatusNotFound, gin.H{
+		"error": "The requested resource was not found",
+		"code":  "NOT_FOUND",
 	})
 }
 
@@ -166,15 +250,9 @@ func (s *Server) Start(ctx context.Context) error {
 	workCtx, cancel := context.WithCancel(ctx)
 	s.cancel = cancel
 
-	// Start background workers
-	if s.deps.WorkerManager != nil {
-		go s.deps.WorkerManager.StartAll(workCtx)
-		s.logger.Info(ctx, "Worker manager started")
-	}
-
 	// The components wait for the topics in their own goroutines, so the
 	// HTTP listener never waits for the broker.
-	s.components = s.deps.Components()
+	s.components = startSet(s.config, s.deps)
 	if err := platformbootstrap.StartAll(workCtx, s.logger, s.components); err != nil {
 		return err
 	}
@@ -206,33 +284,10 @@ func (s *Server) WaitForShutdown(ctx context.Context) error {
 	<-quit
 	s.logger.Info(ctx, "Shutting down server...")
 
-	parallel, last := platformbootstrap.StopOrder(s.components)
-	steps := stopSteps{
-		HTTP:            s.httpServer.Shutdown,
-		Cancel:          func() {},
-		PublisherWithin: publisherStopBound,
-		Publisher: func() {
-			for _, c := range last {
-				c.Stop()
-			}
-		},
-		Cleanup: s.deps.Cleanup,
-	}
-	if s.cancel != nil {
-		steps.Cancel = s.cancel
-	}
-	for _, c := range parallel {
-		steps.Consumers = append(steps.Consumers, c.Stop)
-	}
-
-	if err := stopInOrder(context.Background(), steps); err != nil {
+	if err := s.Shutdown(ctx); err != nil {
 		return err
 	}
 
 	s.logger.Info(ctx, "Server exited gracefully")
 	return nil
 }
-
-// publisherStopBound caps the wait for the outbox publisher. The publisher
-// component bounds itself too.
-const publisherStopBound = 6 * time.Second
