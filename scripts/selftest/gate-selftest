@@ -128,7 +128,10 @@ FAKE_AFFECTED = '''import json, os
 from types import SimpleNamespace
 
 
-def analyse(root, base=None):
+def analyse(root, base=None, changed_files=None):
+    if os.environ.get("AFFECTED_DELTA_LOG"):
+        with open(os.environ["AFFECTED_DELTA_LOG"], "w") as lf:
+            json.dump(changed_files, lf)
     with open(os.environ["AFFECTED_FIXTURE"]) as f:
         data = json.load(f)
     defaults = {"modules": ["services/core", "services/edge"], "affected_modules": [], "full_modules": [],
@@ -799,6 +802,78 @@ def main() -> int:
                       (st is not None) == want
                       and (want or "the affected store tests did not run: core" in err.getvalue()),
                       (st, err.getvalue()))
+
+            # Incremental --changed --integ uses delta since last green go stamp, and --no-incremental disables it.
+            git(repo, "checkout", "-q", "-B", "inc-test", "origin/main")
+            inc_listener = socket.socket()
+            inc_listener.bind(("127.0.0.1", 0))
+            inc_listener.listen()
+            set_stack(repo, inc_listener.getsockname()[1])
+            try:
+                (repo / "services" / "core" / "inc1.go").write_text("package core\nfunc Inc1() int { return 1 }\n")
+                (repo / "services" / "core" / "inc2.go").write_text("package core\nfunc Inc2() int { return 2 }\n")
+                delta_log = work / "delta.json"
+                inc_fixture = Path(env["AFFECTED_FIXTURE"])
+                inc_fixture.write_text(json.dumps({
+                    "affected_modules": ["services/core"],
+                    "affected_services": ["core"],
+                    "unit_pkgs": {"services/core": ["./a", "./b"]},
+                    "integ_pkgs": {"core": ["./tests/x", "./tests/y"]},
+                }))
+                shutil.rmtree(state, ignore_errors=True)
+                env_inc = {**env, "AFFECTED_DELTA_LOG": str(delta_log)}
+                rc, out, err = gate(repo, "--changed", "--integ", env=env_inc)
+                first_delta = json.loads(delta_log.read_text())
+                # Now edit only services/core/inc1.go and re-run --changed --integ.
+                (repo / "services" / "core" / "inc1.go").write_text("package core\nfunc Inc1() int { return 99 }\n")
+                inc_fixture.write_text(json.dumps({
+                    "affected_modules": ["services/core"],
+                    "affected_services": ["core"],
+                    "unit_pkgs": {"services/core": ["./a"]},
+                    "integ_pkgs": {"core": ["./tests/x"]},
+                }))
+                rc2, out2, err2 = gate(repo, "--changed", "--integ", env=env_inc)
+                second_delta = json.loads(delta_log.read_text())
+                fps_inc = ship_stamp.fingerprints_working_tree(str(repo))
+                st_inc = ship_stamp.read_stamp(str(repo), "go", fps_inc["go"])
+                check("incremental --changed --integ diffs only since last green go stamp and writes full go stamp",
+                      rc == 0 and first_delta is None and rc2 == 0 and second_delta == ["services/core/inc1.go"]
+                      and "incremental since last green go stamp (1 Go-scope file(s) changed)" in err2
+                      and st_inc is not None and st_inc["meta"].get("incremental") is True,
+                      (rc, first_delta, rc2, second_delta, st_inc, err2))
+                rc3, out3, err3 = gate(repo, "--changed", "--integ", "--no-incremental", env=env_inc)
+                third_delta = json.loads(delta_log.read_text())
+                check("--no-incremental ignores prior green go stamp and passes changed_files=None",
+                      rc3 == 0 and third_delta is None, (rc3, third_delta, err3))
+                rc4, out4, err4 = gate(repo, "--changed", "--integ", "--race", env=env_inc)
+                fourth_delta = json.loads(delta_log.read_text())
+                check("--race disables incremental mode and passes changed_files=None",
+                      rc4 == 0 and fourth_delta is None, (rc4, fourth_delta, err4))
+                err_drift = io.StringIO()
+                shutil.rmtree(state, ignore_errors=True)
+                with redirect_stderr(err_drift):
+                    gate_mod.record_stamps(
+                        none_config, ["backend"],
+                        SimpleNamespace(affected_modules=["services/core"], full_modules=[], affected_services=["core"],
+                                        unit_pkgs={"services/core": ["./a"]}, integ_pkgs={"core": ["./tests/x"]},
+                                        store_pkgs={}),
+                        argparse.Namespace(integ=True, full=False, base=None),
+                        [("backend:test", True, ""), ("integ:core", True, "")],
+                        frozenset(), pre_go_fp="stale-pre-run-fp",
+                    )
+                check("go stamp is withheld if Go-scope files changed during the gate run",
+                      ship_stamp.read_stamp(str(repo), "go", fps_inc["go"]) is None
+                      and "Go-scope files changed while the gate was running" in err_drift.getvalue(),
+                      err_drift.getvalue())
+                check("_rewrite_db_url preserves query string and replaces db name",
+                      gate_mod._rewrite_db_url("postgres://u:p@localhost:5443/base_db?sslmode=disable", "base_db", "base_db_gate_core")
+                      == "postgres://u:p@localhost:5443/base_db_gate_core?sslmode=disable")
+            finally:
+                inc_listener.close()
+                for p in (repo / "services" / "core" / "inc1.go", repo / "services" / "core" / "inc2.go"):
+                    if p.exists():
+                        p.unlink()
+                Path(env["AFFECTED_FIXTURE"]).write_text(json.dumps({}))
 
             # An unexpected error in the stamp code is a warning; the exit status stays the checks'.
             with open(repo / "scripts" / "lib" / "ship_stamp.py", "a") as fh:

@@ -245,6 +245,11 @@ def fingerprints_working_tree(root: str, base: str | None = None) -> dict[str, s
 
     Each file counts by the blob id `git hash-object` gives it, so clean filters (eol, autocrlf,
     LFS) apply exactly as they do when the file is committed."""
+    merge_base, entries = _working_tree_entries(root, base)
+    return _compute_scope_fingerprints(entries, merge_base)
+
+
+def _working_tree_entries(root: str, base: str | None = None) -> tuple[str, dict[str, tuple[str, str] | None]]:
     merge_base = _resolve_merge_base(root, "HEAD", base, allow_target_fallback=True)
     entries: dict[str, tuple[str, str] | None] = {}
     files: list[str] = []
@@ -260,7 +265,47 @@ def fingerprints_working_tree(root: str, base: str | None = None) -> dict[str, s
             entries[path] = None
     for path, blob in _hash_files(root, files).items():
         entries[path] = ("F", blob)
-    return _compute_scope_fingerprints(entries, merge_base)
+    return merge_base, entries
+
+
+def working_tree_go_state(root: str, base: str | None = None) -> tuple[str, dict[str, list[str] | None]]:
+    """(merge_base, {path: [kind, blob] | None}) for changed files in the 'go' scope."""
+    merge_base, entries = _working_tree_entries(root, base)
+    go_entries: dict[str, list[str] | None] = {
+        path: (None if val is None else [val[0], val[1]])
+        for path, val in entries.items()
+        if in_scope(path, "go")
+    }
+    return merge_base, go_entries
+
+
+GO_GREEN_KIND = "gogreen"
+
+
+def write_go_green_state(root: str, merge_base: str, entries: dict[str, list[str] | None]) -> str:
+    """Record the Go-scope file-blob snapshot at the last green gate --integ/--full run."""
+    return write_stamp(root, GO_GREEN_KIND, merge_base, {"merge_base": merge_base, "entries": entries})
+
+
+def read_go_green_state(root: str, merge_base: str) -> dict[str, list[str] | None] | None:
+    """Read the last green Go-scope file-blob snapshot for merge_base, or None."""
+    data = read_stamp(root, GO_GREEN_KIND, merge_base)
+    if data is None:
+        return None
+    entries = data["meta"].get("entries")
+    if data["meta"].get("merge_base") != merge_base or not isinstance(entries, dict):
+        return None
+    return entries
+
+
+def delta_since_go_green(root: str, base: str | None = None) -> tuple[str, list[str]] | None:
+    """(merge_base, changed Go-scope paths since last green go gate stamp), or None if no prior green stamp."""
+    merge_base, current = working_tree_go_state(root, base)
+    prev = read_go_green_state(root, merge_base)
+    if prev is None:
+        return None
+    delta = sorted(p for p in set(prev) | set(current) if prev.get(p) != current.get(p))
+    return merge_base, delta
 
 
 def fingerprints_commit(root: str, commit: str, base: str | None = None) -> dict[str, str | None]:

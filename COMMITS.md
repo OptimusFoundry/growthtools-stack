@@ -89,4 +89,4 @@ Run this once in each clone:
 It sets `core.hooksPath` to `.githooks`. These hooks then run:
 
 - `commit-msg` checks each commit message.
-- `pre-push` refuses a push when a synced harness file differs from `.harness/lock.json`.
+- `pre-push` refuses a push when a synced harness file differs from `.harness/lock.json`, or from the foundry-harness release that the lock names.

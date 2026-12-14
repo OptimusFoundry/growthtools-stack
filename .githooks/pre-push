@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
-# pre-push hook: refuse a push when a harness file differs from .harness/lock.json.
-# Offline and fast; products have no harness CI, so this is the only drift check.
+# pre-push hook: refuse a push when a harness file differs from .harness/lock.json, or from the
+# foundry-harness release that the lock names. Products have no harness CI, so this is the only
+# drift check. Without a network it checks the lock only, and warns.
 set -e
 root="$(git rev-parse --show-toplevel)"
 [[ -f "$root/.harness/lock.json" ]] || exit 0
-if ! python3 "$root/scripts/harness/harness-sync" --check >&2; then
-    echo "✗ Push refused: a synced harness file differs from .harness/lock.json." >&2
-    echo "  Move the change to foundry-harness or .harness/, then run scripts/harness/harness-sync." >&2
+if ! python3 "$root/scripts/harness/harness-sync" --check --remote >&2; then
+    echo "✗ Push refused: a synced harness file differs from its foundry-harness release." >&2
+    echo "  Move the change to foundry-harness or .harness/, then run scripts/harness/harness-sync --tag <release>." >&2
     exit 1
 fi

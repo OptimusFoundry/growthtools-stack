@@ -199,9 +199,11 @@ def start_lane(key: str, root: str, state: str) -> int:
         worst = max(worst, start_card(card_key, root, state, banner=False))
     cards = os.path.join(state, "cards")
     os.makedirs(cards, exist_ok=True)
-    card = {"key": key, "packages": lane["packages"], "package": lane["packages"][0] if lane["packages"] else "",
-            "files": lane.get("files") or [], "extra_files": [], "tests": lane.get("tests") or [],
-            "shape": "lane", "cards": lane["cards"], "red": stage == "red"}
+    lib_dir = os.path.join(os.path.dirname(os.path.realpath(__file__)), "lib")
+    if lib_dir not in sys.path:
+        sys.path.insert(0, lib_dir)
+    import card_scope
+    card = card_scope.lane_card_dict(key, lanes, lane_id, red=stage == "red")
     with open(os.path.join(cards, f"{key}.json"), "w", encoding="utf-8") as fh:
         json.dump(card, fh, indent=2)
         fh.write("\n")

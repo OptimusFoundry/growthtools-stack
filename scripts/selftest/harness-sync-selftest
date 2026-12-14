@@ -3,12 +3,14 @@
 
 Covers the four file classes (managed, rendered, merged, overlay), placeholder declarations and
 values, --init, --lint, the lock, the inputs hash, hand edits, overlay clashes, deletes, and the
-offline and source checks, and --tag. It runs the script as a command, as a product does. No network.
+offline and source checks, --tag, and --check --remote against a local bare repo. It runs the script
+as a command, as a product does. No network.
 """
 
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -151,6 +153,62 @@ def check_tag(tmp: Path):
     after = subprocess.run(["git", "-C", str(src), "rev-parse", "HEAD"], capture_output=True, text=True).stdout
     expect(after == head and (src / ".claude/agents/a.md").read_text() == "uncommitted\n",
            "--tag never changes the source checkout")
+
+
+def check_remote(tmp: Path):
+    """--check --remote compares with the release that the lock names, not with a local checkout."""
+    src, dst = fresh(tmp)
+    git(src, "init", "-q", "-b", "main")
+    git(src, "add", "-A")
+    git(src, "commit", "-q", "-m", "one")
+    git(src, "tag", "-a", "v1.0.0", "-m", "v1")
+    bare = tmp / "remote.git"
+    shutil.rmtree(bare, ignore_errors=True)
+    git(src, "clone", "-q", "--bare", str(src), str(bare))
+
+    def check(*args, remote=bare, **extra):
+        env = dict(os.environ, FOUNDRY_HARNESS=str(src), FOUNDRY_HARNESS_REMOTE=str(remote), **extra)
+        p = subprocess.run([sys.executable, str(SCRIPT), "--target", str(dst), "--check", "--remote", *args],
+                           capture_output=True, text=True, env=env)
+        return p.returncode, p.stdout + p.stderr
+
+    run(src, dst, "--tag", "v1.0.0")
+    write(src, {".claude/agents/a.md": "agent a, unreleased\n"})
+    rc, out = check()
+    expect(rc == 0 and "in sync with v1.0.0" in out, "--remote ignores a dirty local checkout", out)
+    rc, out = check(GIT_DIR=str(src / ".git"), GIT_WORK_TREE=str(src))
+    expect(rc == 0 and "in sync with v1.0.0" in out, "--remote works with the git variables of a hook", out)
+    git(src, "commit", "-q", "-am", "two")
+    git(src, "tag", "v2.0.0")
+    git(src, "push", "-q", str(bare), "v2.0.0")
+    rc, out = check()
+    expect(rc == 0, "a newer release does not fail --remote", out)
+
+    write(dst, {".claude/agents/a.md": "edited\n"})
+    rc, out = check()
+    expect(rc == 1 and "a.md: edited by hand" in out, "--remote still finds a hand edit", out)
+    rc, out = check(remote=tmp / "absent.git")
+    expect(rc == 1 and "a.md: edited by hand" in out, "an unreachable remote still checks the lock", out)
+
+    write(src, {".claude/agents/a.md": "agent a, never committed\n"})
+    run(src, dst, "--force")
+    lock = json.loads((dst / ".harness/lock.json").read_text())
+    rc, out = check()
+    expect(rc == 1 and lock["source_version"] in out and "not a release" in out,
+           "--remote refuses a sync from an unreleased checkout", out)
+    write(dst, {".harness/lock.json": {**lock, "source_version": "v1.0.0"}})
+    rc, out = check()
+    expect(rc == 1 and "a.md: differs from what sync would write" in out,
+           "--remote finds files that differ from the release although the lock matches", out)
+
+    run(src, dst, "--tag", "v1.0.0", "--force")
+    rc, out = check(remote=tmp / "absent.git")
+    expect(rc == 0 and "not checked against the remote" in out, "an unreachable remote warns and passes", out)
+    for args in (("--source", str(src)), ("--tag", "v1.0.0")):
+        rc, out = check(*args)
+        expect(rc == 2 and "--remote" in out, "--remote refuses %s" % args[0], out)
+    rc, out = run(src, dst, "--remote")
+    expect(rc == 2 and "--remote" in out, "--remote needs --check", out)
 
 
 def check_agy(tmp: Path):
@@ -604,6 +662,7 @@ def main() -> int:
         check_agy_limit(tmp)
         check_hook_gaps(tmp)
         check_tag(tmp)
+        check_remote(tmp)
 
     print("\n%d failure(s)" % len(FAILS))
     return 1 if FAILS else 0

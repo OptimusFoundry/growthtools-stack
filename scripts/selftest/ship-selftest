@@ -134,8 +134,26 @@ WORKFLOW_TAGS = """on:
 jobs: {}
 """
 
-# history actions per ticket; a key not listed answers 404.
-AIJIRA = {"ABC-1": ["create", "claim", "move"], "ABC-2": ["create", "claim"], "ABC-3": ["create", "edit"]}
+# history actions per ticket (or dict with kind/status/blocked_by/history); a key not listed answers 404.
+AIJIRA = {
+    "ABC-1": ["create", "claim", "move"],
+    "ABC-2": ["create", "claim"],
+    "ABC-3": ["create", "edit"],
+    "ABC-100": {"kind": "epic", "status": "in_progress", "history": [{"action": "create"}]},
+    "ABC-10": {"kind": "task", "status": "in_review", "history": [{"action": "create"}, {"action": "claim"}]},
+    "ABC-11": {
+        "kind": "task", "status": "ready", "history": [{"action": "create"}],
+        "blocked_by": [{"key": "ABC-10", "status": "in_review"}],
+    },
+    "ABC-12": {
+        "kind": "task", "status": "ready", "history": [{"action": "create"}],
+        "blocked_by": [{"key": "ABC-99", "status": "in_review"}],
+    },
+    "ABC-13": {
+        "kind": "task", "status": "ready", "history": [{"action": "create"}],
+        "blocked_by": [{"key": "ABC-2", "status": "in_progress"}],
+    },
+}
 
 
 class Aijira(BaseHTTPRequestHandler):
@@ -145,7 +163,12 @@ class Aijira(BaseHTTPRequestHandler):
             self.send_response(404)
             self.end_headers()
             return
-        body = json.dumps({"item": {"key": key, "history": [{"action": a} for a in AIJIRA[key]]}}).encode()
+        entry = AIJIRA[key]
+        if isinstance(entry, dict):
+            item = {"key": key, **entry}
+        else:
+            item = {"key": key, "history": [{"action": a} for a in entry]}
+        body = json.dumps({"item": item}).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.end_headers()
@@ -510,6 +533,32 @@ class ShipTest(unittest.TestCase):
         code, _, err = self.ship()
         self.assertEqual(code, 1)
         self.assertIn("ABC-9 does not exist", err)
+        self.assertFalse(self.merged())
+
+    def test_epic_key_in_title_is_skipped_by_unclaimed(self):
+        self.write_pr("OPEN", title="feat(ABC-100): ship epic", commits=("Ticket: ABC-1",))
+        code, out, err = self.ship()
+        self.assertEqual(code, 0, out + err)
+        self.assertTrue(self.merged())
+
+    def test_unclaimed_dependent_card_with_same_pr_in_review_prereq_is_allowed(self):
+        self.write_pr("OPEN", title="feat(ABC-10): chain", commits=("Ticket: ABC-10\nTicket: ABC-11",))
+        code, out, err = self.ship()
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("ABC-11 is unclaimed because same-PR prerequisite(s) ABC-10 are in_review", err)
+        self.assertTrue(self.merged())
+
+    def test_unclaimed_dependent_card_with_out_of_pr_or_in_progress_prereq_is_refused(self):
+        self.write_pr("OPEN", title="feat(ABC-10): external dep", commits=("Ticket: ABC-10\nTicket: ABC-12",))
+        code, _, err = self.ship()
+        self.assertEqual(code, 1)
+        self.assertIn("ABC-12 was never claimed", err)
+        self.assertFalse(self.merged())
+
+        self.write_pr("OPEN", title="feat(ABC-2): in progress dep", commits=("Ticket: ABC-2\nTicket: ABC-13",))
+        code, _, err = self.ship()
+        self.assertEqual(code, 1)
+        self.assertIn("ABC-13 was never claimed", err)
         self.assertFalse(self.merged())
 
 

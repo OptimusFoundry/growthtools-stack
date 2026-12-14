@@ -709,6 +709,61 @@ class TestCheckBackend(Fixture):
         self.assertEqual(code, 2)
         self.assertIn("--red needs --tests", err)
 
+    def test_any_red_passes_with_existing_passing_and_new_failing_test(self):
+        state = tempfile.mkdtemp(prefix="check-anyred-")
+        self.addCleanup(shutil.rmtree, state, True)
+        env = {"HARNESS_STATE_DIR": state}
+        pkg = "services/core/internal/broken/processor"
+        code, out, _ = self.check("--red", "--any-red", "--tests", "TestBroken,TestFine", pkg, env=env)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out.splitlines()[0], "RED  services/core/internal/broken/processor  [red(1/2)]")
+        sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "lib"))
+        import check_stamp
+        os.environ["HARNESS_STATE_DIR"] = state
+        self.addCleanup(os.environ.pop, "HARNESS_STATE_DIR", None)
+        self.assertTrue(check_stamp.has_red_stamp(self.root, pkg, ["TestBroken", "TestFine"], any_red=True))
+        self.assertFalse(check_stamp.has_red_stamp(self.root, pkg, ["TestBroken", "TestFine"], any_red=False))
+        # Fails when every named test passes.
+        code, out, _ = self.check("--red", "--any-red", "--tests", "TestFine", pkg, env=env)
+        self.assertEqual(code, 1, out)
+        self.assertIn("no named test failed; --red --any-red needs at least one failing test", out)
+        # Fails when a named test does not run.
+        code, out, _ = self.check("--red", "--any-red", "--tests", "TestBroken,TestNope", pkg, env=env)
+        self.assertEqual(code, 1, out)
+        self.assertIn("named test did not run: TestNope", out)
+        # Multi-package: one pkg passes, another pkg fails -> passes overall.
+        pkgs = ["services/core/internal/good/processor", "services/core/internal/broken/processor"]
+        code, out, _ = self.check("--red", "--any-red", "--tests", "TestAdd,TestBroken", *pkgs, env=env)
+        self.assertEqual(code, 0, out)
+        # Multi-package: both pass -> fails overall.
+        pkgs_ok = ["services/core/internal/good/processor", "services/core/internal/other/processor"]
+        code, out, _ = self.check("--red", "--any-red", "--tests", "TestAdd,TestOther", *pkgs_ok, env=env)
+        self.assertEqual(code, 1, out)
+        self.assertIn("no named test failed; --red --any-red needs at least one failing test", out)
+        # Per-card --any-red-tests: strict test (TestAdd) must still fail even when edit-existing group fails.
+        code, out, _ = self.check(
+            "--red", "--any-red-tests", "TestBroken,TestFine",
+            "--tests", "TestBroken,TestFine,TestAdd", *pkgs, env=env,
+        )
+        self.assertEqual(code, 1, out)
+        self.assertIn("named test passed; a red test must fail: TestAdd", out)
+        # Per-card --any-red-tests: passes when group has >=1 failure and no strict test passed.
+        code, out, _ = self.check(
+            "--red", "--any-red-tests", "TestBroken,TestFine",
+            "--tests", "TestBroken,TestFine", pkg, env=env,
+        )
+        self.assertEqual(code, 0, out)
+        self.assertTrue(check_stamp.has_red_stamp(
+            self.root, pkg, ["TestBroken", "TestFine"], any_red_groups=[["TestBroken", "TestFine"]]
+        ))
+        # Per-card --any-red-tests: fails when group has 0 failures.
+        code, out, _ = self.check(
+            "--red", "--any-red-tests", "TestFine",
+            "--tests", "TestBroken,TestFine", pkg, env=env,
+        )
+        self.assertEqual(code, 1, out)
+        self.assertIn("no named test failed for edit-existing card: TestFine", out)
+
     def test_multi_package_card_checks_each_name_where_it_is_declared(self):
         state = tempfile.mkdtemp(prefix="check-state-")
         self.addCleanup(shutil.rmtree, state, True)

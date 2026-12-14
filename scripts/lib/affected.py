@@ -367,10 +367,16 @@ def holds_go(where: str) -> bool:
         return False
 
 
-def analyse(root: str, base: str | None = None) -> Result:
+def analyse(root: str, base: str | None = None, changed_files: list[str] | None = None) -> Result:
     modules = find_modules(root)
     svcs = service_names(modules)
-    sha, files = changed(root, base)
+    if changed_files is not None:
+        ref = base or "origin/main"
+        merge_base = gitutil.git_lines(root, "merge-base", "HEAD", ref)
+        sha = merge_base[0] if merge_base else ("HEAD" if base is None else ref)
+        files: list[str] | None = sorted(set(changed_files))
+    else:
+        sha, files = changed(root, base)
     notes: list[str] = []
     full: set[str] = set()
     if files is None:

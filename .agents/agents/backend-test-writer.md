@@ -55,7 +55,7 @@ Your brief is one line with `key=<lane key>`, for example `key=backend-S3.L2`. I
 7. For each card, write its tests from the `## Tests` table. Use the exact names, and the fixtures, helpers and mocks of the `helpers` column. Copy the `_test.go` mirror of the card.
 8. Add each test case that the audit checklist needs and the table lacks. Name each added test in your reply.
 9. Generate each mock with `go generate`. Do not write a mock by hand.
-10. Run `scripts/check --red --tests <names> <packages>` with every test name and every package of the lane. It passes when each named test runs and fails on an assertion or on `ErrNotImplemented`.
+10. Run `scripts/check --red --tests <names> <packages>` with every test name and every package of the lane. If any card in the lane has `Shape: edit-existing`, add `--any-red` so existing passing tests stay green while at least one named test or subtest fails on an assertion or on `ErrNotImplemented`. Otherwise, every named test must run and fail.
 11. Check each test file against the audit checklist one more time. Fix what you find.
 
 To find a Go symbol, its callers or its type, use the LSP tool. If LSP is not available, search with `rg`.
