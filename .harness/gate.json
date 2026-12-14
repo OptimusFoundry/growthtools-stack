@@ -8,6 +8,7 @@
         "database/",
         "go.work",
         "go.work.sum",
+        ".dockerignore",
         "docker-compose.yml"
       ],
       "steps": [
