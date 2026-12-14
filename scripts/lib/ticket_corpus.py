@@ -706,6 +706,7 @@ def render_rules_block(found, unknown, namespaces):
 SHAPES = (
     "contract", "migration", "store", "processor", "handler", "worker", "client", "wiring",
     "edit-existing", "integration-tests", "page", "component", "hook", "e2e", "fe-wiring",
+    "ios-model", "ios-store", "ios-networking", "ios-design-system", "ios-screen", "ios-uitest", "ios-wiring",
 )
 HEADING_RE = re.compile(r"^(#{1,6})\s+(.*?)\s*$")
 SHAPE_RE = re.compile(r"^\*\*Shape:\*\*\s*`?([^`\s]+)`?\s*$")
@@ -714,7 +715,7 @@ RULES_LINE_RE = re.compile(r"^\*{0,2}Rules:\*{0,2}\s*(.+?)\s*$")
 SIBLING_PREFIX = "~/Workspaces/"
 # Routing targets whose tickets are cards. The worker names are listed so a plan written before the
 # builders exist still gets checked.
-BUILDER_AGENTS = {"backend-builder", "frontend-builder"}
+BUILDER_AGENTS = {"backend-builder", "frontend-builder", "ios-builder"}
 OLD_WORKER_AGENTS = {
     "backend-api-endpoint", "backend-code-editor", "backend-kafka-integration", "backend-migration-gen",
     "backend-store-crud", "backend-unit-test-writer", "frontend-code-editor", "frontend-e2e-test-writer",
@@ -938,8 +939,11 @@ def is_builder_agent(agent):
 
 
 def agent_layer(agent):
-    """`backend` or `frontend` from a routing target's name."""
-    return "frontend" if str(agent).startswith("frontend-") else "backend"
+    """`backend`, `frontend` or `ios` from a routing target's name."""
+    for layer in ("frontend", "ios"):
+        if str(agent).startswith(layer + "-"):
+            return layer
+    return "backend"
 
 
 # --- mirror code -------------------------------------------------------------------------------

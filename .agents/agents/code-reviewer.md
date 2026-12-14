@@ -52,7 +52,7 @@ The task names the branch or the files. If the task holds `mode=`, follow `.clau
 3. Read the docs of each touched layer:
    - Backend: the root `AGENTS.md` and each touched `services/<svc>/AGENTS.md`.
    - Frontend: `webapp/AGENTS.md` and the docs it links.
-   - iOS: `.claude/rules/ios-workflow.md`, then `ios/docs/engineering/00-overview.md` and the doc for each changed layer.
+   - iOS: `ios/docs/engineering/00-overview.md` and the doc for each changed layer.
 4. Pick one similar existing file in each layer as a baseline.
 5. Dispatch one reviewer for each touched layer, in parallel, at most 3 at once:
    - `backend-code-reviewer` for `services/*/`, `platform/` and `contracts/`.

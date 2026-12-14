@@ -28,7 +28,7 @@ import shlex
 import subprocess
 import sys
 
-SCRIPTS = ("card-start", "check", "pattern-lint", "next-migration", "plan-section", "port-copy")
+SCRIPTS = ("card-start", "check", "pattern-lint", "next-migration", "plan-section", "port-copy", "swift-lsp-query")
 # A builder reads the review ledger of its lane and marks a row fixed or disputed. Only an auditor settles a row.
 LEDGER_COMMANDS = ("list", "status", "fixed", "dispute")
 GIT_READ = ("status", "diff", "log", "show")

@@ -123,13 +123,13 @@ Start the section with the heading `## <ID> — <title>`. Use the ID, title, Dep
 | Block | Required on |
 |---|---|
 | Goal | every card |
-| Package | every card |
+| Package | every card, except an iOS card |
 | Files | every card |
 | Extra files | no card |
 | Mirrors | every card |
 | Contract | a card that uses the shared contract |
 | Behavior | every card, except a `migration` or `contract` card with nothing to decide |
-| Key tests | every backend card, except `migration` and `contract` |
+| Key tests | every backend card, except `migration` and `contract`, and each iOS card that adds a model, a store command, a request, a design-system entry, a screen or a UI test |
 | Acceptance | every card |
 | Out of scope | no card |
 | Hints | no card |
@@ -185,7 +185,7 @@ Handlers and processors (B3).
 
 ### Shape
 
-The `**Shape:**` line holds one of `contract`, `migration`, `store`, `processor`, `handler`, `worker`, `client`, `wiring`, `edit-existing`, `integration-tests`, `page`, `component`, `hook`, `e2e` or `fe-wiring`. `scripts/plan-lint` rejects any other value.
+The `**Shape:**` line holds one of `contract`, `migration`, `store`, `processor`, `handler`, `worker`, `client`, `wiring`, `edit-existing`, `integration-tests`, `page`, `component`, `hook`, `e2e`, `fe-wiring`, `ios-model`, `ios-store`, `ios-networking`, `ios-design-system`, `ios-screen`, `ios-uitest` or `ios-wiring`. `scripts/plan-lint` rejects any other value.
 
 Use Shape `contract` for an additive part that other cards of the slice need first. Examples are a shared type and Mock Service Worker (MSW) stubs. The supervisor builds these cards first. It runs `scripts/contract-probe` and commits them. Then the other cards of the slice start. A `contract` card needs no Key tests table.
 
@@ -195,6 +195,7 @@ Package lists repository-root directories, one on each line:
 
 - A backend card lists 1 to 4 directories under `services/`, `platform/`, `contracts/` or `database/migrations`.
 - A frontend card lists exactly one feature folder under `webapp/src/`.
+- An iOS card has no Package block. Its Files are its whole write scope, so list each file, the test files included.
 
 `scripts/plan-lint` rejects a file path, a duplicate, a value with a space or a comma, and a directory outside these roots. `plan-assemble` sends the list in the `packages` field.
 
@@ -238,11 +239,12 @@ Key tests is a Markdown table with the columns `name | setup | helpers | call | 
 - The table is required for every backend Shape except `migration` and `contract`. `scripts/plan-lint` rejects a missing table, an empty table and a name that is not a Go test name.
 - The `helpers` column names the exact fixtures, test-kit helpers and mocks, such as `SetupTestStore`, `Fixtures.Account` and `mocks.NewMockWebhookStore`. `scripts/plan-lint` warns when it names none.
 - Confirm each name with the Language Server Protocol (LSP) tool. If LSP is not available, confirm it with `grep`.
+- An iOS name is `Suite/test`, such as `TripStoreTests/completeStopRestoresOnFailure`. The suite is in a test file that the Files block lists. Do not list a snapshot image, because it belongs to the card of its test file.
 - Frontend tables are optional and hold E2E names, because Playwright is a manual step.
 
 ### Behavior
 
-Behavior holds one or two lines for each function, with its signature and its error cases. For a frontend page, it holds the selector contract. The builders write their tests first from these lines. Do not write "appropriate", "as needed", "etc.", "if necessary" or "handle errors". `scripts/plan-lint` warns on each, because the card must state the exact choice.
+Behavior holds one or two lines for each function, with its signature and its error cases. For a frontend page, it holds the selector contract. For an iOS screen, it holds the mockup path, the chrome intent, the states and the accessibility identifiers. The builders write their tests first from these lines. Do not write "appropriate", "as needed", "etc.", "if necessary" or "handle errors". `scripts/plan-lint` warns on each, because the card must state the exact choice.
 
 ### Acceptance
 
@@ -303,6 +305,8 @@ Put each test at one of these levels. `services/core/docs/TESTING.md` describes 
 | Store | `services/core/internal/infra/store/*_test.go` | `SetupTestStore` and `Fixtures` |
 | Integration | `services/core/tests/<domain>/{api,events,behaviour}_*_test.go` | `testenv` with the `tests/fixtures` builders |
 | Webapp E2E | `webapp/e2e` | Mock Service Worker (MSW) |
+| iOS logic and snapshots | `ios/<App>Tests` | Swift Testing, `SampleData`, `assertDesignSnapshot` |
+| iOS UI | `ios/<App>UITests` | XCUITest with `MockScenario` |
 
 Add no other test location, test package, harness, fake framework or CI step. A second harness drifts from the house harness. Register each new fake of an upstream service in `testenv.Start`. A ticket that needs workers in an integration test adds an opt-in start to `testenv`.
 

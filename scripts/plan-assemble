@@ -249,7 +249,8 @@ def extract_structured_card_fields(body: str, slice_name: str, contract_version:
         if val and val not in extra_files:
             extra_files.append(val)
     for fp in all_files:
-        if packages and not any(fp == pkg or fp.startswith(pkg + "/") for pkg in packages):
+        # An iOS card has no packages: every file is a listed file.
+        if (packages or fp.startswith("ios/")) and not any(fp == pkg or fp.startswith(pkg + "/") for pkg in packages):
             if fp not in extra_files:
                 extra_files.append(fp)
 

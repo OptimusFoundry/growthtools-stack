@@ -1,0 +1,222 @@
+#!/usr/bin/env python3
+"""Build and test the iOS app of the product. ios-supervisor and scripts/contract-probe run it.
+
+    scripts/ios env                          print the app settings, one NAME=value for each line
+    scripts/ios typecheck                    typecheck every file of the app target
+    scripts/ios red --name NAME              prove that the logic tests of the open lanes fail
+    scripts/ios snapshots [--rerecord SUITE] record the missing baselines of the changed snapshot suites
+    scripts/ios test [SUITE ...] [--ui]      build, then run the unit test target or the named suites
+
+The settings come from .harness/config.json (scripts/lib/ios.py). A lane never runs this script: a
+lane uses scripts/check, which needs no build. `red`, `snapshots` and `test` build the whole app one
+time under a machine-wide lock, so run them when no lane has a half-written file.
+
+`red` reads the state of scripts/lanes. It takes each lane in the stage `red_done` and the tests of
+its cards that are in the unit test target and not in a snapshot suite. Each one must run and fail.
+It prints `RED LANE` or `NOT RED LANE` with the reason. For a lane that is not red, run
+`scripts/lanes red-failed --name NAME LANE TEXT`. When every lane is red, run `scripts/lanes red-ok`.
+
+`snapshots` runs the snapshot suites of the test files that this branch changed. The snapshot library
+writes a missing baseline and fails that test, so the script runs those suites a second time, and
+that run must pass. `--rerecord SUITE` first deletes the baselines of one suite, for a card that
+changes a look on purpose. The script prints each new or changed image.
+
+Exit 0 passed; 1 a test or the build failed, or a lane is not red; 2 usage, no iOS app, or Xcode did
+not run. Stdlib only.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "scripts", "lib"))
+import gitutil  # noqa: E402
+import ios  # noqa: E402
+
+MAX_LINES = 60
+
+
+def show(lines: list[str]) -> None:
+    for line in lines[:MAX_LINES]:
+        print("    " + line)
+    if len(lines) > MAX_LINES:
+        print(f"    ... {len(lines) - MAX_LINES} more line(s)")
+
+
+def build(app: ios.App, lanes=()) -> bool:
+    """Build one time. On a failure, name each lane that owns a file with an error."""
+    print("ios: building the app and its tests ...", file=sys.stderr)
+    passed, errors = ios.build_for_testing(app)
+    if not passed:
+        print("FAIL build")
+        show(errors)
+        for key, files in lanes:
+            mine = [e for e in errors if e.split(":", 1)[0] in files]
+            if mine:
+                print(f"NOT RED {key}")
+                show([f"does not build: {e}" for e in mine])
+    return passed
+
+
+def report(result: ios.TestRun, what: str) -> int:
+    if result.problem:
+        print(f"FAIL {what}")
+        show(result.problem.splitlines())
+        return 1
+    for name, why in sorted(result.failed.items()):
+        print(f"FAIL {name}")
+        show(why)
+    print(f"ios: {what}: {len(result.passed)} passed, {len(result.failed)} failed, {len(result.skipped)} skipped")
+    return 1 if result.failed else 0
+
+
+def test_sources(app: ios.App, target: str) -> dict[str, str]:
+    return {f: ios.read(app, f) for f in ios.swift_files(app.root, app.folder(target))}
+
+
+def cmd_env(app: ios.App, _args) -> int:
+    for name, value in (("project", app.project), ("scheme", app.scheme), ("sources", app.sources),
+                        ("tests", app.folder(app.unit)), ("uitests", app.folder(app.ui)),
+                        ("destination", app.destination), ("developer_dir", ios.developer_dir(app))):
+        print(f"{name}={value}")
+    return 0
+
+
+def cmd_typecheck(app: ios.App, _args) -> int:
+    errors = [e for lines in ios.typecheck(app, None).errors.values() for e in lines]
+    if errors:
+        print("\n".join(errors))
+        return 1
+    print(f"ios: typecheck passed ({len(ios.swift_files(app.root, app.sources))} files)")
+    return 0
+
+
+def lane_state(name: str) -> dict:
+    folder = os.environ.get("HARNESS_STATE_DIR") or os.path.join(ROOT, ".claude", "state")
+    with open(os.path.join(folder, "lanes", f"{name}.json"), encoding="utf-8") as fh:
+        return json.load(fh)
+
+
+def cmd_red(app: ios.App, args) -> int:
+    try:
+        state = lane_state(args.name)
+    except (OSError, ValueError) as exc:
+        print(f"ios: cannot read the lanes of {args.name}: {exc}", file=sys.stderr)
+        return 2
+    logic, snapshots = set(), set()
+    for rel, text in test_sources(app, app.unit).items():
+        (snapshots if ios.is_snapshot(rel, text) else logic).update(ios.declared_tests(text))
+    ui = {t for text in test_sources(app, app.ui).values() for t in ios.declared_tests(text)}
+    lanes = [(i, state["lanes"][i]) for i in state["lane_order"] if state["lanes"][i]["stage"] == "red_done"]
+    wanted = {i: [t for t in lane["tests"] if t not in snapshots and t not in ui] for i, lane in lanes}
+    names = {t for tests in wanted.values() for t in tests}
+    if not names:
+        print("ios: no lane has a logic test, so there is nothing to prove red")
+        return 0
+    owners = [(f"{state['name']}.{i}", lane["files"]) for i, lane in lanes]
+    with ios.simulator_lock("ios"):
+        if not build(app, owners):
+            return 1
+        result = ios.run_tests(app, sorted({f"{app.unit}/{t.split('/')[0]}" for t in names}))
+    if result.problem:
+        return report(result, "red")
+    worst = 0
+    for lane_id, tests in wanted.items():
+        key = f"{state['name']}.{lane_id}"
+        bad = [f"{t} passed; a red test must fail" for t in tests if t in result.passed]
+        bad += [f"{t} was skipped; a red test must fail" for t in tests if t in result.skipped]
+        bad += [f"{t} did not run" + ("" if t in logic else "; no test file declares it")
+                for t in tests if t not in result.ran and t not in result.skipped]
+        if bad:
+            worst = 1
+            print(f"NOT RED {key}")
+            show(bad)
+        elif tests:
+            print(f"RED {key} ({len(tests)} tests)")
+    return worst
+
+
+def baselines(app: ios.App) -> set[str]:
+    """New or changed snapshot images, repo-relative."""
+    folder = app.folder(app.unit)
+    lines = (gitutil.git_lines(ROOT, "diff", "--name-only", "--diff-filter=d", "HEAD", "--", folder) or []) + \
+        (gitutil.git_lines(ROOT, "ls-files", "--others", "--exclude-standard", "--", folder) or [])
+    return {l for l in lines if "/__Snapshots__/" in l}
+
+
+def cmd_snapshots(app: ios.App, args) -> int:
+    files = {rel: text for rel, text in test_sources(app, app.unit).items() if ios.is_snapshot(rel, text)}
+    for suite in args.rerecord:
+        home = next((rel for rel, text in files.items() if suite in ios.suites(text)), None)
+        if home is None:
+            print(f"ios: no snapshot test file declares the suite {suite}", file=sys.stderr)
+            return 2
+        stem = os.path.splitext(os.path.basename(home))[0]
+        folder = os.path.join(ROOT, os.path.dirname(home), "__Snapshots__", stem)
+        if os.path.isdir(folder):
+            shutil.rmtree(folder)
+    changed = gitutil.changed_files(ROOT, include_deleted=False, base=args.base)
+    if changed is None:
+        print("ios: git could not list the changed files", file=sys.stderr)
+        return 2
+    chosen = sorted({s for rel, text in files.items() for s in ios.suites(text) if rel in changed or s in args.rerecord})
+    if not chosen:
+        print("ios: this branch changes no snapshot suite")
+        return 0
+    only = [f"{app.unit}/{s}" for s in chosen]
+    with ios.simulator_lock("ios"):
+        if not build(app):
+            return 1
+        before = baselines(app)
+        result = ios.run_tests(app, only)
+        if baselines(app) != before and not result.problem:
+            result = ios.run_tests(app, only)
+    code = report(result, "snapshots")
+    for image in sorted(baselines(app)):
+        print(f"image {image}")
+    return code
+
+
+def cmd_test(app: ios.App, args) -> int:
+    target = app.ui if args.ui else app.unit
+    with ios.simulator_lock("ios"):
+        if not build(app):
+            return 1
+        return report(ios.run_tests(app, [f"{target}/{s}" for s in args.suites] or [target]), target)
+
+
+def main(argv: list[str]) -> int:
+    ap = argparse.ArgumentParser(prog="scripts/ios", description="Build and test the iOS app.")
+    sub = ap.add_subparsers(dest="command", required=True)
+    sub.add_parser("env").set_defaults(run=cmd_env)
+    sub.add_parser("typecheck").set_defaults(run=cmd_typecheck)
+    red = sub.add_parser("red")
+    red.add_argument("--name", required=True)
+    red.set_defaults(run=cmd_red)
+    snap = sub.add_parser("snapshots")
+    snap.add_argument("--rerecord", action="append", default=[], metavar="SUITE")
+    snap.add_argument("--base")
+    snap.set_defaults(run=cmd_snapshots)
+    test = sub.add_parser("test")
+    test.add_argument("suites", nargs="*")
+    test.add_argument("--ui", action="store_true")
+    test.set_defaults(run=cmd_test)
+    args = ap.parse_args(argv)
+    try:
+        app = ios.load(ROOT)
+        if app is None:
+            print("ios: .harness/config.json declares no iOS app (vars.ios_project, vars.ios_scheme)", file=sys.stderr)
+            return 2
+        return args.run(app, args)
+    except (ios.LayoutError, ios.ToolError) as exc:
+        print(f"ios: {exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

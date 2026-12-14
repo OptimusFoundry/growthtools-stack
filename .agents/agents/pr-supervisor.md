@@ -52,7 +52,7 @@ You run one level below the main session. Your deepest child is a `review-checke
    - `code-reviewer`: patterns, correctness and security. It sends each layer to its own reviewer.
    - `test-auditor`: test quality and coverage of the changed test files, in all three layers.
    - `consistency-auditor`: house-rule violations in the diff, in all three layers.
-   - `frontend-a11y-auditor`: accessibility, only if webapp pages or components changed. iOS accessibility is already gated for each flow by `ios-test-coverage-check`.
+   - `frontend-a11y-auditor`: accessibility, only if webapp pages or components changed. The iOS lane audit already requires an accessibility audit for each flow.
    - `security-auditor`: the Open Worldwide Application Security Project (OWASP) review and the iOS checks, for any layer.
 3. Skip a checker whose layer the diff does not touch.
 4. Give each checker the goal (audit these files for the gate), its list of changed files, the base branch and the boundary (report only, change no file). Ask for the verdict first, then `file:line`, severity and fix for each finding. The checker is done when every listed file is covered.

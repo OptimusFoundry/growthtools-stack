@@ -782,6 +782,22 @@ class StampGateTests(unittest.TestCase):
         self.assertNotIn("scripts/gate --changed --integ", err)
         self.assertNotIn("scripts/review-stamp", err)
 
+    def test_ios_pr_needs_the_ios_stamp(self):
+        head = self.commit_and_push({"ios/Demo/Trip.swift": "struct Trip { let id: String }\n"})
+        fps = ship_stamp.fingerprints_commit(self.repo, head)
+        ship_stamp.write_stamp(self.repo, "qa", fps["product"],
+                               {"reviewers": ["code-reviewer", "test-auditor"], "verdict": "APPROVE"})
+        self.write_pr(head=head, files=("ios/Demo/Trip.swift",))
+        code, out, err = self.run_ship()
+        self.assertEqual(code, 1, out + err)
+        self.assertFalse(self.merged())
+        self.assertIn("scripts/gate ios", err)
+        self.assertNotIn("scripts/gate frontend", err)
+        ship_stamp.write_stamp(self.repo, "ios", fps["ios"], {"scopes": ["ios"]})
+        code, out, err = self.run_ship()
+        self.assertEqual(code, 0, out + err)
+        self.assertTrue(self.merged())
+
     def test_go_and_frontend_pr_stamped_in_linked_worktree_merges_from_main_checkout(self):
         git(self.repo, "checkout", "-q", "main")
         wt = os.path.join(self.tmp, "linked-wt")

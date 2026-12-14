@@ -127,6 +127,14 @@ class SliceCommitTest(RepoCase):
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertEqual(self.committed(), {"services/core/d.go", "..notes"})
 
+    def test_the_ios_layer_commits_only_ios_files(self):
+        self.write("ios/Demo/Trip.swift", "struct Trip {}\n")
+        self.write("webapp/src/a.ts", "export {};\n")
+        p = self.run_sc("--no-cards", "--layer", "ios", "-m", "feat(ABC-1): trip")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(self.committed(), {"ios/Demo/Trip.swift"})
+        self.assertIn("webapp/", git(self.repo, "status", "--porcelain"))
+
     def test_needs_a_message(self):
         self.assertEqual(self.run_sc("--no-cards", "--layer", "backend").returncode, 2)
 

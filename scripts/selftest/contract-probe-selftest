@@ -33,7 +33,7 @@ def make_repo(tmp: Path) -> tuple[Path, dict, Path]:
     repo = tmp / "repo"
     (repo / "scripts" / "lib").mkdir(parents=True)
     shutil.copy(PROBE, repo / "scripts" / "contract-probe")
-    for name in ("affected.py", "gitutil.py", "services.py"):
+    for name in ("affected.py", "gitutil.py", "services.py", "ios.py"):
         shutil.copy(LIB / name, repo / "scripts" / "lib" / name)
     for mod in ("services/core", "services/edge", "contracts"):
         (repo / mod).mkdir(parents=True)

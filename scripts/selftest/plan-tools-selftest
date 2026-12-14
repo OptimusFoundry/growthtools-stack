@@ -220,6 +220,7 @@ def main() -> int:
         card_units(repo, check)
         plan_section_cases(repo, check)
         card_start_cases(repo, check)
+        ios_cards(repo, check)
         next_migration_cases(repo, check)
         migration_agreement_cases(repo, check)
 
@@ -587,6 +588,45 @@ def card_items(**bodies):
     items["ACM-4"]["body"] = bodies.get("be", CARD_BE)
     items["ACM-5"]["body"] = bodies.get("fe", CARD_FE)
     return items
+
+
+CARD_IOS = (
+    "**Shape:** {shape}\n\n## Goal\ng\n## Files\n- `ios/Demo/{name}.swift` (new)\n- `ios/DemoTests/{name}Tests.swift` (new)\n"
+    "## Mirrors\nnew — no such type exists\n## Behavior\n1. b\n"
+    "## Key tests\n| name | setup | helpers | call | expect |\n|---|---|---|---|---|\n| {name}Tests/opens | a | SampleData.library() | b | c |\n"
+    "## Acceptance\n| AC | outcome | proven by |\n|---|---|---|\n| {ac} | It opens | {name}Tests/opens |\n")
+
+
+def ios_cards(repo, check) -> None:
+    stub = Stub()
+    (repo / ".claude" / "agents" / "routing.yml").write_text(ROUTING.format(db="ios-builder", fe="ios-builder"))
+    try:
+        env = stub_env(stub.url)
+        plan = repo / "docs" / "plans" / "v2.md"
+        plan.write_text(V2_PLAN)
+        items = copy.deepcopy(V2_ITEMS)
+        items["ACM-4"]["body"] = CARD_IOS.format(shape="ios-model", name="Trip", ac="AC1")
+        items["ACM-5"]["body"] = CARD_IOS.format(shape="ios-screen", name="TripView", ac="AC2")
+        serve_items(stub, items)
+        lint = ["scripts/plan-lint", "docs/plans/v2.md"]
+        res = run(lint, repo, env)
+        check("ios: plan-lint passes cards with no Package", res.returncode == 0 and "0 error(s)" in res.stdout, res.stdout + res.stderr)
+        items["ACM-4"]["body"] = CARD_IOS.format(shape="ios-design-system", name="Trip", ac="AC1")
+        serve_items(stub, items)
+        res = run(lint, repo, env)
+        check("ios: plan-lint rejects a design-system card beside a screen card",
+              res.returncode == 1 and "ios-design-system" in res.stdout and "slice" in res.stdout, res.stdout + res.stderr)
+        body = repo / "card.md"
+        body.write_text(CARD_IOS.format(shape="ios-model", name="Trip", ac="AC1"))
+        state = repo / ".state"
+        res = run(["scripts/card-start", "ACM-4"], repo, dict(env, CARD_START_PACKAGE_FILE=str(body), HARNESS_STATE_DIR=str(state)))
+        card = json.loads((state / "cards" / "ACM-4.json").read_text()) if res.returncode == 0 else {}
+        check("ios: card-start needs no Package and records the listed files", not card.get("packages")
+              and "ios/Demo/Trip.swift" in json.dumps(card) and card.get("tests") == ["TripTests/opens"], res.stderr + json.dumps(card))
+        body.unlink()
+        shutil.rmtree(state, ignore_errors=True)
+    finally:
+        stub.close()
 
 
 def card_lint(repo, check) -> None:

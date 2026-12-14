@@ -70,21 +70,10 @@ The task lists the test files or names the branch. For a task with `mode=`, foll
 - Loading, empty, populated, error states and user actions are asserted with `getByRole`/`getByLabel` locators.
 - Test names are valid TypeScript string literals, and spec files stay at 600 lines or fewer.
 
-**iOS functional tests (Swift Testing):**
-- Assertions check values, such as `#expect(stop.status == .locked)`, not `!= nil`.
-- Every store command that writes has a happy-path test and a rollback test with `failureRate: 1.0`, which confirms that `restore(from:)` restores the earlier state.
-- Every model and data transfer object (DTO) pair has a round-trip test: `dto.toDomain().toDTO() == dto`.
-- Fixtures use `SampleData` seeds and a pinned `simulatedNow`, because `Date()` flakes.
-
-**iOS render snapshots:**
-- A state with several visual signals locks them in one frame.
-- No committed baseline came from `record: .all`. Check the diff history too.
-- Each distinct state has its own snapshot.
-
-**XCUITest:**
-- Assertions find elements by `accessibilityIdentifier`, not by displayed text.
-- Tests are table-driven across every `MockScenario`: standard, empty and each `failureRate` error.
-- A `performAccessibilityAudit()` suppression names each type with a reason, because a blanket suppression hides regressions.
+**iOS tests (Swift Testing, snapshots and XCUITest):**
+- Audit against `.claude/skills/ios-build-recipes/references/audit-checklist.md`.
+- Every store command that writes has a happy-path test and a rollback test with `failureRate: 1.0`.
+- In a branch review, also check that no committed baseline came from `record: .all`. Check the diff history too.
 
 A real coverage gap or an assertion that cannot fail is `critical`. A weaker pattern is a `warning`.
 

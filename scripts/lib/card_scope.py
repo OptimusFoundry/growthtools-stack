@@ -9,6 +9,7 @@ in these cases:
   files this way, because each migration is a schema change the plan names.
 - The path is under the `testdata/` folder of a card package.
 - The path is under a card package in `webapp/` (a feature folder subtree).
+- The path is a snapshot image of a listed Swift test file: `<dir>/__Snapshots__/<file name>/`.
 - The path is a listed migration `V<N>__<name>.sql` with another version number, in the same
   directory.
 A Go subdirectory of a package is another package, so it is not in scope.
@@ -54,7 +55,7 @@ def card_packages(card: dict) -> list:
 
 
 def check_targets(card: dict) -> list[str]:
-    """The package dirs and `webapp/e2e/` files that `scripts/check` checks for the card."""
+    """The package dirs, `webapp/e2e/` files and `ios/` Swift files that `scripts/check` checks for the card."""
     targets: list[str] = []
     for p in card_packages(card):
         if p not in targets:
@@ -64,6 +65,8 @@ def check_targets(card: dict) -> list[str]:
             continue
         norm = os.path.normpath(str(f).strip("/"))
         if norm.startswith("webapp/e2e/") and norm not in targets:
+            targets.append(norm)
+        if norm.startswith("ios/") and norm.endswith(".swift") and norm not in targets:
             targets.append(norm)
     return targets
 
@@ -100,10 +103,18 @@ def card_files(card: dict) -> set:
     return {os.path.normpath(f) for f in list(card.get("files") or []) + list(card.get("extra_files") or [])}
 
 
+def snapshot_dir(test_file: str) -> str:
+    """Where swift-snapshot-testing keeps the images of a Swift test file."""
+    return os.path.join(os.path.dirname(test_file), "__Snapshots__", os.path.splitext(os.path.basename(test_file))[0])
+
+
 def allowed(rel: str, files: set, packages: list) -> bool:
     """`rel` (normalized, repo-relative) is in a card package, is a listed or extra file, or is a
     renumbered listed migration. The write guard and `scripts/slice-commit` both check with it."""
     if rel in files or migration_twin(rel, files):
+        return True
+    if "__Snapshots__" in rel.split(os.sep) and any(
+            f.endswith(".swift") and rel.startswith(snapshot_dir(f) + os.sep) for f in files):
         return True
     for pkg in packages:
         parent = os.path.dirname(rel) or "."

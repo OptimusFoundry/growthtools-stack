@@ -1,11 +1,11 @@
 ---
 name: ios-test-coverage-check
-description: Checks that a change to the native SwiftUI app in ios/AppTemplate/ ships the tests its layers need. A logic change needs a functional test, and a component or screen needs a render snapshot. A screen or flow needs an XCUITest across its MockProvider scenarios. Use when the task adds, changes or reviews iOS models, AppStore state, networking, design-system components or screens. ios-supervisor runs it as its commit gate. Not for how to write each test (use ios-testing-rules).
+description: Checks that a change to the native SwiftUI app in ios/AppTemplate/ ships the tests its layers need. A logic change needs a functional test, and a component or screen needs a render snapshot. A screen or flow needs an XCUITest across its MockProvider scenarios. Use when the task adds, changes or reviews iOS models, AppStore state, networking, design-system components or screens. Not for how to write each test (use ios-testing-rules).
 ---
 
 # iOS test coverage check
 
-Before you commit a change under `ios/`, confirm that it has the tests that its layers need. `ios-supervisor` runs this check as its commit gate, and any reviewer can use it as a checklist for an iOS change. The four test layers and their tools are in `ios/docs/engineering/07-testing.md`. The rules for writing each test are in the `ios-testing-rules` skill.
+Before you commit a change under `ios/`, confirm that it has the tests that its layers need. In a lane build, the cards, the lane audit and `scripts/gate ios` already enforce these rules. Use this check for a change that you make without cards, or for a review. The four test layers and their tools are in `ios/docs/engineering/07-testing.md`. The rules for writing each test are in the `ios-testing-rules` skill.
 
 A green build is not done. A change that compiles and looks right in the preview is necessary, but not enough. The test layer that can catch the failure must also pass.
 
@@ -39,11 +39,11 @@ Copy this checklist into your notes and tick each step.
 
 1. List the changed files, and sort them by layer: `Models`, `Store`, `Networking`, `DesignSystem` and `Screens`.
 2. For each layer, confirm that the change holds the test that the table requires. A layer with no matching test is a coverage gap.
-3. Confirm that each new component or screen has a `#Preview`, because the preview is also the snapshot seed. The preview uses a seeded `AppStore` that it builds itself, not `AppStore.shared`.
+3. Confirm that each new component or screen has a `#Preview`, because the preview is also the snapshot seed. The preview uses a seeded `AppStore` that it builds itself.
 4. Confirm that each element that holds state carries a dot-separated `accessibilityIdentifier`, so that XCUITest can find it.
 5. Confirm that the tests are deterministic. Fixtures come from `SampleData.library()` or a named edge-state factory, with a pinned `simulatedNow`. No test reads the live clock or calls the real network.
 6. Run `.claude/skills/ios-test-coverage-check/scripts/snapshot-record-check` from the repo root. It exits 0 when clean. On a finding, it prints one tab-separated line (path, line, reason) for each finding and exits 1. A finding is a test file that enables snapshot record mode, or a `.gitignore` line that hides the snapshot baselines.
-7. If a required test is missing or step 6 fails, block the commit. Dispatch the matching writer: `ios-test-writer`, `ios-snapshot-test-writer` or `ios-uitest-writer`. Then run the check again.
+7. If a required test is missing or step 6 fails, block the commit and name the gap. Write the missing test by the rules of `ios-testing-rules`, then run `scripts/ios test <Suite>` and this check again.
 
 ## Gotchas
 

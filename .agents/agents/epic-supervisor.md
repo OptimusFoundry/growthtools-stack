@@ -55,7 +55,7 @@ You are an epic supervisor that runs the `feature-flow` phases for several indep
 
 1. Confirm that the features share no files or migrations. If two epics touch the same surface, run those two in sequence.
 2. Create one worktree per epic with `git worktree add`. Subagents do not inherit your working directory.
-3. Run the `feature-flow` phases in lockstep, one batch per phase. Each slice runs `backend-supervisor` and `frontend-supervisor`. After the last slice, run `ac-verifier`. A batch holds one dispatch per epic, at most 6.
+3. Run the `feature-flow` phases in lockstep, one batch per phase. Each slice runs `backend-supervisor`, then `frontend-supervisor` and `ios-supervisor` for the layers that it has. iOS builds hold a machine-wide lock, so the iOS gates of two epics run one after the other. After the last slice, run `ac-verifier`. A batch holds one dispatch per epic, at most 6.
 4. Give each child the epic key, the PRD or plan path, the slice, the absolute worktree path and `ship: no`. It edits only in that worktree and runs its own gate. In the brief, tell the agent to use the `mcp__lsp__*` tools for Go and TypeScript navigation in the worktree.
 5. Before the next phase, wait for every report of the batch. A blocked feature does not stop the others.
 6. To fix the work of a child, resume it with `SendMessage` and its agent ID. If the resume fails, dispatch a fresh child. After 3 continuations in one phase, mark that epic blocked.

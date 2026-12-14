@@ -14,6 +14,7 @@ For each layer, read only the docs that the part names. Then find each fact with
 - `api`: handlers, processors, routes and dependency injection (DI) wiring.
 - `worker`: code that runs off the request path. This covers Kafka consumers and producers, ticks, connectors, runtime and subprocess code, external clients and `cmd/*` binaries.
 - `fe`: the webapp.
+- `ios`: the native app.
 
 Tests are not a layer. The tests of each ticket go in the levels of "Test levels" in `plan-card-format.md`.
 
@@ -54,3 +55,15 @@ Docs: `webapp/docs/ARCHITECTURE.md`, `webapp/docs/COMPONENT-PATTERNS.md`, `webap
 - **TypeScript interfaces and hook signatures.** Write the interface for each API response shape from the shared contract, so that it matches the backend. Give each complete hook signature.
 - **Page shell and E2E scenarios.** Name the page template that applies. For each new page, give the endpoint table (URL and method), the interaction table and the list of UI states.
 - **Selector contract.** Give a stable `data-testid` or role name for each key element of each page. The key elements are the list container, a row, the empty state, the error banner and the primary actions. Specs use these names before the UI exists, so the builders must get the same names. Check the existing specs for the naming convention.
+
+## ios
+
+Docs: the file in `ios/docs/engineering/` for each touched folder, and `ios/design-docs/00-overview.md` for a visual change. Find symbols with the LSP tool. If it gives no result, run `scripts/swift-lsp-query`, then `rg`.
+
+- **Types.** Give each full signature with its isolation: the kind (reference model or value), the fields, the conformances, the DTO and the seed id.
+- **Store commands.** Give the signature, the optimistic change, the request and the rollback. Name each new stored property of `AppStore`, because it goes to an `ios-wiring` card.
+- **Requests.** Give the path, the method, the body keys and the `Response` type. Match them to the backend contract.
+- **Screens.** Name the mockup file, the chrome intent, the components, the presenter, the route payload, the states and each accessibility identifier. If no mockup exists, stop and report it, because `ios-mockups-screen-builder` writes it before the plan.
+- **Design system.** Name each token and component that the screens need and that does not exist. Each one goes to an `ios-design-system` card in an earlier slice.
+- **Shared files.** List the changes to `AppStore.swift`, `ScreenCatalogView.swift` and the root navigation. They go to `ios-wiring` cards.
+- **Existing images.** List each snapshot test whose image changes on purpose.

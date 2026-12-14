@@ -26,13 +26,10 @@ The coordinators, reviewers and auditors hold the `Agent` tool. Their `Agent(...
 
 | Agent | Level | Children |
 |-------|-------|----------|
-| main (`feature-flow` skill) | L0 | `plan-scout` ×N, `plan-researcher` ×N, `plan-writer`, `plan-card-writer` ×N, `plan-critic`, `backend-supervisor`, `frontend-supervisor`, `ac-verifier`, `code-explorer`. It resumes a stopped supervisor or `plan-writer` with `SendMessage`. |
+| main (`feature-flow` skill) | L0 | `plan-scout` ×N, `plan-researcher` ×N, `plan-writer`, `plan-card-writer` ×N, `plan-critic`, `backend-supervisor`, `frontend-supervisor`, `ios-supervisor`, `ac-verifier`, `code-explorer`. It resumes a stopped supervisor or `plan-writer` with `SendMessage`. |
 | `backend-supervisor` | L1 | `backend-test-writer` and `backend-builder`, one of each for a lane, in the background through `scripts/lanes`. Also `test-auditor` and `code-reviewer` for each built lane, and `backend-debug-helper` |
 | `frontend-supervisor` | L1 | `frontend-test-writer` and `frontend-builder`, one of each for a lane, in the background through `scripts/lanes`. Also `test-auditor` and `frontend-code-reviewer` for each built lane, and `code-reviewer` when shipping |
-| `ios-supervisor` | L1, with direct dispatch and no `feature-flow` integration | `ios-*` scaffolders, `ios-code-reviewer`, `ios-mockups-screen-builder`, `audit-checker`, `ios-code-explorer` |
-| `ios-plan-writer` | L1, with direct dispatch | `ios-code-explorer` |
-| `ios-plan-critic` | L1, with direct dispatch | `ios-code-explorer` |
-| `ios-code-reviewer` | L2, from `ios-supervisor` or `code-reviewer` | `ios-code-explorer` |
+| `ios-supervisor` | L1 | `ios-test-writer` and `ios-builder`, one of each for a lane, in the background through `scripts/lanes`. Also `test-auditor` and `ios-code-reviewer` for each built lane, and `code-reviewer` when shipping |
 | `prod-debug` | L1 | `prod-db-query`, `prod-logs`, `code-explorer` |
 | `plan-writer` | L1 | `code-explorer`, only for one fact that the research files lack. Main dispatches the scouts, the researchers and the card writers. |
 | `code-reviewer` | L1 | `backend-code-reviewer`, `frontend-code-reviewer`, `ios-code-reviewer` |
@@ -43,13 +40,11 @@ The coordinators, reviewers and auditors hold the `Agent` tool. Their `Agent(...
 | `frontend-a11y-auditor` | L1 | `frontend-a11y-checker` ×pages |
 | `codemod-supervisor` | L1 | `codemod-worker` ×modules, `code-explorer`, `code-reviewer`, `test-auditor` |
 | `pr-supervisor` | L1 | `code-reviewer`, `test-auditor`, `consistency-auditor`, `frontend-a11y-auditor`, `security-auditor` |
-| `epic-supervisor` | L1 | `plan-scout`, `plan-researcher`, `plan-writer`, `plan-card-writer`, `plan-critic`, `backend-supervisor`, `frontend-supervisor`, `ac-verifier` for N features, with one worktree for each feature |
+| `epic-supervisor` | L1 | `plan-scout`, `plan-researcher`, `plan-writer`, `plan-card-writer`, `plan-critic`, `backend-supervisor`, `frontend-supervisor`, `ios-supervisor`, `ac-verifier` for N features, with one worktree for each feature |
 
-All other agents are leaf workers and checkers. Examples are `audit-checker`, `ac-verifier`, `frontend-a11y-checker`, `review-checker`, `codemod-worker`, `plan-scout`, `plan-researcher`, `plan-card-writer`, `code-explorer`, `ios-code-explorer`, `backend-test-writer`, `backend-builder`, `frontend-test-writer`, `frontend-builder`, `prod-db-query` and `prod-logs`. These agents have **no `Agent` tool** by design, so the tree cannot grow deeper in ways that nobody planned.
+All other agents are leaf workers and checkers. Examples are `audit-checker`, `ac-verifier`, `frontend-a11y-checker`, `review-checker`, `codemod-worker`, `plan-scout`, `plan-researcher`, `plan-card-writer`, `code-explorer`, `backend-test-writer`, `backend-builder`, `frontend-test-writer`, `frontend-builder`, `ios-test-writer`, `ios-builder`, `ios-code-reviewer`, `prod-db-query` and `prod-logs`. These agents have **no `Agent` tool** by design, so the tree cannot grow deeper in ways that nobody planned.
 
-**iOS has the same shape as backend and frontend.** `ios-supervisor` holds the `Agent` tool and dispatches the `ios-*` scaffolders itself: `main → ios-supervisor (L1) → scaffolders (L2)`. This tree has the same depth as a `backend-supervisor` or `frontend-supervisor` tree with direct dispatch. The one difference is the dispatcher.
-
-The `feature-flow` skill dispatches the backend and frontend supervisors, but no skill dispatches `ios-supervisor`. iOS has no `feature-flow` integration yet. Thus, in every iOS tree, `ios-supervisor` is an L1 agent with direct dispatch. For more information, see "Known limitations for this repo's shape" in [`README.md`](./README.md#known-limitations-for-this-repos-shape). For the iOS model tiers and parallelization rules, see the [iOS roster](./README.md#ios-roster-native-track).
+**iOS has the same shape as backend and frontend.** `feature-flow` dispatches `ios-supervisor`, and the tree is `main → ios-supervisor (L1) → lane agents (L2)`. For the roster, see [iOS roster](./README.md#ios-roster-native-track).
 
 ## The depth budget
 

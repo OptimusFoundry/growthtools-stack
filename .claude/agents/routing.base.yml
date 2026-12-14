@@ -136,11 +136,8 @@ qualified:
 # DELIBERATELY ABSENT: `pipeline`, `providers`, `bootstrap` (1 row each). They have no correct
 # executor today; they must surface as "needs routing" so the gap stays visible.
 #
-# DECISION 3 — the iOS track's layers are namespaced `ios-*` even though several bare words
-# they'd otherwise want (`model`, `store`, `screen`, `test`) are free or already taken (`store`
-# is backend-builder). iOS tickets are filed by `ios-plan-writer`, never hand-typed, so there
-# is no ergonomics cost to the prefix — and it keeps the iOS pipeline's ticket layers visually
-# distinct from backend's in a shared docs/plans/ corpus, the same reasoning as `harness-config`.
+# DECISION 3 — the iOS app is one layer, `ios`, because one builder owns every iOS Shape. The
+# `ios-*` heads are the layers of older iOS tickets. They resolve to the same builder.
 #
 # DECISION 4 — layer `codemod` is a repo-wide move or rewrite. A builder cannot run
 # it, because its write scope is a fixed file list and its Bash allow-list has no `git mv`.
@@ -165,13 +162,14 @@ heads:
   migration: backend-builder
   worker: backend-builder
   e2e: frontend-builder
-  ios-model: ios-model-scaffold
-  ios-networking: ios-networking-endpoint
-  ios-design-system: ios-design-system
-  ios-screen: ios-screen-builder
-  ios-test: ios-test-writer
-  ios-snapshot: ios-snapshot-test-writer
-  ios-uitest: ios-uitest-writer
+  ios: ios-builder
+  ios-model: ios-builder
+  ios-networking: ios-builder
+  ios-design-system: ios-builder
+  ios-screen: ios-builder
+  ios-test: ios-builder
+  ios-snapshot: ios-builder
+  ios-uitest: ios-builder
 
 # Path ownership for the PreToolUse routing guard. `owned` tokens are matched with word
 # boundaries; `exempt` tokens contain `/` or `.` and are matched as plain substrings.
@@ -190,11 +188,11 @@ paths:
 # the main session dispatches: the feature-flow skill, a user request or a description match
 # (rule AGT-33). A worker that only a parent dispatches says "Dispatched by" in its description.
 dispatch:
-  main: plan-scout, plan-researcher, plan-writer, plan-card-writer, plan-critic, ac-verifier, code-explorer, backend-supervisor, frontend-supervisor, epic-supervisor, codemod-supervisor, pr-supervisor, code-reviewer, test-auditor, consistency-auditor, security-auditor, frontend-a11y-auditor, frontend-code-reviewer, backend-code-reviewer, backend-debug-helper, backend-go-specialist, frontend-style-checker, frontend-theme-designer, node-service-code-editor, prod-debug, ios-plan-writer, ios-plan-critic, ios-supervisor, ios-code-reviewer, ios-code-explorer, ios-mockups-screen-builder
+  main: plan-scout, plan-researcher, plan-writer, plan-card-writer, plan-critic, ac-verifier, code-explorer, backend-supervisor, frontend-supervisor, epic-supervisor, codemod-supervisor, pr-supervisor, code-reviewer, test-auditor, consistency-auditor, security-auditor, frontend-a11y-auditor, frontend-code-reviewer, backend-code-reviewer, backend-debug-helper, backend-go-specialist, frontend-style-checker, frontend-theme-designer, node-service-code-editor, prod-debug, ios-supervisor, ios-code-reviewer, ios-mockups-screen-builder
   backend-supervisor: backend-test-writer, backend-builder, backend-debug-helper, code-reviewer, test-auditor
   frontend-supervisor: frontend-test-writer, frontend-builder, frontend-code-reviewer, code-reviewer, test-auditor
   codemod-supervisor: codemod-worker, code-explorer, code-reviewer, test-auditor
-  epic-supervisor: plan-scout, plan-researcher, plan-writer, plan-card-writer, plan-critic, backend-supervisor, frontend-supervisor, ac-verifier
+  epic-supervisor: plan-scout, plan-researcher, plan-writer, plan-card-writer, plan-critic, backend-supervisor, frontend-supervisor, ios-supervisor, ac-verifier
   plan-writer: code-explorer
   plan-critic: audit-checker
   pr-supervisor: code-reviewer, test-auditor, consistency-auditor, frontend-a11y-auditor, security-auditor
@@ -205,7 +203,4 @@ dispatch:
   consistency-auditor: audit-checker
   frontend-a11y-auditor: frontend-a11y-checker
   prod-debug: prod-db-query, prod-logs, code-explorer
-  ios-supervisor: ios-model-scaffold, ios-networking-endpoint, ios-design-system, ios-screen-builder, ios-test-writer, ios-snapshot-test-writer, ios-uitest-writer, ios-code-reviewer, ios-plan-critic, ios-mockups-screen-builder, audit-checker, ios-code-explorer
-  ios-code-reviewer: ios-code-explorer
-  ios-plan-writer: ios-code-explorer
-  ios-plan-critic: ios-code-explorer
+  ios-supervisor: ios-test-writer, ios-builder, ios-code-reviewer, code-reviewer, test-auditor

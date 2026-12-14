@@ -95,8 +95,8 @@ A ticket can depend only on a ticket of its own epic or of an epic that ships ea
 
 Write one row for each card. A card is one cohesive capability for one builder. An example is a contract type with its store method, its processor and its handler for one endpoint. Follow "Card size" in `plan-card-format.md`.
 
-- **ID:** `B1`, `B2` for backend and `F1`, `F2` for frontend. Number the IDs one time across all epics.
-- **Layer:** `db` for migrations and store methods. `api` for handlers, processors, routes and dependency injection. `worker` for Kafka consumers, producers and ticks. `infra (client)` for external clients, runtime and subprocess code, and `cmd/*` binaries. `fe` for the webapp. The Layer value routes the builder through `.claude/agents/routing.yml`.
+- **ID:** `B1`, `B2` for backend, `F1`, `F2` for frontend, and `I1`, `I2` for iOS. Number the IDs one time across all epics.
+- **Layer:** `db` for migrations and store methods. `api` for handlers, processors, routes and dependency injection. `worker` for Kafka consumers, producers and ticks. `infra (client)` for external clients, runtime and subprocess code, and `cmd/*` binaries. `fe` for the webapp. `ios` for the native app. The Layer value routes the builder through `.claude/agents/routing.yml`.
 - **Builds:** the node and edge IDs of the flow map that the card builds. Every node and edge that is not `existing` needs a card.
 - **Depends-on:** only a real need: a type, a migration, or wiring that uses the code of the other card. A false link makes builders run one at a time.
 - **AC refs:** the ACs that the card delivers. Every AC of the acceptance map needs a card.
@@ -109,6 +109,7 @@ Tests are not a layer. The tests of each ticket go in the levels of "Test levels
 
 A slice is a group of cards that builds, commits and is reviewed together. One supervisor builds one slice.
 
+- Put an `ios-design-system` card in an earlier slice than each `ios-screen` card that uses it. `scripts/plan-lint` rejects one slice that holds both.
 - Put cards with no dependency between them in the same slice. Inside a slice, `scripts/plan-dag` puts them in parallel waves.
 - Cut a new slice only where the earlier cards must commit first. The causes are a deploy boundary, a gate, a contract that later cards compile against, or more than 12 cards.
 - A card can depend only on a card in its own slice or in an earlier slice.
@@ -208,7 +209,7 @@ The scripts already check the mechanical items. Before you report, also confirm 
 - [ ] Every node and edge of the flow map that is not `existing` has a card, and every card names what it builds.
 - [ ] The shared contract agrees with itself: the frontend TypeScript interfaces match the API responses, and these match the database columns.
 - [ ] When the tickets touch two or more services, `## Shared contract` has `### Cross-service boundaries` with all 5 items.
-- [ ] Every card has a Shape, 1 to 4 Packages or one frontend folder, and Files with its test files.
+- [ ] Every card has a Shape, 1 to 4 Packages or one frontend folder (an iOS card has no Package), and Files with its test files.
 - [ ] No card holds a code body or pasted mirror code. SQL, enum values, messages, routes and JSON shapes are written in full, because there the text is the spec.
 - [ ] No card builds again what `scripts/tickets show` marks done.
 - [ ] No card adds a second instance of a template mechanism, such as the logger, the dependency injection container, the consumer framework or the test harness.
@@ -223,8 +224,9 @@ Name the executor at the top level only. Pick it from this list:
 - The `feature-flow` skill, for a whole feature.
 - `backend-supervisor`, for backend-only work.
 - `frontend-supervisor`, for frontend-only work.
+- `ios-supervisor`, for iOS-only work.
 
-Do not name a builder for each card. The supervisors dispatch `backend-builder` and `frontend-builder` by card key. An example report after stage `finish`:
+Do not name a builder for each card. The supervisors dispatch the builders by card key. An example report after stage `finish`:
 
 ```markdown
 **Plans:** docs/plans/2026-12-01-team-invites.md (AIJ-41, 9 tickets)
