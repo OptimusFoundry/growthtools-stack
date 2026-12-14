@@ -23,7 +23,7 @@ export type Method = "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
 export type ErrorStatus = 400 | 401 | 403 | 404 | 409 | 500 | 503;
 export type StatusKey = 200 | ErrorStatus | "transport";
 
-/** Canonical backend error shape (see base-server/internal/infra/apierrors). */
+/** Canonical backend error shape (see services/core/internal/infra/apierrors). */
 export interface ApiErrorBody {
 	error: string;
 	code?: string;

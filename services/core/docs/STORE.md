@@ -1,6 +1,6 @@
 # Store Layer Patterns
 
-All store code lives in `base-server/internal/infra/store/`.
+All store code lives in `services/core/internal/infra/store/`.
 
 ## Store Method Structure
 

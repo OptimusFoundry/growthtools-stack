@@ -1,210 +1,41 @@
-# Kafka Integration Patterns
+# Kafka reference
 
-Uses `github.com/segmentio/kafka-go`. Env vars: `EVENTS_BROKERS`, `EVENTS_TOPIC`, `EVENTS_CONSUMER_GROUP`.
+The server publishes and consumes Kafka messages in one process. The client is `github.com/segmentio/kafka-go`, wrapped by `internal/infra/clients/kafka/`. The config variables are `EVENTS_BROKERS` and `EVENTS_CONSUMER_GROUP`.
 
-## Event Type Definition
+Step 5 of the [saas-template 2.0 migration](../../../docs/superpowers/specs/2026-12-14-template-v2-migration-design.md) replaces this client with the template's Kafka runtime and an outbox.
 
-```go
-// internal/{feature}/events/events.go
-package events
+## Topics
 
-const (
-    EventPostCreated = "post.created"
-    EventPostUpdated = "post.updated"
-    EventPostDeleted = "post.deleted"
-)
+| Topic | Consumer |
+|---|---|
+| `post.publish` | `DispatchWorker` |
+| `platform.publish.requested` | `MediaUploadWorker` |
+| `platform.publish.ready` | `FinalizerWorker` |
+| `analytics.collect` | `AnalyticsWorker` |
+| `github.capture.requests` | `capture-worker/` (Node) |
+| `github.capture.results` | `CaptureResultWorker` |
+| `github.draft.generate` | `DraftGeneratorWorker` |
+| `github.blog.generate` | `BlogGeneratorWorker` |
+| `showcase.draft.generate` | `ShowcaseDraftGeneratorWorker` |
+| `github.event` | `GitHubWorker`. Nothing publishes to this topic. |
 
-type PostEvent struct {
-    EventType string        `json:"event_type"`
-    Timestamp time.Time     `json:"timestamp"`
-    Data      PostEventData `json:"data"`
-}
+The workers are in `internal/workers/`. Other workers, such as `SchedulerWorker` and `RetryWorker`, poll the database and consume no topic.
 
-type PostEventData struct {
-    PostID    uuid.UUID `json:"post_id"`
-    AccountID uuid.UUID `json:"account_id"`
-    Action    string    `json:"action"`
-}
-```
+## Producer and worker conventions
 
-## Producer
+- **Publish:** call `Producer.Publish(ctx, topic, key, payload)`. It writes the payload as JSON, with no envelope.
+- **Key:** pass the UUID of the entity. The producer uses the `LeastBytes` balancer, which ignores the key, so Kafka does not keep the order of the messages for one entity.
+- **Log fields:** before the first log call, add the relevant IDs to the context with `observability.WithFields`.
+- **Handler errors:** the consumer logs the error, commits the message and continues. The message is not delivered again. If the work must not be lost, store the failure in the database.
+- **Malformed messages:** log the message and return `nil`.
+- **Duplicates:** Kafka can deliver a message two times. Write each handler so that a second run has no effect.
+- **Shutdown:** `Consumer.Start` returns when the context is canceled. Do not log a clean stop as a failure.
 
-```go
-// internal/{feature}/producer/producer.go
-package producer
+## Adding a consumer
 
-import (
-    "context"
-    "encoding/json"
-    "time"
+1. Declare the topic constant and the event struct in `internal/workers/`.
+2. Write the worker. Its constructor calls `kafka.NewConsumer(brokers, groupID, topic, w.handle, logger)`.
+3. Construct the worker in `internal/infra/bootstrap/workers.go`, and pass it to `deps.WorkerManager.Register`.
+4. Write a table-driven unit test for the handler in `internal/workers/`.
 
-    "base-server/internal/{feature}/events"
-    "base-server/internal/infra/observability"
-
-    "github.com/segmentio/kafka-go"
-)
-
-type Producer struct {
-    writer *kafka.Writer
-    logger *observability.Logger
-}
-
-func New(brokers []string, topic string, logger *observability.Logger) *Producer {
-    return &Producer{
-        writer: &kafka.Writer{
-            Addr:         kafka.TCP(brokers...),
-            Topic:        topic,
-            Balancer:     &kafka.LeastBytes{},
-            RequiredAcks: kafka.RequireAll,
-            Async:        false,
-        },
-        logger: logger,
-    }
-}
-
-func (p *Producer) PublishPostCreated(ctx context.Context, postID, accountID uuid.UUID) error {
-    return p.publish(ctx, events.PostEvent{
-        EventType: events.EventPostCreated,
-        Timestamp: time.Now().UTC(),
-        Data:      events.PostEventData{PostID: postID, AccountID: accountID, Action: "created"},
-    })
-}
-
-func (p *Producer) publish(ctx context.Context, event events.PostEvent) error {
-    ctx = observability.WithFields(ctx, observability.Field{Key: "event_type", Value: event.EventType})
-
-    payload, err := json.Marshal(event)
-    if err != nil {
-        p.logger.Error(ctx, "failed to marshal event", err)
-        return err
-    }
-
-    if err := p.writer.WriteMessages(ctx, kafka.Message{
-        Key:   []byte(event.Data.PostID.String()), // use entity ID as key for ordering
-        Value: payload,
-    }); err != nil {
-        p.logger.Error(ctx, "failed to publish event", err)
-        return err
-    }
-
-    p.logger.Info(ctx, "event published")
-    return nil
-}
-
-func (p *Producer) Close() error { return p.writer.Close() }
-```
-
-## Consumer / Worker
-
-```go
-// internal/{feature}/worker/worker.go
-package worker
-
-import (
-    "context"
-    "encoding/json"
-
-    "base-server/internal/{feature}/events"
-    "base-server/internal/infra/observability"
-
-    "github.com/segmentio/kafka-go"
-)
-
-type Worker struct {
-    reader    *kafka.Reader
-    processor FeatureProcessor // interface defined in this package
-    logger    *observability.Logger
-}
-
-func New(brokers []string, topic, groupID string, processor FeatureProcessor, logger *observability.Logger) *Worker {
-    return &Worker{
-        reader: kafka.NewReader(kafka.ReaderConfig{
-            Brokers:  brokers,
-            Topic:    topic,
-            GroupID:  groupID,
-            MinBytes: 1,
-            MaxBytes: 10e6,
-        }),
-        processor: processor,
-        logger:    logger,
-    }
-}
-
-func (w *Worker) Start(ctx context.Context) error {
-    w.logger.Info(ctx, "worker starting")
-    for {
-        select {
-        case <-ctx.Done():
-            return ctx.Err()
-        default:
-            msg, err := w.reader.ReadMessage(ctx)
-            if err != nil {
-                w.logger.Error(ctx, "failed to read message", err)
-                continue
-            }
-            if err := w.processMessage(ctx, msg); err != nil {
-                w.logger.Error(ctx, "failed to process message", err)
-                // consider dead-letter queue for persistent failures
-            }
-        }
-    }
-}
-
-func (w *Worker) processMessage(ctx context.Context, msg kafka.Message) error {
-    var event events.PostEvent
-    if err := json.Unmarshal(msg.Value, &event); err != nil {
-        return err
-    }
-
-    ctx = observability.WithFields(ctx,
-        observability.Field{Key: "event_type", Value: event.EventType},
-        observability.Field{Key: "post_id", Value: event.Data.PostID.String()},
-    )
-
-    switch event.EventType {
-    case events.EventPostCreated:
-        return w.processor.HandlePostCreated(ctx, event.Data)
-    case events.EventPostUpdated:
-        return w.processor.HandlePostUpdated(ctx, event.Data)
-    default:
-        w.logger.Warn(ctx, "unknown event type, skipping")
-        return nil
-    }
-}
-
-func (w *Worker) Stop() error { return w.reader.Close() }
-```
-
-## Bootstrap Integration
-
-```go
-// internal/infra/bootstrap/bootstrap.go
-
-// Producer
-postProducer := postproducer.New(cfg.KafkaBrokers, "post-events", logger)
-
-// Worker
-postWorker := postworker.New(
-    cfg.KafkaBrokers,
-    "post-events",
-    "post-consumers",
-    postProcessor,
-    logger,
-)
-
-// Start worker in background goroutine
-go func() {
-    if err := postWorker.Start(ctx); err != nil && err != context.Canceled {
-        logger.Error(ctx, "post worker stopped unexpectedly", err)
-    }
-}()
-```
-
-## Rules
-
-- Use JSON for all message serialization
-- Always include `event_type` and `timestamp` in event structs
-- Use the entity UUID as the message key (ensures ordering per entity)
-- Log with context enrichment at every step
-- Handle consumer errors gracefully — log and continue, don't crash the worker
-- Consider dead-letter queues for messages that fail processing repeatedly
+The harness rule `backend-kafka-rules:K-5` names a `consumerSpec` entry. This repo has no `consumerSpec` until step 5 of the migration, so follow the steps above.

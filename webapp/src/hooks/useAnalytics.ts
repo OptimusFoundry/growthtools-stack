@@ -28,7 +28,7 @@ export interface DateWindow {
 
 /**
  * Converts a RangeKey into {from, to} relative to now (UTC) as RFC3339
- * timestamps. Backend (base-server/internal/analytics/handler) parses with
+ * timestamps. Backend (services/core/internal/analytics/handler) parses with
  * time.RFC3339, so date-only strings are rejected.
  */
 export function rangeToDates(range: RangeKey): DateWindow {

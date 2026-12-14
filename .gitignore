@@ -8,6 +8,17 @@ env.local
 coverage.out
 
 # =============================================================================
+# Agent harness (runtime files)
+# =============================================================================
+**/.claude/settings.local.json
+.claude/worktrees/
+.claude/logs/
+.claude/state/
+__pycache__/
+docs/plans/.fragments/
+docs/plans/.research/
+
+# =============================================================================
 # Go backend (services/core/)
 # =============================================================================
 services/core/server

@@ -14,7 +14,7 @@ All three run together with `make test`, which brings up the isolated test stack
 
 ## env.test is the source of truth
 
-`base-server/env.test` holds every knob needed to run the suite — DB creds, `JWT_SECRET`, Stripe test keys, Kafka brokers, platform tokens. Both the Makefile `test` target and the CI workflow source it with `set -a; . ./env.test; set +a` before `go test`. The integration harness also loads it at runtime via `testenv.Start`, as belt-and-suspenders for anyone running `go test` directly. Store tests read `DB_*` vars from the process env — no file loading — which is why sourcing `env.test` first is required.
+`services/core/env.test` holds every knob needed to run the suite — DB creds, `JWT_SECRET`, Stripe test keys, Kafka brokers, platform tokens. Both the Makefile `test` target and the CI workflow source it with `set -a; . ./env.test; set +a` before `go test`. The integration harness also loads it at runtime via `testenv.Start`, as belt-and-suspenders for anyone running `go test` directly. Store tests read `DB_*` vars from the process env — no file loading — which is why sourcing `env.test` first is required.
 
 Changing a port, secret, or token is a single-file edit to `env.test`.
 

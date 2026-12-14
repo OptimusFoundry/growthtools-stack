@@ -3,7 +3,7 @@
 ## Directory Organization
 
 ```
-base-server/
+services/core/
 ├── internal/
 │   ├── infra/             # Infrastructure & plumbing (no business logic)
 │   │   ├── api/           # API setup and route registration
@@ -32,7 +32,6 @@ base-server/
 │   ├── posts/             # handler/, processor/
 │   ├── settings/          # handler/, processor/
 │   └── workers/           # Background workers
-├── migrations/            # SQL migration files (Flyway format)
 ├── tests/                 # Integration tests (//go:build integration)
 ├── main.go
 └── go.mod

@@ -1,6 +1,6 @@
 # HTTP Handler Patterns
 
-## Request / Response Structs
+## Request/Response Structs
 
 Define in the handler file or a separate types file:
 
@@ -20,7 +20,13 @@ type CreatePostResponse struct {
 }
 ```
 
-## Handler Method Template
+## Handler Template
+
+Put this directive at the top of each file that declares an interface to mock, then run `go generate ./...`:
+
+```go
+//go:generate go run go.uber.org/mock/mockgen@latest -source=handler.go -destination=mocks_test.go -package=handler
+```
 
 ```go
 func (h *Handler) HandleCreatePost(c *gin.Context) {
@@ -83,7 +89,7 @@ func (h *Handler) getAccountID(c *gin.Context) (uuid.UUID, bool) {
 }
 ```
 
-## Processor Method Template
+## Processor Template
 
 ```go
 type CreatePostParams struct {
@@ -127,6 +133,14 @@ postsGroup := protected.Group("/posts")
     postsGroup.DELETE("/:post_id",   a.postHandler.HandleDeletePost)
 }
 ```
+
+## Bootstrap Wiring
+
+Construct each dependency one time, in `internal/infra/bootstrap/`:
+
+1. Construct the processor in `processors.go`.
+2. Construct the handler in `handlers.go`, and add its field to `Dependencies` in `bootstrap.go`.
+3. Add the handler as a parameter of `api.New`, and register its routes in `RegisterRoutes()`.
 
 ## URL Parameter Extraction
 
