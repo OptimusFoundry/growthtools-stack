@@ -64,7 +64,10 @@ func (w *ReadyReconciler) Start(ctx context.Context) error {
 		case <-ctx.Done():
 			return nil
 		case <-ticker.C:
-			if err := w.tick(ctx); err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+			if err := w.tick(ctx); err != nil && !errors.Is(err, context.Canceled) {
 				w.logger.Error(ctx, "ready reconciler tick failed", err)
 			}
 		}
@@ -77,7 +80,15 @@ func (w *ReadyReconciler) tick(ctx context.Context) error {
 		return fmt.Errorf("list awaiting_media: %w", err)
 	}
 	for _, row := range rows {
-		w.advance(ctx, row)
+		if ctx.Err() != nil {
+			return nil
+		}
+		// advance saves a refreshed token and the CheckReady result, and the
+		// ready transition and its outbox event must commit together. A cut
+		// run loses the token and repeats the platform check.
+		advanceCtx, endDetach := detachBounded(ctx)
+		w.advance(advanceCtx, row)
+		endDetach()
 	}
 	return nil
 }

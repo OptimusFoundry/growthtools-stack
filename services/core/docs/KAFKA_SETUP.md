@@ -208,10 +208,7 @@ export KAFKA_CONSUMER_GROUP=webhook-consumers
 
 ### Slow Processing
 
-1. Increase worker pool size in `main.go`:
-   ```go
-   eventConsumer := webhookConsumer.New(kafkaConsumer, webhookSvc, logger, 20)
-   ```
+1. Increase the number of workers of the consumer in `consumerTable` in `services/core/internal/infra/bootstrap/consumers.go`.
 
 2. Scale horizontally (add more consumer instances)
 

@@ -1,2 +1,2 @@
-server: go run main.go
+server: go run ./cmd/dev
 stripe: sh -c 'set -a; . ./env.local; exec stripe listen --api-key "$PAYMENTS_STRIPE_SECRET_KEY" --forward-to localhost:8080/api/billing/webhook'

@@ -44,7 +44,7 @@ KAFKA_CONSUMER_GROUP=webhook-consumers
 ### Running the Application
 
 ```bash
-go run main.go
+go run ./cmd/dev
 ```
 
 ### Stopping Services

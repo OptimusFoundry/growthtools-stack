@@ -1,6 +1,7 @@
 package workers
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -14,6 +15,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap/zapcore"
 )
 
 // claimListedRows returns a claim function that wins each listed row and returns it in publishing.
@@ -986,6 +988,211 @@ func TestRetryWorker_ResolvePostStatus(t *testing.T) {
 
 		assert.Len(t, ms.updatePostStatusCalls, 0)
 	})
+}
+
+func TestRetryWorker_StopDuringPublish(t *testing.T) {
+	t.Parallel()
+
+	accountID := uuid.New()
+	postID := uuid.New()
+	firstRowID := uuid.New()
+	secondRowID := uuid.New()
+	listedRow := func(id uuid.UUID) store.RetryablePlatformPost {
+		return store.RetryablePlatformPost{
+			PlatformPost: store.PlatformPost{ID: id, PostID: postID, Platform: "x", Status: store.PlatformPostStatusFailed, AttemptCount: 1, MaxAttempts: 3},
+			AccountID:    accountID,
+		}
+	}
+
+	tests := []struct {
+		name   string
+		listed []store.RetryablePlatformPost
+	}{
+		{
+			name:   "the claimed row finishes on a live context and the second row is not claimed",
+			listed: []store.RetryablePlatformPost{listedRow(firstRowID), listedRow(secondRowID)},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := context.WithCancel(context.Background())
+			t.Cleanup(cancel)
+
+			var publishCtxErr, publishedWriteCtxErr, parentUpdateCtxErr error
+			retryStore := &mockRetryStore{}
+			retryStore.getRetryablePlatformPosts = func(context.Context, time.Time, int) ([]store.RetryablePlatformPost, error) {
+				return tt.listed, nil
+			}
+			retryStore.claimPlatformPostForRetry = claimListedRows(tt.listed...)
+			retryStore.listPlatformConnectionsByAccount = func(context.Context, uuid.UUID) ([]store.PlatformConnection, error) {
+				return []store.PlatformConnection{{Platform: "x", AccessToken: "tok"}}, nil
+			}
+			retryStore.getPlatformPostsByPostID = func(context.Context, uuid.UUID) ([]store.PlatformPost, error) {
+				return []store.PlatformPost{{ID: firstRowID, PostID: postID, Platform: "x", Status: store.PlatformPostStatusPublished, AttemptCount: 2, MaxAttempts: 3}}, nil
+			}
+			retryStore.updatePlatformPostStatus = func(writeCtx context.Context, _ uuid.UUID, _ string, _ *string, _ any, _ *string, _ *int, _ *time.Time, _ *time.Time) error {
+				publishedWriteCtxErr = writeCtx.Err()
+				return nil
+			}
+			retryStore.updatePostStatus = func(updateCtx context.Context, _, _ uuid.UUID, _ string, _ *time.Time) error {
+				parentUpdateCtxErr = updateCtx.Err()
+				return nil
+			}
+			platformAdapter := &mockAdapter{publishFn: func(publishCtx context.Context, _ string, _ []string, _ store.PlatformConnection) (adapters.PlatformPostResult, error) {
+				cancel()
+				publishCtxErr = publishCtx.Err()
+				return adapters.PlatformPostResult{PlatformPostID: "remote-id"}, nil
+			}}
+			registry := adapters.NewAdapterRegistry(map[string]adapters.PlatformAdapter{"x": platformAdapter})
+			refresher := &mockTokenRefresher{}
+			worker := &RetryWorker{store: retryStore, registry: registry, tokenRefresher: refresher, logger: observability.NewLogger()}
+
+			err := worker.processRetries(ctx)
+
+			require.NoError(t, err)
+			assert.Equal(t, 1, platformAdapter.publishCallCount, "one Publish call")
+			assert.NoError(t, publishCtxErr, "the context in Publish")
+			require.Len(t, retryStore.updatePlatformPostStatusCalls, 1, "one published write")
+			assert.Equal(t, store.PlatformPostStatusPublished, retryStore.updatePlatformPostStatusCalls[0].Status)
+			assert.NoError(t, publishedWriteCtxErr, "the context of the published write")
+			require.Len(t, retryStore.updatePostStatusCalls, 1, "one parent update")
+			assert.NoError(t, parentUpdateCtxErr, "the context of the parent update")
+			assert.Equal(t, []uuid.UUID{firstRowID}, retryStore.claimPlatformPostForRetryCalls, "the second row is not claimed")
+		})
+	}
+}
+
+func TestRetryWorker_StopDuringRecoverStuck(t *testing.T) {
+	t.Parallel()
+
+	accountID := uuid.New()
+	firstPostID := uuid.New()
+	secondPostID := uuid.New()
+	firstRowID := uuid.New()
+	secondRowID := uuid.New()
+	stuckRow := func(id, postID uuid.UUID) store.RetryablePlatformPost {
+		return store.RetryablePlatformPost{
+			PlatformPost: store.PlatformPost{ID: id, PostID: postID, Platform: "x", Status: store.PlatformPostStatusPublishing, AttemptCount: 0, MaxAttempts: 3},
+			AccountID:    accountID,
+		}
+	}
+
+	tests := []struct {
+		name  string
+		stuck []store.RetryablePlatformPost
+	}{
+		{
+			name:  "the written row is finished on a live context and the second row is not taken",
+			stuck: []store.RetryablePlatformPost{stuckRow(firstRowID, firstPostID), stuckRow(secondRowID, secondPostID)},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := context.WithCancel(context.Background())
+			t.Cleanup(cancel)
+
+			var failedWriteCtxErr, parentUpdateCtxErr error
+			retryStore := &mockRetryStore{}
+			retryStore.getStuckPublishingPlatformPosts = func(context.Context, time.Time, int) ([]store.RetryablePlatformPost, error) {
+				return tt.stuck, nil
+			}
+			retryStore.failPlatformPost = func(writeCtx context.Context, _ store.FailPlatformPostParams) (bool, error) {
+				cancel()
+				failedWriteCtxErr = writeCtx.Err()
+				return true, nil
+			}
+			retryStore.getPlatformPostsByPostID = func(context.Context, uuid.UUID) ([]store.PlatformPost, error) {
+				return []store.PlatformPost{{ID: firstRowID, PostID: firstPostID, Platform: "x", Status: store.PlatformPostStatusFailed, AttemptCount: 1, MaxAttempts: 3}}, nil
+			}
+			retryStore.updatePostStatus = func(updateCtx context.Context, _, _ uuid.UUID, _ string, _ *time.Time) error {
+				parentUpdateCtxErr = updateCtx.Err()
+				return nil
+			}
+			worker := &RetryWorker{store: retryStore, logger: observability.NewLogger(), stuckThreshold: 5 * time.Minute}
+
+			err := worker.recoverStuckPublishing(ctx)
+
+			require.NoError(t, err)
+			require.Len(t, retryStore.failPlatformPostCalls, 1, "one failed write")
+			assert.Equal(t, firstRowID, retryStore.failPlatformPostCalls[0].ID)
+			assert.NoError(t, failedWriteCtxErr, "the context of the failed write")
+			require.Len(t, retryStore.updatePostStatusCalls, 1, "one parent update")
+			assert.Equal(t, firstPostID, retryStore.updatePostStatusCalls[0].PostID)
+			assert.NoError(t, parentUpdateCtxErr, "the context of the parent update")
+		})
+	}
+}
+
+func TestRetryWorker_StartStopsOnCancel(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name     string
+		interval time.Duration
+	}{
+		{name: "Start returns nil and logs no error when the context is cancelled", interval: time.Millisecond},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			logBuffer := &lockedLogBuffer{}
+			worker := NewRetryWorker(&mockRetryStore{}, adapters.NewAdapterRegistry(nil), &mockTokenRefresher{}, observability.NewLoggerTo(logBuffer, zapcore.InfoLevel))
+			worker.interval = tt.interval
+
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+			startDone := make(chan struct{})
+			var startErr error
+			go func() {
+				defer close(startDone)
+				startErr = worker.Start(ctx)
+			}()
+			waitClosed(t, startDone, "Start")
+
+			require.NoError(t, startErr)
+			assert.NotContains(t, string(bytes.Join(logBuffer.lines(), []byte("\n"))), `"level":"error"`)
+		})
+	}
+}
+
+func TestDetachBounded(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		// releaseEarly calls the end function before the limit passes.
+		releaseEarly bool
+	}{
+		{name: "the detached context ends after the limit that follows the parent cancel", releaseEarly: false},
+		{name: "the end function releases the timer so that the context never ends by the limit", releaseEarly: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			parent, cancelParent := context.WithCancel(context.WithValue(context.Background(), struct{}{}, "kept"))
+			t.Cleanup(cancelParent)
+			detached, end := detachFor(parent, 50*time.Millisecond)
+			t.Cleanup(end)
+			assert.Equal(t, "kept", detached.Value(struct{}{}), "the values of the parent")
+
+			if tt.releaseEarly {
+				end()
+				require.ErrorIs(t, detached.Err(), context.Canceled, "end cancels the detached context")
+				return
+			}
+
+			cancelParent()
+			require.NoError(t, detached.Err(), "the detached context outlives the cancel of the parent")
+			waitClosed(t, detached.Done(), "the limit")
+			assert.ErrorIs(t, detached.Err(), context.Canceled)
+		})
+	}
 }
 
 func TestRetryWorker_Name(t *testing.T) {

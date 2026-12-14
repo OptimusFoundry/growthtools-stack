@@ -48,4 +48,15 @@ The topic constants are in `internal/infra/topics`. A group name is permanent, b
 
 The start order is: the topic loop first, which creates the nine topics, and then the consumers and the publisher. `Dependencies.Components()` gives them in this order. One try of the topic loop asks the broker for up to 30 seconds for each topic. After a failed try, the loop waits 5 seconds and starts again. HTTP does not wait for the topics.
 
-The stop order is: HTTP in 5 seconds, then the worker context is canceled and the consumers stop in parallel in 10 seconds, then the publisher in 5 seconds, then the cleanup in 7 seconds. The worst case is 27 seconds of the 30 that ECS gives. The publisher has its own context, because it stops after the consumers. A later step runs also when an earlier step fails.
+Only the role `workers` starts these components, and the timer workers with them. The role `api` starts none. The command `dev` runs both roles.
+
+The stop order and its limits are:
+
+| Step | Limit |
+|------|-------|
+| HTTP | 5 seconds |
+| Consumers and timer workers, in parallel, after the worker context is canceled | 11 seconds |
+| Publisher | 6 seconds |
+| Cleanup | 7 seconds |
+
+The sum is 29 seconds of the 30 that ECS gives. The publisher has its own context, because it stops after the consumers. A later step runs also when an earlier step fails.

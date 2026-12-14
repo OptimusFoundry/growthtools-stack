@@ -52,7 +52,9 @@
             "build",
             "-o",
             "/dev/null",
-            "."
+            "./cmd/api",
+            "./cmd/workers",
+            "./cmd/dev"
           ],
           "dir": "services/core"
         }

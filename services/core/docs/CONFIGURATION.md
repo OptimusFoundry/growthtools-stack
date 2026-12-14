@@ -66,11 +66,13 @@ if os.Getenv("GO_ENV") != "production" {
 ## Build Commands
 
 ```bash
-go build -o server main.go   # Local binary
-go run main.go               # Run locally
+go build -o bin/ ./cmd/api ./cmd/workers ./cmd/dev   # Local binaries
+go run ./cmd/dev                                     # Run locally (roles api and workers)
 go build ./...               # Verify all packages compile
 go test -race -short ./...   # Fast check before pushing
 ```
+
+The image holds `api`, `workers` and `dev` in `./bin/`. Its default command is `./bin/dev`, because production has one task that runs both roles.
 
 ## Docker & Docker Compose
 

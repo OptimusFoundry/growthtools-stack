@@ -36,7 +36,7 @@ WORKDIR /src/services/core
 # `-installsuffix cgo` is a pre-modules relic.
 RUN --mount=type=cache,target=/root/.cache/go-build \
     --mount=type=cache,target=/go/pkg/mod \
-    CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -o /app/main .
+    CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -o /app/bin/ ./cmd/api ./cmd/workers ./cmd/dev
 
 # Final image is per-target-arch; buildx assembles the multi-arch manifest.
 FROM alpine:latest
@@ -45,6 +45,8 @@ RUN apk --no-cache add curl
 
 WORKDIR /root/
 
-COPY --from=builder /app/main .
+COPY --from=builder /app/bin/ ./bin/
 
-CMD ["./main"]
+# Production has one task, so the default command runs both roles until the
+# deploy runs two services.
+CMD ["./bin/dev"]

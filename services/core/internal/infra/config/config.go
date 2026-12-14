@@ -12,6 +12,7 @@ import (
 // Config holds all application configuration
 type Config struct {
 	Env           string
+	Deployables   []Deployable
 	Observability observability.Config
 	Database      platformconfig.Database
 	Auth          AuthConfig
@@ -139,14 +140,14 @@ type ExternalURLsConfig struct {
 	PinterestOAuthTokenURL string // default: https://api.pinterest.com/v5/oauth/token
 }
 
-// Load reads and validates all required environment variables
-func Load() (*Config, error) {
+// Load reads and validates all required environment variables. It stores ds in Config.Deployables.
+func Load(ds ...Deployable) (*Config, error) {
 	goEnv, err := platformconfig.LoadEnv()
 	if err != nil {
 		return nil, err
 	}
 
-	cfg := &Config{}
+	cfg := &Config{Deployables: ds}
 
 	// Database configuration
 	pool := platformconfig.PoolSize{MaxOpen: 25, MaxIdle: 5}

@@ -2,6 +2,7 @@ package workers
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -67,13 +68,17 @@ func (w *RetryWorker) Start(ctx context.Context) error {
 		case <-ctx.Done():
 			return nil
 		case <-ticker.C:
-			if err := w.processRetries(ctx); err != nil {
+			// select picks at random when both cases are ready
+			if ctx.Err() != nil {
+				return nil
+			}
+			if err := w.processRetries(ctx); err != nil && !errors.Is(err, context.Canceled) {
 				w.logger.Error(ctx, "failed to process retries", err)
 			}
-			if err := w.recoverStuckPublishing(ctx); err != nil {
+			if err := w.recoverStuckPublishing(ctx); err != nil && !errors.Is(err, context.Canceled) {
 				w.logger.Error(ctx, "failed to recover stuck publishing", err)
 			}
-			if err := w.recoverStuckUploading(ctx); err != nil {
+			if err := w.recoverStuckUploading(ctx); err != nil && !errors.Is(err, context.Canceled) {
 				w.logger.Error(ctx, "failed to recover stuck uploading", err)
 			}
 		}
@@ -100,6 +105,9 @@ func (w *RetryWorker) processRetries(ctx context.Context) error {
 	}
 
 	for postID, platformPosts := range byPost {
+		if ctx.Err() != nil {
+			return nil
+		}
 		accountID := platformPosts[0].AccountID
 
 		ctx := observability.WithFields(ctx,
@@ -139,17 +147,24 @@ func (w *RetryWorker) processRetries(ctx context.Context) error {
 			}
 		}
 
+		// One detached context serves the row writes and the parent update, so
+		// that one post stays within one limit after the stop.
+		detached, endDetach := detachBounded(ctx)
 		wroteAny := false
 		for _, rp := range platformPosts {
-			if w.retryPlatformPost(ctx, rp.PlatformPost, connByPlatform, post.Content, mediaURLs) {
+			if ctx.Err() != nil {
+				break
+			}
+			if w.retryPlatformPost(ctx, detached, rp.PlatformPost, connByPlatform, post.Content, mediaURLs) {
 				wroteAny = true
 			}
 		}
 
 		// Recalculate parent post status only if a write of this tick applied
 		if wroteAny {
-			w.resolvePostStatus(ctx, accountID, postID)
+			w.resolvePostStatus(detached, accountID, postID)
 		}
+		endDetach()
 	}
 
 	return nil
@@ -157,8 +172,11 @@ func (w *RetryWorker) processRetries(ctx context.Context) error {
 
 // retryPlatformPost claims the row, then publishes it. It returns true only if its own
 // write to the claimed row applied, so the caller touches the parent only then.
-func (w *RetryWorker) retryPlatformPost(ctx context.Context, listed store.PlatformPost, connByPlatform map[string]store.PlatformConnection, postContent string, mediaURLs []string) bool {
+func (w *RetryWorker) retryPlatformPost(ctx, detached context.Context, listed store.PlatformPost, connByPlatform map[string]store.PlatformConnection, postContent string, mediaURLs []string) bool {
 	pp, claimed, err := w.store.ClaimPlatformPostForRetry(ctx, listed.ID, time.Now())
+	// A claimed row runs to its end after the stop. A cut platform call can
+	// publish the post with no record, and the next retry publishes it again.
+	ctx = detached
 	if err != nil {
 		w.logger.Error(ctx, fmt.Sprintf("retry: failed to claim platform post %s", listed.ID), err)
 		return false
@@ -265,6 +283,33 @@ func (w *RetryWorker) failHeld(ctx context.Context, pp store.PlatformPost, errMs
 
 const stuckBatchLimit = 50
 
+// detachLimit bounds the work that runs after the stop, so that it ends
+// before Manager.Stop gives up at StopTimeout.
+const detachLimit = StopTimeout - 2*time.Second
+
+// detachBounded returns a context that ignores the cancel of ctx until
+// detachLimit has passed after that cancel. It keeps the values of ctx.
+func detachBounded(ctx context.Context) (context.Context, func()) {
+	return detachFor(ctx, detachLimit)
+}
+
+func detachFor(ctx context.Context, limit time.Duration) (context.Context, func()) {
+	detached, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	stop := context.AfterFunc(ctx, func() {
+		timer := time.NewTimer(limit)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+			cancel()
+		case <-detached.Done():
+		}
+	})
+	return detached, func() {
+		stop()
+		cancel()
+	}
+}
+
 func (w *RetryWorker) recoverStuckPublishing(ctx context.Context) error {
 	return w.recoverStuck(ctx, store.PlatformPostStatusPublishing, w.stuckThreshold,
 		w.store.GetStuckPublishingPlatformPosts, "stuck in publishing state, reset for retry", "failed to get stuck publishing posts: %w")
@@ -297,7 +342,15 @@ func (w *RetryWorker) recoverStuck(
 
 	affectedPosts := make(map[uuid.UUID]uuid.UUID) // postID -> accountID
 
+	// A row that is failed but whose parent post is not resolved is never listed
+	// as stuck again, so the parent would stay stale. The write and the parent
+	// update therefore run after the stop. The list query stays cancelable.
+	writeCtx, endDetach := detachBounded(ctx)
+	defer endDetach()
 	for _, rp := range stuck {
+		if ctx.Err() != nil {
+			break
+		}
 		attemptCount := rp.AttemptCount + 1
 		var nextRetry *time.Time
 		if attemptCount < rp.MaxAttempts {
@@ -305,7 +358,7 @@ func (w *RetryWorker) recoverStuck(
 			nextRetry = &t
 		}
 
-		applied, err := w.store.FailPlatformPost(ctx, store.FailPlatformPostParams{
+		applied, err := w.store.FailPlatformPost(writeCtx, store.FailPlatformPostParams{
 			ID:            rp.ID,
 			From:          state,
 			AttemptCount:  rp.AttemptCount,
@@ -324,7 +377,7 @@ func (w *RetryWorker) recoverStuck(
 
 	// Recalculate parent post status for affected posts
 	for postID, accountID := range affectedPosts {
-		w.resolvePostStatus(ctx, accountID, postID)
+		w.resolvePostStatus(writeCtx, accountID, postID)
 	}
 
 	return nil

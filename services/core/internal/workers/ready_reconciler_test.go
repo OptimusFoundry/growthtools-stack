@@ -1,6 +1,7 @@
 package workers
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -16,6 +17,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap/zapcore"
 )
 
 func TestReadyReconciler_Advance(t *testing.T) {
@@ -623,6 +625,115 @@ func TestReadyReconciler_AdvanceInsertFailure(t *testing.T) {
 			assert.Equal(t, tt.wantInserts, writer.insertCalls, "inserts attempted")
 			assert.Equal(t, tt.wantCommits, txCounter.commits.Load(), "commits")
 			assert.Equal(t, tt.wantRollbacks, txCounter.rollbacks.Load(), "rollbacks")
+		})
+	}
+}
+
+func TestReadyReconciler_StopDuringCheck(t *testing.T) {
+	t.Parallel()
+
+	accountID := uuid.New()
+	postID := uuid.New()
+	firstRowID := uuid.New()
+	secondRowID := uuid.New()
+	handle := json.RawMessage(`{"items":[]}`)
+	awaitingRow := func(id uuid.UUID) store.RetryablePlatformPost {
+		return store.RetryablePlatformPost{
+			PlatformPost: store.PlatformPost{
+				ID: id, PostID: postID, Platform: "x", Status: store.PlatformPostStatusAwaitingMedia,
+				MaxAttempts: 3, MediaHandle: &handle, UpdatedAt: time.Now(),
+			},
+			AccountID: accountID,
+		}
+	}
+
+	tests := []struct {
+		name string
+		rows []store.RetryablePlatformPost
+	}{
+		{
+			name: "the checked row is advanced on a live context and the second row is not taken",
+			rows: []store.RetryablePlatformPost{awaitingRow(firstRowID), awaitingRow(secondRowID)},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := context.WithCancel(context.Background())
+			t.Cleanup(cancel)
+
+			var transitionCtxErr error
+			readyTx := &fakeTx{}
+			asyncStore := &mockAsyncStore{
+				mockPublishStore: mockPublishStore{
+					beginTx: readyTx.begin,
+					listPlatformConnectionsByAccount: func(context.Context, uuid.UUID) ([]store.PlatformConnection, error) {
+						return []store.PlatformConnection{{Platform: "x", AccessToken: "tok", AccountID: accountID}}, nil
+					},
+				},
+				listPlatformPostsAwaitingMedia: func(context.Context, int) ([]store.RetryablePlatformPost, error) {
+					return tt.rows, nil
+				},
+				transitionPlatformPost: func(transitionCtx context.Context, params store.TransitionPlatformPostParams) (store.PlatformPost, bool, error) {
+					transitionCtxErr = transitionCtx.Err()
+					return store.PlatformPost{ID: params.ID, Status: params.To}, true, nil
+				},
+			}
+			asyncAdapter := &mockAsyncAdapter{
+				checkReadyFn: func(_ context.Context, readyHandle json.RawMessage, _ store.PlatformConnection) (bool, json.RawMessage, error) {
+					cancel()
+					return true, readyHandle, nil
+				},
+			}
+			outboxWriter := &mockOutboxWriter{}
+			registry := adapters.NewAdapterRegistry(map[string]adapters.PlatformAdapter{"x": asyncAdapter})
+			reconciler := NewReadyReconciler(asyncStore, outboxWriter, registry, &mockTokenRefresher{}, observability.NewLogger())
+
+			err := reconciler.tick(ctx)
+
+			require.NoError(t, err)
+			assert.Equal(t, 1, asyncAdapter.checkCalls, "one CheckReady call")
+			require.Len(t, outboxWriter.events, 1, "one event")
+			assert.Equal(t, "platform.publish.ready", outboxWriter.events[0].Type)
+			assert.Equal(t, firstRowID.String(), outboxWriter.events[0].Key)
+			require.Len(t, asyncStore.transitionCalls, 1, "one transition")
+			assert.NoError(t, transitionCtxErr, "the context of the transition")
+			assert.Equal(t, int32(1), readyTx.commits.Load(), "the transition and the event commit together")
+		})
+	}
+}
+
+func TestReadyReconciler_StartStopsOnCancel(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name     string
+		interval time.Duration
+	}{
+		{name: "Start returns nil and logs no error when the context is cancelled", interval: time.Millisecond},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			logBuffer := &lockedLogBuffer{}
+			reconciler := NewReadyReconciler(&mockAsyncStore{}, &mockOutboxWriter{}, adapters.NewAdapterRegistry(nil), &mockTokenRefresher{}, observability.NewLoggerTo(logBuffer, zapcore.InfoLevel))
+			reconciler.interval = tt.interval
+
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+			startDone := make(chan struct{})
+			var startErr error
+			go func() {
+				defer close(startDone)
+				startErr = reconciler.Start(ctx)
+			}()
+			waitClosed(t, startDone, "Start")
+
+			require.NoError(t, startErr)
+			assert.Equal(t, "ready-reconciler", reconciler.Name())
+			assert.NotContains(t, string(bytes.Join(logBuffer.lines(), []byte("\n"))), `"level":"error"`)
 		})
 	}
 }
