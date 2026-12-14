@@ -24,6 +24,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { isS3Enabled, runCapture, s3BucketName } from "./capture.ts";
 import { startKafkaBridge } from "./kafka.ts";
+import { shouldExitOnFatal } from "./kafka-logic.ts";
 import type { ExplorationPlan } from "./types.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -156,10 +157,21 @@ server.listen(port, () => {
 // empty (local dev without Kafka) it just logs and exits; the HTTP endpoint
 // still works.
 let stopping = false;
-const bridgeReady = startKafkaBridge(() => stopping).catch((err: unknown) => {
-	console.error("[kafka] bridge failed to start:", err);
-	return null;
-});
+
+// Exit so that ECS replaces the task: /health stays 200 while no capture
+// request is consumed.
+function onFatal(err: unknown, willRestart: boolean): void {
+	if (!willRestart) console.error("[kafka] fatal error:", err);
+	if (!shouldExitOnFatal({ stopping, willRestart })) return;
+	process.exit(1);
+}
+
+const bridgeReady = startKafkaBridge(() => stopping, onFatal).catch(
+	(err: unknown) => {
+		onFatal(err, false);
+		return null;
+	},
+);
 
 async function shutdown(signal: string): Promise<void> {
 	if (stopping) return;

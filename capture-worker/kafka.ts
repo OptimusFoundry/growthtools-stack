@@ -34,6 +34,7 @@ export interface KafkaBridge {
 
 export async function startKafkaBridge(
 	shouldStop: () => boolean,
+	onFatal: (err: unknown, willRestart: boolean) => void,
 ): Promise<KafkaBridge | null> {
 	const brokers = (process.env.KAFKA_BROKERS ?? "")
 		.split(",")
@@ -85,6 +86,10 @@ export async function startKafkaBridge(
 		sessionTimeout: 300_000, // 5 min — at broker-side group.max.session.timeout.ms default
 		rebalanceTimeout: 300_000,
 		heartbeatInterval: 10_000,
+	});
+
+	consumer.on(consumer.events.CRASH, ({ payload }) => {
+		onFatal(payload.error, payload.restart);
 	});
 
 	await producer.connect();

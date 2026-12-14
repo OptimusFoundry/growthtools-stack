@@ -199,6 +199,15 @@ export function buildResultMessage(
 	};
 }
 
+// A stop in progress ends with exit code 0, so a fatal error then must not
+// turn it into 1. A crash that kafkajs restarts needs no action from us.
+export function shouldExitOnFatal(opts: {
+	stopping: boolean;
+	willRestart: boolean;
+}): boolean {
+	return !opts.stopping && !opts.willRestart;
+}
+
 export interface SendWithRetryOptions<T> {
 	message: T;
 	send: (message: T) => Promise<void>;

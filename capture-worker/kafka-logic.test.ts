@@ -4,6 +4,7 @@ import {
 	buildResultMessage,
 	parseCaptureRequest,
 	sendWithRetry,
+	shouldExitOnFatal,
 	topicsToCreate,
 } from "./kafka-logic.ts";
 import type { IncomingHeaders } from "./kafka-logic.ts";
@@ -149,6 +150,22 @@ test("topics to create", () => {
 		assert.equal(t.numPartitions, 3);
 		assert.equal(t.replicationFactor, 1);
 		assert.equal("configEntries" in t, false);
+	}
+});
+
+test("fatal error exit decision", () => {
+	const cases = [
+		{ stopping: false, willRestart: false, want: true },
+		{ stopping: false, willRestart: true, want: false },
+		{ stopping: true, willRestart: false, want: false },
+		{ stopping: true, willRestart: true, want: false },
+	];
+	for (const { stopping, willRestart, want } of cases) {
+		assert.equal(
+			shouldExitOnFatal({ stopping, willRestart }),
+			want,
+			`stopping=${stopping} willRestart=${willRestart}`,
+		);
 	}
 });
 
