@@ -41,7 +41,7 @@ RETURNING id, platform_post_id, platform, impressions, likes, comments, shares, 
 
 func (s *Store) RecordPostAnalytics(ctx context.Context, params RecordPostAnalyticsParams) (PostAnalytics, error) {
 	var pa PostAnalytics
-	err := s.db.GetContext(ctx, &pa, sqlRecordPostAnalytics,
+	err := s.q(ctx).GetContext(ctx, &pa, sqlRecordPostAnalytics,
 		params.PlatformPostID, params.Platform,
 		params.Impressions, params.Likes, params.Comments, params.Shares, params.Clicks)
 	if err != nil {
@@ -59,7 +59,7 @@ ORDER BY collected_at DESC
 
 func (s *Store) GetAnalyticsByPlatformPost(ctx context.Context, platformPostID uuid.UUID) ([]PostAnalytics, error) {
 	analytics := make([]PostAnalytics, 0)
-	err := s.db.SelectContext(ctx, &analytics, sqlGetAnalyticsByPlatformPost, platformPostID)
+	err := s.q(ctx).SelectContext(ctx, &analytics, sqlGetAnalyticsByPlatformPost, platformPostID)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get analytics by platform post: %w", err)
 	}
@@ -114,7 +114,7 @@ ORDER BY pp.created_at ASC
 
 func (s *Store) GetLatestAnalyticsByPost(ctx context.Context, postID uuid.UUID) ([]PlatformPostLatest, error) {
 	rows := make([]PlatformPostLatest, 0)
-	err := s.db.SelectContext(ctx, &rows, sqlGetLatestAnalyticsByPost, postID)
+	err := s.q(ctx).SelectContext(ctx, &rows, sqlGetLatestAnalyticsByPost, postID)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get latest analytics by post: %w", err)
 	}
@@ -146,7 +146,7 @@ AND pa.collected_at >= $2 AND pa.collected_at <= $3
 
 func (s *Store) GetAnalyticsOverview(ctx context.Context, accountID uuid.UUID, from, to time.Time) (AnalyticsOverview, error) {
 	var overview AnalyticsOverview
-	err := s.db.GetContext(ctx, &overview, sqlGetAnalyticsOverview, accountID, from, to)
+	err := s.q(ctx).GetContext(ctx, &overview, sqlGetAnalyticsOverview, accountID, from, to)
 	if err != nil {
 		return AnalyticsOverview{}, fmt.Errorf("failed to get analytics overview: %w", err)
 	}
@@ -182,7 +182,7 @@ ORDER BY date ASC
 
 func (s *Store) GetAnalyticsTimeSeries(ctx context.Context, accountID uuid.UUID, from, to time.Time) ([]AnalyticsTimeSeries, error) {
 	series := make([]AnalyticsTimeSeries, 0)
-	err := s.db.SelectContext(ctx, &series, sqlGetAnalyticsTimeSeries, accountID, from, to)
+	err := s.q(ctx).SelectContext(ctx, &series, sqlGetAnalyticsTimeSeries, accountID, from, to)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get analytics time series: %w", err)
 	}
@@ -218,7 +218,7 @@ ORDER BY impressions DESC
 
 func (s *Store) GetAnalyticsByPlatform(ctx context.Context, accountID uuid.UUID, from, to time.Time) ([]PlatformAnalytics, error) {
 	analytics := make([]PlatformAnalytics, 0)
-	err := s.db.SelectContext(ctx, &analytics, sqlGetAnalyticsByPlatform, accountID, from, to)
+	err := s.q(ctx).SelectContext(ctx, &analytics, sqlGetAnalyticsByPlatform, accountID, from, to)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get analytics by platform: %w", err)
 	}

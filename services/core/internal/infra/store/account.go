@@ -67,7 +67,7 @@ RETURNING id, name, slug, owner_user_id, plan, status, stripe_customer_id, trial
 // CreateAccount creates a new account
 func (s *Store) CreateAccount(ctx context.Context, params CreateAccountParams) (Account, error) {
 	var account Account
-	err := s.db.GetContext(ctx, &account, sqlCreateAccount,
+	err := s.q(ctx).GetContext(ctx, &account, sqlCreateAccount,
 		params.Name,
 		params.Slug,
 		params.OwnerUserID,
@@ -89,7 +89,7 @@ WHERE id = $1 AND deleted_at IS NULL
 // GetAccountByID retrieves an account by ID
 func (s *Store) GetAccountByID(ctx context.Context, accountID uuid.UUID) (Account, error) {
 	var account Account
-	err := s.db.GetContext(ctx, &account, sqlGetAccountByID, accountID)
+	err := s.q(ctx).GetContext(ctx, &account, sqlGetAccountByID, accountID)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return Account{}, ErrNotFound
@@ -108,7 +108,7 @@ WHERE slug = $1 AND deleted_at IS NULL
 // GetAccountBySlug retrieves an account by slug
 func (s *Store) GetAccountBySlug(ctx context.Context, slug string) (Account, error) {
 	var account Account
-	err := s.db.GetContext(ctx, &account, sqlGetAccountBySlug, slug)
+	err := s.q(ctx).GetContext(ctx, &account, sqlGetAccountBySlug, slug)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return Account{}, ErrNotFound
@@ -128,7 +128,7 @@ ORDER BY created_at DESC
 // GetAccountsByOwnerUserID retrieves all accounts owned by a user
 func (s *Store) GetAccountsByOwnerUserID(ctx context.Context, userID uuid.UUID) ([]Account, error) {
 	accounts := make([]Account, 0)
-	err := s.db.SelectContext(ctx, &accounts, sqlGetAccountsByOwnerUserID, userID)
+	err := s.q(ctx).SelectContext(ctx, &accounts, sqlGetAccountsByOwnerUserID, userID)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get accounts by owner user id: %w", err)
 	}
@@ -150,7 +150,7 @@ RETURNING id, name, slug, owner_user_id, plan, status, stripe_customer_id, trial
 // UpdateAccount updates an account
 func (s *Store) UpdateAccount(ctx context.Context, accountID uuid.UUID, params UpdateAccountParams) (Account, error) {
 	var account Account
-	err := s.db.GetContext(ctx, &account, sqlUpdateAccount,
+	err := s.q(ctx).GetContext(ctx, &account, sqlUpdateAccount,
 		accountID,
 		params.Name,
 		params.Plan,
@@ -174,7 +174,7 @@ WHERE id = $1 AND deleted_at IS NULL
 
 // DeleteAccount soft deletes an account
 func (s *Store) DeleteAccount(ctx context.Context, accountID uuid.UUID) error {
-	res, err := s.db.ExecContext(ctx, sqlDeleteAccount, accountID)
+	res, err := s.q(ctx).ExecContext(ctx, sqlDeleteAccount, accountID)
 	if err != nil {
 		return fmt.Errorf("failed to delete account: %w", err)
 	}
@@ -199,7 +199,7 @@ WHERE id = $1 AND deleted_at IS NULL
 
 // UpdateAccountStripeCustomerID updates the Stripe customer ID for an account
 func (s *Store) UpdateAccountStripeCustomerID(ctx context.Context, accountID uuid.UUID, stripeCustomerID string) error {
-	res, err := s.db.ExecContext(ctx, sqlUpdateAccountStripeCustomerID, accountID, stripeCustomerID)
+	res, err := s.q(ctx).ExecContext(ctx, sqlUpdateAccountStripeCustomerID, accountID, stripeCustomerID)
 	if err != nil {
 		return fmt.Errorf("failed to update account stripe customer id: %w", err)
 	}
@@ -236,7 +236,7 @@ RETURNING id, account_id, user_id, role, permissions, invited_by, invited_at, jo
 // CreateTeamMember adds a team member to an account
 func (s *Store) CreateTeamMember(ctx context.Context, params CreateTeamMemberParams) (TeamMember, error) {
 	var teamMember TeamMember
-	err := s.db.GetContext(ctx, &teamMember, sqlCreateTeamMember,
+	err := s.q(ctx).GetContext(ctx, &teamMember, sqlCreateTeamMember,
 		params.AccountID,
 		params.UserID,
 		params.Role,
@@ -258,7 +258,7 @@ ORDER BY created_at DESC
 // GetTeamMembersByAccountID retrieves all team members for an account
 func (s *Store) GetTeamMembersByAccountID(ctx context.Context, accountID uuid.UUID) ([]TeamMember, error) {
 	members := make([]TeamMember, 0)
-	err := s.db.SelectContext(ctx, &members, sqlGetTeamMembersByAccountID, accountID)
+	err := s.q(ctx).SelectContext(ctx, &members, sqlGetTeamMembersByAccountID, accountID)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get team members: %w", err)
 	}
@@ -274,7 +274,7 @@ WHERE account_id = $1 AND user_id = $2
 // GetTeamMemberByAccountAndUserID retrieves a specific team member
 func (s *Store) GetTeamMemberByAccountAndUserID(ctx context.Context, accountID, userID uuid.UUID) (TeamMember, error) {
 	var member TeamMember
-	err := s.db.GetContext(ctx, &member, sqlGetTeamMemberByAccountAndUserID, accountID, userID)
+	err := s.q(ctx).GetContext(ctx, &member, sqlGetTeamMemberByAccountAndUserID, accountID, userID)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return TeamMember{}, ErrNotFound
@@ -292,7 +292,7 @@ WHERE account_id = $1 AND user_id = $2
 
 // UpdateTeamMemberRole updates a team member's role
 func (s *Store) UpdateTeamMemberRole(ctx context.Context, accountID, userID uuid.UUID, role string) error {
-	res, err := s.db.ExecContext(ctx, sqlUpdateTeamMemberRole, accountID, userID, role)
+	res, err := s.q(ctx).ExecContext(ctx, sqlUpdateTeamMemberRole, accountID, userID, role)
 	if err != nil {
 		return fmt.Errorf("failed to update team member role: %w", err)
 	}
@@ -316,7 +316,7 @@ WHERE account_id = $1 AND user_id = $2
 
 // DeleteTeamMember removes a team member from an account
 func (s *Store) DeleteTeamMember(ctx context.Context, accountID, userID uuid.UUID) error {
-	res, err := s.db.ExecContext(ctx, sqlDeleteTeamMember, accountID, userID)
+	res, err := s.q(ctx).ExecContext(ctx, sqlDeleteTeamMember, accountID, userID)
 	if err != nil {
 		return fmt.Errorf("failed to delete team member: %w", err)
 	}

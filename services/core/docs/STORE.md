@@ -6,14 +6,15 @@ All store code lives in `services/core/internal/infra/store/`.
 
 ```go
 type Store struct {
-    db     *sqlx.DB
+    db     *sqlx.DB // tests and raw access only
+    pool   *platformdb.Pool
     logger *observability.Logger
 }
 
 // Pointer receivers on ALL Store methods
 func (s *Store) GetUserByID(ctx context.Context, id uuid.UUID) (User, error) {
     var user User
-    err := s.db.GetContext(ctx, &user, sqlGetUserByID, id)
+    err := s.q(ctx).GetContext(ctx, &user, sqlGetUserByID, id)
     if err != nil {
         if errors.Is(err, sql.ErrNoRows) {
             return User{}, ErrNotFound
@@ -22,6 +23,22 @@ func (s *Store) GetUserByID(ctx context.Context, id uuid.UUID) (User, error) {
     }
     return user, nil
 }
+```
+
+## Queries and Transactions
+
+Every query goes through `s.q(ctx)`. It returns the transaction that `ctx` carries, or else the pool. Do not call `s.db` in a store method.
+
+To change several rows in one transaction, call `s.BeginTx(ctx)`. It returns a context that carries the transaction and a handle. The caller ends it with `Commit` or `Rollback`, and the store never does. If `ctx` already carries a transaction, `BeginTx` joins it. The handle of a joined call does nothing on `Commit` and `Rollback`, so only the caller that opened the transaction ends it.
+
+```go
+txCtx, tx, err := s.BeginTx(ctx)
+if err != nil {
+    return err
+}
+defer func() { _ = tx.Rollback() }()
+// call store methods with txCtx
+return tx.Commit()
 ```
 
 ## SQL Query Constants
@@ -52,7 +69,7 @@ Rules:
 // ❌ BAD — returns null on empty result
 func (s *Store) ListPosts(ctx context.Context, accountID uuid.UUID) ([]Post, error) {
     var posts []Post
-    if err := s.db.SelectContext(ctx, &posts, sqlListPosts, accountID); err != nil {
+    if err := s.q(ctx).SelectContext(ctx, &posts, sqlListPosts, accountID); err != nil {
         return nil, fmt.Errorf("failed to list posts: %w", err)
     }
     return posts, nil
@@ -61,7 +78,7 @@ func (s *Store) ListPosts(ctx context.Context, accountID uuid.UUID) ([]Post, err
 // ✅ GOOD — always returns []
 func (s *Store) ListPosts(ctx context.Context, accountID uuid.UUID) ([]Post, error) {
     posts := make([]Post, 0)
-    if err := s.db.SelectContext(ctx, &posts, sqlListPosts, accountID); err != nil {
+    if err := s.q(ctx).SelectContext(ctx, &posts, sqlListPosts, accountID); err != nil {
         return nil, fmt.Errorf("failed to list posts: %w", err)
     }
     return posts, nil
@@ -82,7 +99,7 @@ WHERE id = $1 AND account_id = $2 AND deleted_at IS NULL
 `
 
 func (s *Store) DeletePost(ctx context.Context, accountID, id uuid.UUID) error {
-    result, err := s.db.ExecContext(ctx, sqlDeletePost, id, accountID)
+    result, err := s.q(ctx).ExecContext(ctx, sqlDeletePost, id, accountID)
     if err != nil {
         return fmt.Errorf("failed to delete post: %w", err)
     }
@@ -111,7 +128,7 @@ RETURNING id, account_id, content, created_at, updated_at, deleted_at
 
 func (s *Store) UpdatePost(ctx context.Context, accountID, id uuid.UUID, content *string) (Post, error) {
     var result Post
-    err := s.db.GetContext(ctx, &result, sqlUpdatePost, id, accountID, content)
+    err := s.q(ctx).GetContext(ctx, &result, sqlUpdatePost, id, accountID, content)
     if err != nil {
         if errors.Is(err, sql.ErrNoRows) {
             return Post{}, ErrNotFound

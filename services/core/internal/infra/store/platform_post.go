@@ -59,7 +59,7 @@ RETURNING ` + platformPostColumns
 
 func (s *Store) CreatePlatformPost(ctx context.Context, params CreatePlatformPostParams) (PlatformPost, error) {
 	var pp PlatformPost
-	err := s.db.GetContext(ctx, &pp, sqlCreatePlatformPost, params.PostID, params.Platform, params.Content, params.ThreadSegments)
+	err := s.q(ctx).GetContext(ctx, &pp, sqlCreatePlatformPost, params.PostID, params.Platform, params.Content, params.ThreadSegments)
 	if err != nil {
 		return PlatformPost{}, fmt.Errorf("failed to create platform post: %w", err)
 	}
@@ -75,7 +75,7 @@ ORDER BY created_at ASC
 
 func (s *Store) GetPlatformPostsByPostID(ctx context.Context, postID uuid.UUID) ([]PlatformPost, error) {
 	posts := make([]PlatformPost, 0)
-	err := s.db.SelectContext(ctx, &posts, sqlGetPlatformPostsByPostID, postID)
+	err := s.q(ctx).SelectContext(ctx, &posts, sqlGetPlatformPostsByPostID, postID)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get platform posts: %w", err)
 	}
@@ -90,7 +90,7 @@ WHERE id = $1
 
 func (s *Store) GetPlatformPostByID(ctx context.Context, id uuid.UUID) (PlatformPost, error) {
 	var pp PlatformPost
-	err := s.db.GetContext(ctx, &pp, sqlGetPlatformPostByID, id)
+	err := s.q(ctx).GetContext(ctx, &pp, sqlGetPlatformPostByID, id)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return PlatformPost{}, ErrNotFound
@@ -114,7 +114,7 @@ WHERE id = $1
 `
 
 func (s *Store) UpdatePlatformPostStatus(ctx context.Context, id uuid.UUID, status string, platformPostID *string, publishedAt any, errorMessage *string, attemptCount *int, nextRetryAt *time.Time, lastAttemptAt *time.Time) error {
-	res, err := s.db.ExecContext(ctx, sqlUpdatePlatformPostStatus, id, status, platformPostID, publishedAt, errorMessage, attemptCount, nextRetryAt, lastAttemptAt)
+	res, err := s.q(ctx).ExecContext(ctx, sqlUpdatePlatformPostStatus, id, status, platformPostID, publishedAt, errorMessage, attemptCount, nextRetryAt, lastAttemptAt)
 	if err != nil {
 		return fmt.Errorf("failed to update platform post status: %w", err)
 	}
@@ -146,7 +146,7 @@ WHERE id = $1
 // caller already claimed it, the row is already published, or the id
 // does not exist.
 func (s *Store) ClaimPlatformPostForPublishing(ctx context.Context, id uuid.UUID) (bool, error) {
-	res, err := s.db.ExecContext(ctx, sqlClaimPlatformPostForPublishing, id)
+	res, err := s.q(ctx).ExecContext(ctx, sqlClaimPlatformPostForPublishing, id)
 	if err != nil {
 		return false, fmt.Errorf("failed to claim platform post for publishing: %w", err)
 	}
@@ -164,7 +164,7 @@ WHERE id = $1
 `
 
 func (s *Store) UpdatePlatformPostEngagement(ctx context.Context, id uuid.UUID, engagement JSONB) error {
-	res, err := s.db.ExecContext(ctx, sqlUpdatePlatformPostEngagement, id, engagement)
+	res, err := s.q(ctx).ExecContext(ctx, sqlUpdatePlatformPostEngagement, id, engagement)
 	if err != nil {
 		return fmt.Errorf("failed to update platform post engagement: %w", err)
 	}
@@ -184,7 +184,7 @@ WHERE post_id = $1
 `
 
 func (s *Store) DeletePlatformPostsByPostID(ctx context.Context, postID uuid.UUID) error {
-	_, err := s.db.ExecContext(ctx, sqlDeletePlatformPostsByPostID, postID)
+	_, err := s.q(ctx).ExecContext(ctx, sqlDeletePlatformPostsByPostID, postID)
 	if err != nil {
 		return fmt.Errorf("failed to delete platform posts: %w", err)
 	}
@@ -210,7 +210,7 @@ LIMIT $2
 
 func (s *Store) GetRetryablePlatformPosts(ctx context.Context, now time.Time, limit int) ([]RetryablePlatformPost, error) {
 	posts := make([]RetryablePlatformPost, 0)
-	err := s.db.SelectContext(ctx, &posts, sqlGetRetryablePlatformPosts, now, limit)
+	err := s.q(ctx).SelectContext(ctx, &posts, sqlGetRetryablePlatformPosts, now, limit)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get retryable platform posts: %w", err)
 	}
@@ -234,7 +234,7 @@ LIMIT $2
 
 func (s *Store) GetStuckPublishingPlatformPosts(ctx context.Context, stuckBefore time.Time, limit int) ([]RetryablePlatformPost, error) {
 	posts := make([]RetryablePlatformPost, 0)
-	err := s.db.SelectContext(ctx, &posts, sqlGetStuckPublishingPlatformPosts, stuckBefore, limit)
+	err := s.q(ctx).SelectContext(ctx, &posts, sqlGetStuckPublishingPlatformPosts, stuckBefore, limit)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get stuck publishing platform posts: %w", err)
 	}
@@ -258,7 +258,7 @@ WHERE id = $1
 // SetPlatformPostQueued moves a row into the async pipeline. Called by
 // the dispatcher right after writing platform.publish.requested.
 func (s *Store) SetPlatformPostQueued(ctx context.Context, id uuid.UUID) error {
-	res, err := s.db.ExecContext(ctx, sqlSetPlatformPostQueued, id)
+	res, err := s.q(ctx).ExecContext(ctx, sqlSetPlatformPostQueued, id)
 	if err != nil {
 		return fmt.Errorf("failed to mark platform post queued: %w", err)
 	}
@@ -284,7 +284,7 @@ WHERE id = $1
 // flips status into the reconciler-owned state. handle is an opaque
 // JSON blob — the uploader adapter decides the shape.
 func (s *Store) SetPlatformPostAwaitingMedia(ctx context.Context, id uuid.UUID, handle json.RawMessage) error {
-	res, err := s.db.ExecContext(ctx, sqlSetPlatformPostAwaitingMedia, id, handle)
+	res, err := s.q(ctx).ExecContext(ctx, sqlSetPlatformPostAwaitingMedia, id, handle)
 	if err != nil {
 		return fmt.Errorf("failed to mark platform post awaiting_media: %w", err)
 	}
@@ -311,7 +311,7 @@ WHERE id = $1
 // awaiting_media) or updated (X returns a refreshed processing_info
 // block on STATUS calls — keeping it for debugability).
 func (s *Store) SetPlatformPostMediaReady(ctx context.Context, id uuid.UUID, handle json.RawMessage) error {
-	res, err := s.db.ExecContext(ctx, sqlSetPlatformPostMediaReady, id, handle)
+	res, err := s.q(ctx).ExecContext(ctx, sqlSetPlatformPostMediaReady, id, handle)
 	if err != nil {
 		return fmt.Errorf("failed to mark platform post media_ready: %w", err)
 	}
@@ -342,7 +342,7 @@ LIMIT $1
 // before fresh ones. Limit keeps each tick bounded.
 func (s *Store) ListPlatformPostsAwaitingMedia(ctx context.Context, limit int) ([]RetryablePlatformPost, error) {
 	posts := make([]RetryablePlatformPost, 0)
-	if err := s.db.SelectContext(ctx, &posts, sqlListPlatformPostsAwaitingMedia, limit); err != nil {
+	if err := s.q(ctx).SelectContext(ctx, &posts, sqlListPlatformPostsAwaitingMedia, limit); err != nil {
 		return nil, fmt.Errorf("failed to list platform posts awaiting media: %w", err)
 	}
 	return posts, nil
@@ -362,7 +362,7 @@ WHERE post_id = $1
 `
 
 func (s *Store) ResetPlatformPostsForRetry(ctx context.Context, postID uuid.UUID) error {
-	_, err := s.db.ExecContext(ctx, sqlResetPlatformPostsForRetry, postID)
+	_, err := s.q(ctx).ExecContext(ctx, sqlResetPlatformPostsForRetry, postID)
 	if err != nil {
 		return fmt.Errorf("failed to reset platform posts for retry: %w", err)
 	}
@@ -391,7 +391,7 @@ LIMIT 500
 
 func (s *Store) GetPublishedPlatformPostsForAnalytics(ctx context.Context, cutoff time.Time) ([]RetryablePlatformPost, error) {
 	posts := make([]RetryablePlatformPost, 0)
-	err := s.db.SelectContext(ctx, &posts, sqlGetPublishedPlatformPostsForAnalytics, cutoff)
+	err := s.q(ctx).SelectContext(ctx, &posts, sqlGetPublishedPlatformPostsForAnalytics, cutoff)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get published platform posts for analytics: %w", err)
 	}
@@ -408,7 +408,7 @@ WHERE id = $1 AND analytics_unavailable_at IS NULL
 // collection stops querying for it (e.g. after the platform returns not-found).
 // Idempotent: no-op if already marked.
 func (s *Store) MarkPlatformPostAnalyticsUnavailable(ctx context.Context, id uuid.UUID) error {
-	_, err := s.db.ExecContext(ctx, sqlMarkPlatformPostAnalyticsUnavailable, id)
+	_, err := s.q(ctx).ExecContext(ctx, sqlMarkPlatformPostAnalyticsUnavailable, id)
 	if err != nil {
 		return fmt.Errorf("failed to mark platform post analytics unavailable: %w", err)
 	}

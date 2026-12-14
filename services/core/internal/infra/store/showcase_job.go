@@ -59,7 +59,7 @@ RETURNING id, account_id, brief, component_name, story_ids, status, error, post_
 // CreateShowcaseJob inserts a new showcase job.
 func (s *Store) CreateShowcaseJob(ctx context.Context, params CreateShowcaseJobParams) (ShowcaseJob, error) {
 	var job ShowcaseJob
-	err := s.db.GetContext(ctx, &job, sqlCreateShowcaseJob,
+	err := s.q(ctx).GetContext(ctx, &job, sqlCreateShowcaseJob,
 		params.AccountID, params.Brief, params.ComponentName, StringArray(params.StoryIDs))
 	if err != nil {
 		return ShowcaseJob{}, fmt.Errorf("failed to create showcase job: %w", err)
@@ -76,7 +76,7 @@ WHERE id = $1 AND deleted_at IS NULL
 // GetShowcaseJobForDraft fetches a showcase job by ID for draft generation.
 func (s *Store) GetShowcaseJobForDraft(ctx context.Context, jobID uuid.UUID) (ShowcaseJobForDraft, error) {
 	var row ShowcaseJobForDraft
-	err := s.db.GetContext(ctx, &row, sqlGetShowcaseJobForDraft, jobID)
+	err := s.q(ctx).GetContext(ctx, &row, sqlGetShowcaseJobForDraft, jobID)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return ShowcaseJobForDraft{}, ErrNotFound
@@ -94,7 +94,7 @@ WHERE id = $1 AND deleted_at IS NULL
 
 // UpdateShowcaseJobStatus sets the status of a showcase job.
 func (s *Store) UpdateShowcaseJobStatus(ctx context.Context, jobID uuid.UUID, status string) error {
-	res, err := s.db.ExecContext(ctx, sqlUpdateShowcaseJobStatus, jobID, status)
+	res, err := s.q(ctx).ExecContext(ctx, sqlUpdateShowcaseJobStatus, jobID, status)
 	if err != nil {
 		return fmt.Errorf("failed to update showcase job status: %w", err)
 	}
@@ -116,7 +116,7 @@ WHERE id = $1 AND deleted_at IS NULL
 
 // UpdateShowcaseJobCapture sets the capture output and transitions the job to "drafting".
 func (s *Store) UpdateShowcaseJobCapture(ctx context.Context, jobID uuid.UUID, captureOutput json.RawMessage) error {
-	res, err := s.db.ExecContext(ctx, sqlUpdateShowcaseJobCapture, jobID, captureOutput)
+	res, err := s.q(ctx).ExecContext(ctx, sqlUpdateShowcaseJobCapture, jobID, captureOutput)
 	if err != nil {
 		return fmt.Errorf("failed to update showcase job capture: %w", err)
 	}
@@ -139,7 +139,7 @@ WHERE id = $1 AND deleted_at IS NULL
 // UpdateShowcaseJobPostID links a showcase job to its generated post and
 // transitions the job to "done".
 func (s *Store) UpdateShowcaseJobPostID(ctx context.Context, jobID, postID uuid.UUID) error {
-	res, err := s.db.ExecContext(ctx, sqlUpdateShowcaseJobPostID, jobID, postID)
+	res, err := s.q(ctx).ExecContext(ctx, sqlUpdateShowcaseJobPostID, jobID, postID)
 	if err != nil {
 		return fmt.Errorf("failed to update showcase job post_id: %w", err)
 	}
@@ -161,7 +161,7 @@ WHERE id = $1 AND deleted_at IS NULL
 
 // UpdateShowcaseJobFailed records a failure on a showcase job.
 func (s *Store) UpdateShowcaseJobFailed(ctx context.Context, jobID uuid.UUID, errMsg string) error {
-	res, err := s.db.ExecContext(ctx, sqlUpdateShowcaseJobFailed, jobID, errMsg)
+	res, err := s.q(ctx).ExecContext(ctx, sqlUpdateShowcaseJobFailed, jobID, errMsg)
 	if err != nil {
 		return fmt.Errorf("failed to update showcase job failed: %w", err)
 	}

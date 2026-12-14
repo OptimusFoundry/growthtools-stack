@@ -74,7 +74,7 @@ WHERE pfl.plan_id = $1
 // GetPlanFeaturesWithLimitsByPriceID retrieves all features and their limits for a given price
 func (s *Store) GetPlanFeaturesWithLimitsByPriceID(ctx context.Context, priceID uuid.UUID) ([]PlanFeatureWithLimit, error) {
 	results := make([]PlanFeatureWithLimit, 0)
-	err := s.db.SelectContext(ctx, &results, sqlGetPlanFeaturesWithLimitsByPriceID, priceID)
+	err := s.q(ctx).SelectContext(ctx, &results, sqlGetPlanFeaturesWithLimitsByPriceID, priceID)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get plan features with limits: %w", err)
 	}
@@ -90,7 +90,7 @@ WHERE id = $1 AND deleted_at IS NULL
 // GetPriceDescriptionByID retrieves the price description for a given price ID
 func (s *Store) GetPriceDescriptionByID(ctx context.Context, priceID uuid.UUID) (string, error) {
 	var description string
-	err := s.db.GetContext(ctx, &description, sqlGetPriceDescriptionByID, priceID)
+	err := s.q(ctx).GetContext(ctx, &description, sqlGetPriceDescriptionByID, priceID)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return "", ErrNotFound
@@ -186,7 +186,7 @@ LIMIT 1
 func (s *Store) GetFreeTierInfo(ctx context.Context) (TierInfo, error) {
 	// Get the free price ID
 	var freePriceID uuid.UUID
-	err := s.db.GetContext(ctx, &freePriceID, sqlGetFreePriceID)
+	err := s.q(ctx).GetContext(ctx, &freePriceID, sqlGetFreePriceID)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			// Return default free tier if not configured in DB

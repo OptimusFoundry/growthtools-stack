@@ -37,7 +37,7 @@ ORDER BY day ASC
 // the frontend fills gaps.
 func (s *Store) GetCalendarStatusCounts(ctx context.Context, params CalendarParams) ([]CalendarStatusRow, error) {
 	rows := make([]CalendarStatusRow, 0)
-	err := s.db.SelectContext(ctx, &rows, sqlCalendarStatusCounts,
+	err := s.q(ctx).SelectContext(ctx, &rows, sqlCalendarStatusCounts,
 		params.AccountID, params.Year, params.Month)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get calendar status counts: %w", err)
@@ -71,7 +71,7 @@ ORDER BY day ASC, pp.platform ASC
 // pair that has at least one platform_post in the requested month.
 func (s *Store) GetCalendarPlatformCounts(ctx context.Context, params CalendarParams) ([]CalendarPlatformRow, error) {
 	rows := make([]CalendarPlatformRow, 0)
-	err := s.db.SelectContext(ctx, &rows, sqlCalendarPlatformCounts,
+	err := s.q(ctx).SelectContext(ctx, &rows, sqlCalendarPlatformCounts,
 		params.AccountID, params.Year, params.Month)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get calendar platform counts: %w", err)

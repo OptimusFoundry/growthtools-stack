@@ -98,7 +98,7 @@ RETURNING id, account_id, title, content, content_type, status, scheduled_at, pu
 
 func (s *Store) CreatePost(ctx context.Context, params CreatePostParams) (Post, error) {
 	var post Post
-	err := s.db.GetContext(ctx, &post, sqlCreatePost,
+	err := s.q(ctx).GetContext(ctx, &post, sqlCreatePost,
 		params.AccountID, params.Title, params.Content, params.ContentType,
 		params.Status, params.ScheduledAt, params.MediaIDs, params.Tags,
 		params.AIGenerated, params.Source, params.GitHubEventID, params.BaseContent)
@@ -118,7 +118,7 @@ WHERE p.id = $1 AND p.account_id = $2 AND p.deleted_at IS NULL
 
 func (s *Store) GetPostByID(ctx context.Context, accountID, id uuid.UUID) (Post, error) {
 	var post Post
-	err := s.db.GetContext(ctx, &post, sqlGetPostByID, id, accountID)
+	err := s.q(ctx).GetContext(ctx, &post, sqlGetPostByID, id, accountID)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return Post{}, ErrNotFound
@@ -151,7 +151,7 @@ func (s *Store) ListPosts(ctx context.Context, params ListPostsParams) ([]PostLi
 		limit = 20
 	}
 	posts := make([]PostListItem, 0)
-	err := s.db.SelectContext(ctx, &posts, sqlListPosts,
+	err := s.q(ctx).SelectContext(ctx, &posts, sqlListPosts,
 		params.AccountID, params.Status, params.ContentType, params.Source,
 		params.From, params.To, limit, params.Offset)
 	if err != nil {
@@ -166,7 +166,7 @@ SELECT COUNT(*) FROM posts WHERE account_id = $1 AND deleted_at IS NULL
 
 func (s *Store) CountPostsByAccount(ctx context.Context, accountID uuid.UUID) (int, error) {
 	var count int
-	err := s.db.GetContext(ctx, &count, sqlCountPostsByAccount, accountID)
+	err := s.q(ctx).GetContext(ctx, &count, sqlCountPostsByAccount, accountID)
 	if err != nil {
 		return 0, fmt.Errorf("failed to count posts: %w", err)
 	}
@@ -182,7 +182,7 @@ WHERE id = $1 AND deleted_at IS NULL
 // SetPostCaptureMediaIDs records the full pool of capture media for a
 // commit-generated draft.
 func (s *Store) SetPostCaptureMediaIDs(ctx context.Context, postID uuid.UUID, ids UUIDArray) error {
-	res, err := s.db.ExecContext(ctx, sqlSetPostCaptureMediaIDs, postID, ids)
+	res, err := s.q(ctx).ExecContext(ctx, sqlSetPostCaptureMediaIDs, postID, ids)
 	if err != nil {
 		return fmt.Errorf("failed to set post capture_media_ids: %w", err)
 	}
@@ -225,7 +225,7 @@ RETURNING id, account_id, title, content, content_type, status, scheduled_at, pu
 
 func (s *Store) UpdatePost(ctx context.Context, accountID, id uuid.UUID, params UpdatePostParams) (Post, error) {
 	var post Post
-	err := s.db.GetContext(ctx, &post, sqlUpdatePost,
+	err := s.q(ctx).GetContext(ctx, &post, sqlUpdatePost,
 		id, accountID, params.Title, params.Content, params.ContentType,
 		params.Status, params.ScheduledAt, params.MediaIDs, params.Tags, params.BaseContent)
 	if err != nil {
@@ -246,7 +246,7 @@ func (s *Store) UpdatePost(ctx context.Context, accountID, id uuid.UUID, params 
 // Returns ErrNotFound if the post doesn't exist on the account, or if the
 // mediaID isn't in the post's media_ids.
 func (s *Store) UnlinkMediaFromPost(ctx context.Context, accountID, postID, mediaID uuid.UUID) error {
-	tx, err := s.db.BeginTxx(ctx, nil)
+	txCtx, tx, err := s.pool.BeginTx(ctx)
 	if err != nil {
 		return fmt.Errorf("failed to begin transaction: %w", err)
 	}
@@ -257,7 +257,7 @@ func (s *Store) UnlinkMediaFromPost(ctx context.Context, accountID, postID, medi
 	}()
 
 	var mediaIDs UUIDArray
-	err = tx.GetContext(ctx, &mediaIDs,
+	err = s.q(txCtx).GetContext(txCtx, &mediaIDs,
 		`SELECT media_ids FROM posts WHERE id = $1 AND account_id = $2 AND deleted_at IS NULL FOR UPDATE`,
 		postID, accountID)
 	if err != nil {
@@ -282,7 +282,7 @@ func (s *Store) UnlinkMediaFromPost(ctx context.Context, accountID, postID, medi
 		return ErrNotFound
 	}
 
-	if _, err = tx.ExecContext(ctx,
+	if _, err = s.q(txCtx).ExecContext(txCtx,
 		`UPDATE posts SET media_ids = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2`,
 		newMediaIDs, postID); err != nil {
 		return fmt.Errorf("failed to update post media_ids: %w", err)
@@ -295,7 +295,7 @@ func (s *Store) UnlinkMediaFromPost(ctx context.Context, accountID, postID, medi
 		ThreadSegments *json.RawMessage `db:"thread_segments"`
 	}
 	rows := make([]segmentRow, 0)
-	if err = tx.SelectContext(ctx, &rows,
+	if err = s.q(txCtx).SelectContext(txCtx, &rows,
 		`SELECT id, thread_segments FROM platform_posts WHERE post_id = $1 AND thread_segments IS NOT NULL`,
 		postID); err != nil {
 		return fmt.Errorf("failed to load platform post segments: %w", err)
@@ -310,7 +310,7 @@ func (s *Store) UnlinkMediaFromPost(ctx context.Context, accountID, postID, medi
 			err = fmt.Errorf("failed to rewrite segments for platform_post %s: %w", row.ID, rewriteErr)
 			return err
 		}
-		if _, err = tx.ExecContext(ctx,
+		if _, err = s.q(txCtx).ExecContext(txCtx,
 			`UPDATE platform_posts SET thread_segments = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2`,
 			rewritten, row.ID); err != nil {
 			return fmt.Errorf("failed to update platform_post segments: %w", err)
@@ -365,7 +365,7 @@ WHERE id = $1 AND account_id = $2 AND deleted_at IS NULL
 `
 
 func (s *Store) DeletePost(ctx context.Context, accountID, id uuid.UUID) error {
-	res, err := s.db.ExecContext(ctx, sqlDeletePost, id, accountID)
+	res, err := s.q(ctx).ExecContext(ctx, sqlDeletePost, id, accountID)
 	if err != nil {
 		return fmt.Errorf("failed to delete post: %w", err)
 	}
@@ -389,7 +389,7 @@ LIMIT 100
 
 func (s *Store) GetDueScheduledPosts(ctx context.Context, now time.Time) ([]Post, error) {
 	posts := make([]Post, 0)
-	err := s.db.SelectContext(ctx, &posts, sqlGetDueScheduledPosts, now)
+	err := s.q(ctx).SelectContext(ctx, &posts, sqlGetDueScheduledPosts, now)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get due scheduled posts: %w", err)
 	}
@@ -403,7 +403,7 @@ WHERE id = $1 AND account_id = $2 AND deleted_at IS NULL
 `
 
 func (s *Store) UpdatePostStatus(ctx context.Context, accountID, id uuid.UUID, status string, publishedAt *time.Time) error {
-	res, err := s.db.ExecContext(ctx, sqlUpdatePostStatus, id, accountID, status, publishedAt)
+	res, err := s.q(ctx).ExecContext(ctx, sqlUpdatePostStatus, id, accountID, status, publishedAt)
 	if err != nil {
 		return fmt.Errorf("failed to update post status: %w", err)
 	}

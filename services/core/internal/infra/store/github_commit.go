@@ -132,7 +132,7 @@ func (s *Store) InsertGitHubCommit(
 	payload *json.RawMessage,
 ) (GitHubCommit, bool, error) {
 	var commit GitHubCommit
-	err := s.db.GetContext(ctx, &commit, sqlInsertGitHubCommit,
+	err := s.q(ctx).GetContext(ctx, &commit, sqlInsertGitHubCommit,
 		repoID, sha, authorName, authorEmail, message, branch, commitURL, pushedAt, payload)
 	if err == nil {
 		return commit, true, nil
@@ -141,7 +141,7 @@ func (s *Store) InsertGitHubCommit(
 		return GitHubCommit{}, false, fmt.Errorf("failed to insert github commit: %w", err)
 	}
 	// ON CONFLICT DO NOTHING returned no row — load the existing one.
-	err = s.db.GetContext(ctx, &commit, sqlGetGitHubCommitByRepoSHA, repoID, sha)
+	err = s.q(ctx).GetContext(ctx, &commit, sqlGetGitHubCommitByRepoSHA, repoID, sha)
 	if err != nil {
 		return GitHubCommit{}, false, fmt.Errorf("failed to load existing github commit: %w", err)
 	}
@@ -157,7 +157,7 @@ WHERE id = $1
 // UpdateGitHubCommitCapture stores the raw capture-worker response and marks
 // the commit as processed, regardless of success/failure.
 func (s *Store) UpdateGitHubCommitCapture(ctx context.Context, commitID uuid.UUID, captureOutput json.RawMessage) error {
-	res, err := s.db.ExecContext(ctx, sqlUpdateGitHubCommitCapture, commitID, captureOutput)
+	res, err := s.q(ctx).ExecContext(ctx, sqlUpdateGitHubCommitCapture, commitID, captureOutput)
 	if err != nil {
 		return fmt.Errorf("failed to update github commit capture: %w", err)
 	}
@@ -176,7 +176,7 @@ func (s *Store) UpdateGitHubCommitCapture(ctx context.Context, commitID uuid.UUI
 // prior push delivery.
 func (s *Store) GetGitHubCommitByRepoSHA(ctx context.Context, repoID uuid.UUID, sha string) (GitHubCommit, error) {
 	var commit GitHubCommit
-	err := s.db.GetContext(ctx, &commit, sqlGetGitHubCommitByRepoSHA, repoID, sha)
+	err := s.q(ctx).GetContext(ctx, &commit, sqlGetGitHubCommitByRepoSHA, repoID, sha)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return GitHubCommit{}, ErrNotFound
@@ -197,7 +197,7 @@ WHERE id = $1 AND capture_requested_at IS NULL
 `
 
 func (s *Store) MarkGitHubCommitCaptureRequested(ctx context.Context, commitID uuid.UUID) (bool, error) {
-	res, err := s.db.ExecContext(ctx, sqlMarkGitHubCommitCaptureRequested, commitID)
+	res, err := s.q(ctx).ExecContext(ctx, sqlMarkGitHubCommitCaptureRequested, commitID)
 	if err != nil {
 		return false, fmt.Errorf("failed to mark github commit capture requested: %w", err)
 	}
@@ -221,7 +221,7 @@ WHERE id = $1
 // pipeline can be re-run. Invoked by the manual retry flow when a previous
 // run failed or was skipped.
 func (s *Store) ResetGitHubCommitCapture(ctx context.Context, commitID uuid.UUID) error {
-	res, err := s.db.ExecContext(ctx, sqlResetGitHubCommitCapture, commitID)
+	res, err := s.q(ctx).ExecContext(ctx, sqlResetGitHubCommitCapture, commitID)
 	if err != nil {
 		return fmt.Errorf("failed to reset github commit capture: %w", err)
 	}
@@ -245,7 +245,7 @@ WHERE id = $1
 // will not be captured. processed_at is stamped so the row looks "finished"
 // in the UI alongside commits that did go through the worker.
 func (s *Store) MarkGitHubCommitSkipped(ctx context.Context, commitID uuid.UUID, reason string) error {
-	res, err := s.db.ExecContext(ctx, sqlMarkGitHubCommitSkipped, commitID, reason)
+	res, err := s.q(ctx).ExecContext(ctx, sqlMarkGitHubCommitSkipped, commitID, reason)
 	if err != nil {
 		return fmt.Errorf("failed to mark github commit skipped: %w", err)
 	}
@@ -267,7 +267,7 @@ WHERE id = $1
 
 // UpdateGitHubCommitPostID links a commit to the post that was drafted from it.
 func (s *Store) UpdateGitHubCommitPostID(ctx context.Context, commitID, postID uuid.UUID) error {
-	res, err := s.db.ExecContext(ctx, sqlUpdateGitHubCommitPostID, commitID, postID)
+	res, err := s.q(ctx).ExecContext(ctx, sqlUpdateGitHubCommitPostID, commitID, postID)
 	if err != nil {
 		return fmt.Errorf("failed to update github commit post_id: %w", err)
 	}
@@ -296,7 +296,7 @@ WHERE gc.id = $1
 // commit id. Used by the draft-generator worker which has only a commit id.
 func (s *Store) GetGitHubCommitForDraft(ctx context.Context, commitID uuid.UUID) (GitHubCommitForDraft, error) {
 	var row GitHubCommitForDraft
-	err := s.db.GetContext(ctx, &row, sqlGetGitHubCommitForDraft, commitID)
+	err := s.q(ctx).GetContext(ctx, &row, sqlGetGitHubCommitForDraft, commitID)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return GitHubCommitForDraft{}, ErrNotFound
@@ -322,7 +322,7 @@ LIMIT 1
 // from, scoped to the owning account. Used to regenerate that draft.
 func (s *Store) GetGitHubCommitForDraftByPostID(ctx context.Context, accountID, postID uuid.UUID) (GitHubCommitForDraft, error) {
 	var row GitHubCommitForDraft
-	err := s.db.GetContext(ctx, &row, sqlGetGitHubCommitForDraftByPostID, postID, accountID)
+	err := s.q(ctx).GetContext(ctx, &row, sqlGetGitHubCommitForDraftByPostID, postID, accountID)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return GitHubCommitForDraft{}, ErrNotFound
@@ -367,7 +367,7 @@ WHERE gc.id = $1
 // worker which has only a commit id.
 func (s *Store) GetGitHubCommitForBlog(ctx context.Context, commitID uuid.UUID) (GitHubCommitForBlog, error) {
 	var row GitHubCommitForBlog
-	err := s.db.GetContext(ctx, &row, sqlGetGitHubCommitForBlog, commitID)
+	err := s.q(ctx).GetContext(ctx, &row, sqlGetGitHubCommitForBlog, commitID)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return GitHubCommitForBlog{}, ErrNotFound
@@ -386,7 +386,7 @@ WHERE id = $1
 // UpdateGitHubCommitBlogPostID links a commit to the blog post that was
 // generated from it. Mirrors UpdateGitHubCommitPostID.
 func (s *Store) UpdateGitHubCommitBlogPostID(ctx context.Context, commitID, blogPostID uuid.UUID) error {
-	res, err := s.db.ExecContext(ctx, sqlUpdateGitHubCommitBlogPostID, commitID, blogPostID)
+	res, err := s.q(ctx).ExecContext(ctx, sqlUpdateGitHubCommitBlogPostID, commitID, blogPostID)
 	if err != nil {
 		return fmt.Errorf("failed to update github commit blog_post_id: %w", err)
 	}
@@ -423,7 +423,7 @@ func (s *Store) ListGitHubCommitsByConnection(ctx context.Context, connectionID 
 		limit = 50
 	}
 	commits := make([]GitHubCommitSummary, 0)
-	err := s.db.SelectContext(ctx, &commits, sqlListGitHubCommitsByConnection, connectionID, limit, offset)
+	err := s.q(ctx).SelectContext(ctx, &commits, sqlListGitHubCommitsByConnection, connectionID, limit, offset)
 	if err != nil {
 		return nil, fmt.Errorf("failed to list github commits: %w", err)
 	}
@@ -453,7 +453,7 @@ WHERE gc.id = $1
 
 func (s *Store) GetGitHubCommitByIDForUser(ctx context.Context, userID, commitID uuid.UUID) (GitHubCommit, error) {
 	var commit GitHubCommit
-	err := s.db.GetContext(ctx, &commit, sqlGetGitHubCommitByIDForUser, commitID, userID)
+	err := s.q(ctx).GetContext(ctx, &commit, sqlGetGitHubCommitByIDForUser, commitID, userID)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return GitHubCommit{}, ErrNotFound
@@ -472,7 +472,7 @@ WHERE gr.connection_id = $1 AND gr.deleted_at IS NULL
 
 func (s *Store) CountGitHubCommitsByConnection(ctx context.Context, connectionID uuid.UUID) (int, error) {
 	var total int
-	if err := s.db.GetContext(ctx, &total, sqlCountGitHubCommitsByConnection, connectionID); err != nil {
+	if err := s.q(ctx).GetContext(ctx, &total, sqlCountGitHubCommitsByConnection, connectionID); err != nil {
 		return 0, fmt.Errorf("failed to count github commits: %w", err)
 	}
 	return total, nil

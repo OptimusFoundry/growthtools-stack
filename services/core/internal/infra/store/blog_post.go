@@ -79,7 +79,7 @@ func (s *Store) CreateBlogPost(ctx context.Context, params CreateBlogPostParams)
 	if mediaIDs == nil {
 		mediaIDs = UUIDArray{}
 	}
-	err := s.db.GetContext(ctx, &bp, sqlCreateBlogPost,
+	err := s.q(ctx).GetContext(ctx, &bp, sqlCreateBlogPost,
 		params.AccountID, params.Title, params.Slug, params.Content,
 		params.Excerpt, params.Status, params.SEOTitle, params.MetaDescription,
 		params.Keywords, params.OGTitle, params.OGDescription, params.FeaturedImageID,
@@ -98,7 +98,7 @@ WHERE id = $1 AND account_id = $2 AND deleted_at IS NULL
 
 func (s *Store) GetBlogPostByID(ctx context.Context, accountID, id uuid.UUID) (BlogPost, error) {
 	var bp BlogPost
-	err := s.db.GetContext(ctx, &bp, sqlGetBlogPostByID, id, accountID)
+	err := s.q(ctx).GetContext(ctx, &bp, sqlGetBlogPostByID, id, accountID)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return BlogPost{}, ErrNotFound
@@ -116,7 +116,7 @@ WHERE account_id = $1 AND slug = $2 AND deleted_at IS NULL
 
 func (s *Store) GetBlogPostBySlug(ctx context.Context, accountID uuid.UUID, slug string) (BlogPost, error) {
 	var bp BlogPost
-	err := s.db.GetContext(ctx, &bp, sqlGetBlogPostBySlug, accountID, slug)
+	err := s.q(ctx).GetContext(ctx, &bp, sqlGetBlogPostBySlug, accountID, slug)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return BlogPost{}, ErrNotFound
@@ -140,7 +140,7 @@ func (s *Store) ListBlogPosts(ctx context.Context, accountID uuid.UUID, status *
 		limit = 20
 	}
 	posts := make([]BlogPostListItem, 0)
-	err := s.db.SelectContext(ctx, &posts, sqlListBlogPosts, accountID, status, limit, offset)
+	err := s.q(ctx).SelectContext(ctx, &posts, sqlListBlogPosts, accountID, status, limit, offset)
 	if err != nil {
 		return nil, fmt.Errorf("failed to list blog posts: %w", err)
 	}
@@ -188,7 +188,7 @@ RETURNING id, account_id, title, slug, content, excerpt, status, seo_title, meta
 
 func (s *Store) UpdateBlogPost(ctx context.Context, accountID, id uuid.UUID, params UpdateBlogPostParams) (BlogPost, error) {
 	var bp BlogPost
-	err := s.db.GetContext(ctx, &bp, sqlUpdateBlogPost,
+	err := s.q(ctx).GetContext(ctx, &bp, sqlUpdateBlogPost,
 		id, accountID, params.Title, params.Slug, params.Content,
 		params.Excerpt, params.Status, params.SEOTitle, params.MetaDescription,
 		params.Keywords, params.OGTitle, params.OGDescription, params.FeaturedImageID,
@@ -209,7 +209,7 @@ WHERE id = $1 AND account_id = $2 AND deleted_at IS NULL
 `
 
 func (s *Store) DeleteBlogPost(ctx context.Context, accountID, id uuid.UUID) error {
-	res, err := s.db.ExecContext(ctx, sqlDeleteBlogPost, id, accountID)
+	res, err := s.q(ctx).ExecContext(ctx, sqlDeleteBlogPost, id, accountID)
 	if err != nil {
 		return fmt.Errorf("failed to delete blog post: %w", err)
 	}
@@ -234,7 +234,7 @@ RETURNING id, account_id, title, slug, content, excerpt, status, seo_title, meta
 
 func (s *Store) PublishBlogPost(ctx context.Context, accountID, id uuid.UUID) (BlogPost, error) {
 	var bp BlogPost
-	err := s.db.GetContext(ctx, &bp, sqlPublishBlogPost, id, accountID)
+	err := s.q(ctx).GetContext(ctx, &bp, sqlPublishBlogPost, id, accountID)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return BlogPost{}, ErrNotFound
@@ -253,7 +253,7 @@ RETURNING id, account_id, title, slug, content, excerpt, status, seo_title, meta
 
 func (s *Store) SetBlogPostSitePR(ctx context.Context, accountID, postID uuid.UUID, prURL string) (BlogPost, error) {
 	var bp BlogPost
-	err := s.db.GetContext(ctx, &bp, sqlSetBlogPostSitePR, postID, accountID, prURL)
+	err := s.q(ctx).GetContext(ctx, &bp, sqlSetBlogPostSitePR, postID, accountID, prURL)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return BlogPost{}, ErrNotFound

@@ -40,7 +40,7 @@ RETURNING id, account_id, repo_name, event_type, payload, delivery_id, processed
 
 func (s *Store) CreateGitHubEvent(ctx context.Context, params CreateGitHubEventParams) (GitHubEvent, error) {
 	var event GitHubEvent
-	err := s.db.GetContext(ctx, &event, sqlCreateGitHubEvent,
+	err := s.q(ctx).GetContext(ctx, &event, sqlCreateGitHubEvent,
 		params.AccountID, params.RepoName, params.EventType, params.Payload, params.DeliveryID)
 	if err != nil {
 		return GitHubEvent{}, fmt.Errorf("failed to create github event: %w", err)
@@ -56,7 +56,7 @@ WHERE delivery_id = $1
 
 func (s *Store) GetGitHubEventByDeliveryID(ctx context.Context, deliveryID string) (GitHubEvent, error) {
 	var event GitHubEvent
-	err := s.db.GetContext(ctx, &event, sqlGetGitHubEventByDeliveryID, deliveryID)
+	err := s.q(ctx).GetContext(ctx, &event, sqlGetGitHubEventByDeliveryID, deliveryID)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return GitHubEvent{}, ErrNotFound
@@ -79,7 +79,7 @@ func (s *Store) ListUnprocessedGitHubEvents(ctx context.Context, limit int) ([]G
 		limit = 50
 	}
 	events := make([]GitHubEvent, 0)
-	err := s.db.SelectContext(ctx, &events, sqlListUnprocessedGitHubEvents, limit)
+	err := s.q(ctx).SelectContext(ctx, &events, sqlListUnprocessedGitHubEvents, limit)
 	if err != nil {
 		return nil, fmt.Errorf("failed to list unprocessed github events: %w", err)
 	}
@@ -93,7 +93,7 @@ WHERE id = $1
 `
 
 func (s *Store) MarkGitHubEventProcessed(ctx context.Context, id uuid.UUID, postID *uuid.UUID) error {
-	res, err := s.db.ExecContext(ctx, sqlMarkGitHubEventProcessed, id, postID)
+	res, err := s.q(ctx).ExecContext(ctx, sqlMarkGitHubEventProcessed, id, postID)
 	if err != nil {
 		return fmt.Errorf("failed to mark github event processed: %w", err)
 	}

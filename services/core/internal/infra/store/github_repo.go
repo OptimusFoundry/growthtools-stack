@@ -60,7 +60,7 @@ func (s *Store) CreateGitHubRepo(
 	webhookSecret string,
 ) (GitHubRepo, error) {
 	var repo GitHubRepo
-	err := s.db.GetContext(ctx, &repo, sqlCreateGitHubRepo,
+	err := s.q(ctx).GetContext(ctx, &repo, sqlCreateGitHubRepo,
 		connectionID, ghRepoID, owner, name, defaultBranch, webhookID, webhookSecret)
 	if err != nil {
 		return GitHubRepo{}, fmt.Errorf("failed to create github repo: %w", err)
@@ -77,7 +77,7 @@ ORDER BY owner, name
 
 func (s *Store) ListGitHubReposByConnection(ctx context.Context, connectionID uuid.UUID) ([]GitHubRepo, error) {
 	repos := make([]GitHubRepo, 0)
-	err := s.db.SelectContext(ctx, &repos, sqlListGitHubReposByConnection, connectionID)
+	err := s.q(ctx).SelectContext(ctx, &repos, sqlListGitHubReposByConnection, connectionID)
 	if err != nil {
 		return nil, fmt.Errorf("failed to list github repos: %w", err)
 	}
@@ -92,7 +92,7 @@ WHERE connection_id = $1 AND owner = $2 AND name = $3 AND deleted_at IS NULL
 
 func (s *Store) GetGitHubRepoByConnectionAndName(ctx context.Context, connectionID uuid.UUID, owner, name string) (GitHubRepo, error) {
 	var repo GitHubRepo
-	err := s.db.GetContext(ctx, &repo, sqlGetGitHubRepoByConnectionAndName, connectionID, owner, name)
+	err := s.q(ctx).GetContext(ctx, &repo, sqlGetGitHubRepoByConnectionAndName, connectionID, owner, name)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return GitHubRepo{}, ErrNotFound
@@ -119,7 +119,7 @@ WHERE r.github_repo_id = $1 AND r.deleted_at IS NULL
 
 func (s *Store) GetGitHubRepoByGitHubID(ctx context.Context, githubRepoID int64) (GitHubRepo, error) {
 	var repo GitHubRepo
-	err := s.db.GetContext(ctx, &repo, sqlGetGitHubRepoByGitHubID, githubRepoID)
+	err := s.q(ctx).GetContext(ctx, &repo, sqlGetGitHubRepoByGitHubID, githubRepoID)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return GitHubRepo{}, ErrNotFound
@@ -144,7 +144,7 @@ WHERE r.owner = $1 AND r.name = $2 AND r.deleted_at IS NULL
 
 func (s *Store) GetGitHubRepoByOwnerName(ctx context.Context, owner, name string) (GitHubRepo, error) {
 	var repo GitHubRepo
-	err := s.db.GetContext(ctx, &repo, sqlGetGitHubRepoByOwnerName, owner, name)
+	err := s.q(ctx).GetContext(ctx, &repo, sqlGetGitHubRepoByOwnerName, owner, name)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return GitHubRepo{}, ErrNotFound
@@ -169,7 +169,7 @@ WHERE r.id = $1 AND r.deleted_at IS NULL
 
 func (s *Store) GetGitHubRepoByID(ctx context.Context, repoID uuid.UUID) (GitHubRepo, error) {
 	var repo GitHubRepo
-	err := s.db.GetContext(ctx, &repo, sqlGetGitHubRepoByID, repoID)
+	err := s.q(ctx).GetContext(ctx, &repo, sqlGetGitHubRepoByID, repoID)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return GitHubRepo{}, ErrNotFound
@@ -189,7 +189,7 @@ WHERE id = $1 AND deleted_at IS NULL
 `
 
 func (s *Store) UpdateGitHubRepoID(ctx context.Context, repoID uuid.UUID, githubRepoID int64) error {
-	res, err := s.db.ExecContext(ctx, sqlUpdateGitHubRepoID, repoID, githubRepoID)
+	res, err := s.q(ctx).ExecContext(ctx, sqlUpdateGitHubRepoID, repoID, githubRepoID)
 	if err != nil {
 		return fmt.Errorf("failed to update github repo id: %w", err)
 	}
@@ -210,7 +210,7 @@ WHERE id = $1 AND deleted_at IS NULL
 `
 
 func (s *Store) SoftDeleteGitHubRepo(ctx context.Context, repoID uuid.UUID) error {
-	res, err := s.db.ExecContext(ctx, sqlSoftDeleteGitHubRepo, repoID)
+	res, err := s.q(ctx).ExecContext(ctx, sqlSoftDeleteGitHubRepo, repoID)
 	if err != nil {
 		return fmt.Errorf("failed to soft-delete github repo: %w", err)
 	}

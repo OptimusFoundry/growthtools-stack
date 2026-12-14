@@ -5,6 +5,7 @@ import (
 	"fmt"
 
 	platformbootstrap "meerkat/platform/bootstrap"
+	platformdb "meerkat/platform/db"
 	"meerkat/platform/observability"
 	"meerkat/services/core/internal/infra/config"
 	"meerkat/services/core/internal/infra/store"
@@ -75,7 +76,12 @@ func Initialize(ctx context.Context, cfg *config.Config, logger *observability.L
 
 	// Initialize database store
 	connectionString := cfg.Database.ConnectionString()
-	deps.Store, err = store.New(connectionString, logger)
+	pool := cfg.Database.HandlerPool
+	deps.Store, err = store.NewWithPool(connectionString, platformdb.PoolConfig{
+		MaxOpen:     pool.MaxOpen,
+		MaxIdle:     pool.MaxIdle,
+		MaxLifetime: store.HandlerPool.MaxLifetime,
+	}, logger)
 	if err != nil {
 		return nil, fmt.Errorf("failed to connect to database: %w", err)
 	}

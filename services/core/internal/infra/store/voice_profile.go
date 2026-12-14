@@ -43,7 +43,7 @@ RETURNING id, account_id, tone, style, example_posts, industry, target_audience,
 
 func (s *Store) CreateVoiceProfile(ctx context.Context, params CreateVoiceProfileParams) (VoiceProfile, error) {
 	var vp VoiceProfile
-	err := s.db.GetContext(ctx, &vp, sqlCreateVoiceProfile,
+	err := s.q(ctx).GetContext(ctx, &vp, sqlCreateVoiceProfile,
 		params.AccountID, params.Tone, params.Style, params.ExamplePosts,
 		params.Industry, params.TargetAudience, params.CustomInstructions)
 	if err != nil {
@@ -60,7 +60,7 @@ WHERE account_id = $1
 
 func (s *Store) GetVoiceProfileByAccount(ctx context.Context, accountID uuid.UUID) (VoiceProfile, error) {
 	var vp VoiceProfile
-	err := s.db.GetContext(ctx, &vp, sqlGetVoiceProfileByAccount, accountID)
+	err := s.q(ctx).GetContext(ctx, &vp, sqlGetVoiceProfileByAccount, accountID)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return VoiceProfile{}, ErrNotFound
@@ -95,7 +95,7 @@ RETURNING id, account_id, tone, style, example_posts, industry, target_audience,
 
 func (s *Store) UpdateVoiceProfile(ctx context.Context, accountID uuid.UUID, params UpdateVoiceProfileParams) (VoiceProfile, error) {
 	var vp VoiceProfile
-	err := s.db.GetContext(ctx, &vp, sqlUpdateVoiceProfile,
+	err := s.q(ctx).GetContext(ctx, &vp, sqlUpdateVoiceProfile,
 		accountID, params.Tone, params.Style, params.ExamplePosts,
 		params.Industry, params.TargetAudience, params.CustomInstructions)
 	if err != nil {

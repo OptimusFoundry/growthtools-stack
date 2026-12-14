@@ -35,6 +35,15 @@ SERVER_PORT=
 DEFAULT_EMAIL_SENDER_ADDRESS=
 ```
 
+Optional database pool variables. The handler pool serves the HTTP requests of core. The worker pool is read but not used yet:
+
+```bash
+DB_HANDLER_POOL_MAX=                   # Defaults to 25
+DB_HANDLER_POOL_IDLE=                  # Defaults to 5; must not exceed the max
+DB_WORKER_POOL_MAX=                    # Defaults to 25
+DB_WORKER_POOL_IDLE=                   # Defaults to 5
+```
+
 Optional observability variables. Tracing stays off until `OTEL_EXPORTER_OTLP_ENDPOINT` is set, and error reports to Sentry stay off until `SENTRY_DSN_BACKEND` is set:
 
 ```bash
