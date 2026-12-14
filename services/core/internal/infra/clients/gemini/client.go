@@ -6,8 +6,8 @@ import (
 	"fmt"
 	"strings"
 
-	"base-server/internal/infra/clients/aiclient"
-	"base-server/internal/infra/observability"
+	"meerkat/services/core/internal/infra/clients/aiclient"
+	"meerkat/services/core/internal/infra/observability"
 
 	"google.golang.org/genai"
 )

@@ -6,7 +6,7 @@ import (
 	"sort"
 	"strings"
 
-	"base-server/internal/infra/store"
+	"meerkat/services/core/internal/infra/store"
 
 	"github.com/bmatcuk/doublestar/v4"
 )

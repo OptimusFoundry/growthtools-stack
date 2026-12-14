@@ -10,9 +10,9 @@
 package processor
 
 import (
-	storybook "base-server/internal/infra/clients/storybook"
-	store "base-server/internal/infra/store"
 	context "context"
+	storybook "meerkat/services/core/internal/infra/clients/storybook"
+	store "meerkat/services/core/internal/infra/store"
 	reflect "reflect"
 
 	uuid "github.com/google/uuid"

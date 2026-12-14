@@ -11,8 +11,8 @@ import (
 	"strings"
 	"time"
 
-	"base-server/internal/infra/observability"
-	"base-server/internal/infra/store"
+	"meerkat/services/core/internal/infra/observability"
+	"meerkat/services/core/internal/infra/store"
 )
 
 // refreshOAuth2Token performs a standard OAuth 2.0 token refresh for most platforms.

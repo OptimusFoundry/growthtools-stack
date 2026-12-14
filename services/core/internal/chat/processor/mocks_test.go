@@ -3,8 +3,8 @@ package processor
 import (
 	"context"
 
-	"base-server/internal/infra/clients/aiclient"
-	"base-server/internal/infra/store"
+	"meerkat/services/core/internal/infra/clients/aiclient"
+	"meerkat/services/core/internal/infra/store"
 
 	"github.com/google/uuid"
 )

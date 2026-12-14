@@ -4,8 +4,8 @@ import (
 	"fmt"
 	"strings"
 
-	"base-server/internal/ai/mediadescriber"
-	"base-server/internal/ai/platforms"
+	"meerkat/services/core/internal/ai/mediadescriber"
+	"meerkat/services/core/internal/ai/platforms"
 )
 
 // SystemThread builds the system prompt for generating a thread from base content.

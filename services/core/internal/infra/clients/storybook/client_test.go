@@ -9,7 +9,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"base-server/internal/infra/observability"
+	"meerkat/services/core/internal/infra/observability"
 )
 
 func TestClient_FetchIndex(t *testing.T) {

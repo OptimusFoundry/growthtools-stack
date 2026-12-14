@@ -1,11 +1,11 @@
 package processor
 
 import (
-	"base-server/internal/infra/observability"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"meerkat/services/core/internal/infra/observability"
 	"time"
 
 	"github.com/stripe/stripe-go/v85"

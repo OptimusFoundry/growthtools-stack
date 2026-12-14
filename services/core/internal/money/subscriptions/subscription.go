@@ -1,11 +1,11 @@
 package subscriptions
 
 import (
-	"base-server/internal/infra/observability"
-	"base-server/internal/infra/store"
 	"context"
 	"errors"
 	"fmt"
+	"meerkat/services/core/internal/infra/observability"
+	"meerkat/services/core/internal/infra/store"
 	"time"
 
 	"github.com/google/uuid"

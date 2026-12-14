@@ -1,7 +1,7 @@
 package stripeclient
 
 import (
-	"base-server/internal/infra/observability"
+	"meerkat/services/core/internal/infra/observability"
 	"testing"
 
 	"github.com/stripe/stripe-go/v85"
@@ -10,6 +10,7 @@ import (
 // Shared client across all tests — calling New per test would race on the
 // global stripe.Key under -race when t.Parallel() is enabled.
 const testProduct = "launchcamp"
+
 var testClient = New("sk_test_fake", testProduct, observability.NewLogger())
 
 func TestMergeMetadata(t *testing.T) {

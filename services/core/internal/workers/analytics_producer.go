@@ -5,8 +5,8 @@ import (
 	"fmt"
 	"time"
 
-	"base-server/internal/infra/observability"
-	"base-server/internal/infra/store"
+	"meerkat/services/core/internal/infra/observability"
+	"meerkat/services/core/internal/infra/store"
 )
 
 // AnalyticsProducerStore defines the store operations needed by the analytics producer worker.

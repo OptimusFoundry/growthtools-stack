@@ -6,10 +6,10 @@ import (
 	"net/url"
 	"os"
 
-	"base-server/internal/auth/processor"
-	"base-server/internal/infra/apierrors"
-	"base-server/internal/infra/observability"
-	"base-server/internal/infra/tiers"
+	"meerkat/services/core/internal/auth/processor"
+	"meerkat/services/core/internal/infra/apierrors"
+	"meerkat/services/core/internal/infra/observability"
+	"meerkat/services/core/internal/infra/tiers"
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"

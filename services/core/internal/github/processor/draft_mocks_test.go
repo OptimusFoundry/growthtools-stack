@@ -10,10 +10,10 @@
 package processor
 
 import (
-	store "base-server/internal/infra/store"
-	processor "base-server/internal/posts/processor"
 	context "context"
 	io "io"
+	store "meerkat/services/core/internal/infra/store"
+	processor "meerkat/services/core/internal/posts/processor"
 	reflect "reflect"
 
 	uuid "github.com/google/uuid"

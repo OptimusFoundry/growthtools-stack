@@ -5,8 +5,8 @@ import (
 	"encoding/json"
 	"time"
 
-	"base-server/internal/infra/store"
-	"base-server/internal/platform/adapters"
+	"meerkat/services/core/internal/infra/store"
+	"meerkat/services/core/internal/platform/adapters"
 
 	"github.com/google/uuid"
 )

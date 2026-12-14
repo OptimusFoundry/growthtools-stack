@@ -9,8 +9,8 @@ import (
 	"context"
 	"strings"
 
-	"base-server/internal/infra/clients/aiclient"
-	"base-server/internal/infra/observability"
+	"meerkat/services/core/internal/infra/clients/aiclient"
+	"meerkat/services/core/internal/infra/observability"
 
 	"golang.org/x/sync/errgroup"
 )

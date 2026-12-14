@@ -1,11 +1,11 @@
 package googleoauth
 
 import (
-	"base-server/internal/infra/observability"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
+	"meerkat/services/core/internal/infra/observability"
 	"net/http"
 )
 

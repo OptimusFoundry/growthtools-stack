@@ -5,9 +5,9 @@ import (
 	"net/http"
 	"os"
 
-	"base-server/internal/admin/processor"
-	"base-server/internal/infra/apierrors"
-	"base-server/internal/infra/observability"
+	"meerkat/services/core/internal/admin/processor"
+	"meerkat/services/core/internal/infra/apierrors"
+	"meerkat/services/core/internal/infra/observability"
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"

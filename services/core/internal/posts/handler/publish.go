@@ -4,8 +4,8 @@ import (
 	"net/http"
 	"time"
 
-	"base-server/internal/infra/apierrors"
-	"base-server/internal/infra/observability"
+	"meerkat/services/core/internal/infra/apierrors"
+	"meerkat/services/core/internal/infra/observability"
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"

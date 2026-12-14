@@ -6,8 +6,8 @@ import (
 	"strings"
 	"testing"
 
-	"base-server/internal/infra/clients/aiclient"
-	"base-server/internal/infra/observability"
+	"meerkat/services/core/internal/infra/clients/aiclient"
+	"meerkat/services/core/internal/infra/observability"
 
 	"go.uber.org/mock/gomock"
 )

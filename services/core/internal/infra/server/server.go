@@ -10,10 +10,10 @@ import (
 	"syscall"
 	"time"
 
-	apisetup "base-server/internal/infra/api"
-	"base-server/internal/infra/bootstrap"
-	"base-server/internal/infra/config"
-	"base-server/internal/infra/observability"
+	apisetup "meerkat/services/core/internal/infra/api"
+	"meerkat/services/core/internal/infra/bootstrap"
+	"meerkat/services/core/internal/infra/config"
+	"meerkat/services/core/internal/infra/observability"
 
 	"github.com/gin-contrib/cors"
 	"github.com/gin-gonic/gin"

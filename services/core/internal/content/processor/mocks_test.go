@@ -10,11 +10,11 @@
 package processor_test
 
 import (
-	mediadescriber "base-server/internal/ai/mediadescriber"
-	socialposts "base-server/internal/ai/socialposts"
-	store "base-server/internal/infra/store"
 	context "context"
 	io "io"
+	mediadescriber "meerkat/services/core/internal/ai/mediadescriber"
+	socialposts "meerkat/services/core/internal/ai/socialposts"
+	store "meerkat/services/core/internal/infra/store"
 	reflect "reflect"
 
 	uuid "github.com/google/uuid"

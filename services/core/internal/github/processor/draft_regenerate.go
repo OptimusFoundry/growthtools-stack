@@ -7,11 +7,11 @@ import (
 	"io"
 	"strings"
 
-	"base-server/internal/ai/mediadescriber"
-	"base-server/internal/ai/socialposts"
-	"base-server/internal/infra/observability"
-	"base-server/internal/infra/store"
-	postsProc "base-server/internal/posts/processor"
+	"meerkat/services/core/internal/ai/mediadescriber"
+	"meerkat/services/core/internal/ai/socialposts"
+	"meerkat/services/core/internal/infra/observability"
+	"meerkat/services/core/internal/infra/store"
+	postsProc "meerkat/services/core/internal/posts/processor"
 
 	"github.com/google/uuid"
 )

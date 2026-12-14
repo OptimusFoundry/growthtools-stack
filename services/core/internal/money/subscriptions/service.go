@@ -1,8 +1,8 @@
 package subscriptions
 
 import (
-	"base-server/internal/infra/observability"
-	"base-server/internal/infra/store"
+	"meerkat/services/core/internal/infra/observability"
+	"meerkat/services/core/internal/infra/store"
 )
 
 type SubscriptionService struct {

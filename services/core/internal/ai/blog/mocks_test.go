@@ -10,8 +10,8 @@
 package blog
 
 import (
-	aiclient "base-server/internal/infra/clients/aiclient"
 	context "context"
+	aiclient "meerkat/services/core/internal/infra/clients/aiclient"
 	reflect "reflect"
 
 	gomock "go.uber.org/mock/gomock"

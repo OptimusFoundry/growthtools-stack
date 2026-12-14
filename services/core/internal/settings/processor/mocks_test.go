@@ -3,7 +3,7 @@ package processor
 import (
 	"context"
 
-	"base-server/internal/infra/store"
+	"meerkat/services/core/internal/infra/store"
 
 	"github.com/google/uuid"
 )

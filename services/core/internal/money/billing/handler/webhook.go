@@ -1,8 +1,8 @@
 package handler
 
 import (
-	"base-server/internal/infra/apierrors"
 	"io"
+	"meerkat/services/core/internal/infra/apierrors"
 	"net/http"
 
 	"github.com/gin-gonic/gin"

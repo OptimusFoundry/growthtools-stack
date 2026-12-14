@@ -6,9 +6,9 @@ import (
 	"strings"
 	"testing"
 
-	"base-server/internal/infra/clients/aiclient"
-	"base-server/internal/infra/observability"
-	"base-server/internal/infra/store"
+	"meerkat/services/core/internal/infra/clients/aiclient"
+	"meerkat/services/core/internal/infra/observability"
+	"meerkat/services/core/internal/infra/store"
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"

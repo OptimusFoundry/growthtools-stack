@@ -8,7 +8,7 @@ import (
 	"net/http"
 	"testing"
 
-	"base-server/internal/infra/store"
+	"meerkat/services/core/internal/infra/store"
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"

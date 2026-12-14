@@ -3,7 +3,7 @@ package processor
 import (
 	"testing"
 
-	storybookclient "base-server/internal/infra/clients/storybook"
+	storybookclient "meerkat/services/core/internal/infra/clients/storybook"
 
 	"github.com/stretchr/testify/assert"
 )

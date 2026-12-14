@@ -4,7 +4,7 @@ import (
 	"context"
 	"fmt"
 
-	"base-server/internal/infra/store"
+	"meerkat/services/core/internal/infra/store"
 
 	"github.com/google/uuid"
 )

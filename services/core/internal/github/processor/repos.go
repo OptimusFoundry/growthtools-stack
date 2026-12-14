@@ -4,9 +4,9 @@ import (
 	"context"
 	"errors"
 
-	githubclient "base-server/internal/infra/clients/github"
-	"base-server/internal/infra/observability"
-	"base-server/internal/infra/store"
+	githubclient "meerkat/services/core/internal/infra/clients/github"
+	"meerkat/services/core/internal/infra/observability"
+	"meerkat/services/core/internal/infra/store"
 
 	"github.com/google/uuid"
 )

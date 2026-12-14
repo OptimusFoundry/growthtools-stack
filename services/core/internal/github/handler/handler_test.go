@@ -9,9 +9,9 @@ import (
 	"sync"
 	"testing"
 
-	"base-server/internal/github/processor"
-	"base-server/internal/infra/observability"
-	"base-server/internal/infra/store"
+	"meerkat/services/core/internal/github/processor"
+	"meerkat/services/core/internal/infra/observability"
+	"meerkat/services/core/internal/infra/store"
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"

@@ -7,7 +7,7 @@ import (
 	"net/http"
 	"testing"
 
-	"base-server/internal/posts/processor"
+	"meerkat/services/core/internal/posts/processor"
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"

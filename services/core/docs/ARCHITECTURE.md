@@ -66,10 +66,10 @@ import (
     "fmt"
 
     // Internal packages
-    "base-server/internal/infra/apierrors"
-    "base-server/internal/infra/observability"
-    "base-server/internal/infra/store"
-    authProcessor "base-server/internal/auth/processor"
+    "meerkat/services/core/internal/infra/apierrors"
+    "meerkat/services/core/internal/infra/observability"
+    "meerkat/services/core/internal/infra/store"
+    authProcessor "meerkat/services/core/internal/auth/processor"
 
     // Third-party
     "github.com/gin-gonic/gin"

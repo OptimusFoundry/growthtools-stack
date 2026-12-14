@@ -6,9 +6,9 @@ import (
 	"sort"
 	"testing"
 
-	storybookclient "base-server/internal/infra/clients/storybook"
-	"base-server/internal/infra/observability"
-	"base-server/internal/infra/store"
+	storybookclient "meerkat/services/core/internal/infra/clients/storybook"
+	"meerkat/services/core/internal/infra/observability"
+	"meerkat/services/core/internal/infra/store"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"

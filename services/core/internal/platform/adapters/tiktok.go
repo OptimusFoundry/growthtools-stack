@@ -5,9 +5,9 @@ import (
 	"errors"
 	"fmt"
 
-	"base-server/internal/infra/observability"
-	"base-server/internal/infra/store"
-	"base-server/internal/platform/clients/tiktok"
+	"meerkat/services/core/internal/infra/observability"
+	"meerkat/services/core/internal/infra/store"
+	"meerkat/services/core/internal/platform/clients/tiktok"
 )
 
 const tiktokCharacterLimit = 2200

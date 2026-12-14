@@ -9,9 +9,9 @@ import (
 	"strings"
 	"testing"
 
-	"base-server/internal/infra/observability"
-	"base-server/internal/infra/store"
-	"base-server/internal/platform/clients/threads"
+	"meerkat/services/core/internal/infra/observability"
+	"meerkat/services/core/internal/infra/store"
+	"meerkat/services/core/internal/platform/clients/threads"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"

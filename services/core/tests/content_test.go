@@ -23,7 +23,7 @@ import (
 	"testing"
 	"time"
 
-	"base-server/tests/testenv"
+	"meerkat/services/core/tests/testenv"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"

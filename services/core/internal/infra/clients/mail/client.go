@@ -1,9 +1,9 @@
 package mail
 
 import (
-	"base-server/internal/infra/observability"
 	"context"
 	"fmt"
+	"meerkat/services/core/internal/infra/observability"
 
 	"github.com/resend/resend-go/v3"
 )

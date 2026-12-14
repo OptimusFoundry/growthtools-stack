@@ -7,11 +7,11 @@ import (
 	"errors"
 	"fmt"
 
-	"base-server/internal/ai/componentmatcher"
-	githubProcessor "base-server/internal/github/processor"
-	storybookclient "base-server/internal/infra/clients/storybook"
-	"base-server/internal/infra/observability"
-	"base-server/internal/infra/store"
+	"meerkat/services/core/internal/ai/componentmatcher"
+	githubProcessor "meerkat/services/core/internal/github/processor"
+	storybookclient "meerkat/services/core/internal/infra/clients/storybook"
+	"meerkat/services/core/internal/infra/observability"
+	"meerkat/services/core/internal/infra/store"
 
 	"github.com/google/uuid"
 )

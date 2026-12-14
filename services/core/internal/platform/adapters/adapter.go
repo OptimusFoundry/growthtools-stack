@@ -6,7 +6,7 @@ import (
 	"errors"
 	"strings"
 
-	"base-server/internal/infra/store"
+	"meerkat/services/core/internal/infra/store"
 )
 
 // ErrPostNotFound indicates the platform returned not-found for a post

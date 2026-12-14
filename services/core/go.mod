@@ -1,4 +1,4 @@
-module base-server
+module meerkat/services/core
 
 go 1.25.0
 

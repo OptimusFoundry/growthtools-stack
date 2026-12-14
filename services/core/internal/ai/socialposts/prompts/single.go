@@ -6,8 +6,8 @@ import (
 	"fmt"
 	"strings"
 
-	"base-server/internal/ai/mediadescriber"
-	"base-server/internal/ai/platforms"
+	"meerkat/services/core/internal/ai/mediadescriber"
+	"meerkat/services/core/internal/ai/platforms"
 )
 
 // VoiceContext holds optional voice profile fields for prompt injection.

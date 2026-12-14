@@ -13,8 +13,8 @@ import (
 	"testing"
 	"time"
 
-	"base-server/internal/infra/store"
-	"base-server/tests/testenv"
+	"meerkat/services/core/internal/infra/store"
+	"meerkat/services/core/tests/testenv"
 
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"

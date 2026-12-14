@@ -10,10 +10,10 @@
 package processor
 
 import (
-	products "base-server/internal/money/products"
-	subscriptions "base-server/internal/money/subscriptions"
-	store "base-server/internal/infra/store"
 	context "context"
+	store "meerkat/services/core/internal/infra/store"
+	products "meerkat/services/core/internal/money/products"
+	subscriptions "meerkat/services/core/internal/money/subscriptions"
 	reflect "reflect"
 	time "time"
 

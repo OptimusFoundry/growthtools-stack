@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"base-server/internal/infra/observability"
+	"meerkat/services/core/internal/infra/observability"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"

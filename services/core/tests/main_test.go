@@ -6,7 +6,7 @@ import (
 	"os"
 	"testing"
 
-	"base-server/tests/testenv"
+	"meerkat/services/core/tests/testenv"
 )
 
 func TestMain(m *testing.M) {

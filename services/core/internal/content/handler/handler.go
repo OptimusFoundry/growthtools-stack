@@ -9,11 +9,11 @@ import (
 	"strings"
 	"sync"
 
-	"base-server/internal/ai/socialposts"
-	contentProcessor "base-server/internal/content/processor"
-	"base-server/internal/infra/apierrors"
-	"base-server/internal/infra/clients/aiclient"
-	"base-server/internal/infra/observability"
+	"meerkat/services/core/internal/ai/socialposts"
+	contentProcessor "meerkat/services/core/internal/content/processor"
+	"meerkat/services/core/internal/infra/apierrors"
+	"meerkat/services/core/internal/infra/clients/aiclient"
+	"meerkat/services/core/internal/infra/observability"
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"

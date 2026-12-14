@@ -6,9 +6,9 @@ import (
 	"fmt"
 	"time"
 
-	"base-server/internal/infra/observability"
-	"base-server/internal/infra/store"
-	"base-server/internal/platform/clients/instagram"
+	"meerkat/services/core/internal/infra/observability"
+	"meerkat/services/core/internal/infra/store"
+	"meerkat/services/core/internal/platform/clients/instagram"
 )
 
 const instagramCharacterLimit = 2200

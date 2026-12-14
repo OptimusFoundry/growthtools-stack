@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"base-server/internal/infra/store"
+	"meerkat/services/core/internal/infra/store"
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
@@ -866,4 +866,3 @@ func TestPostsAPI_RetryPost(t *testing.T) {
 		})
 	}
 }
-
