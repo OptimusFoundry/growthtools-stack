@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"sync"
 	"testing"
 )
@@ -44,6 +45,7 @@ type Expectation struct {
 	filterRequestID string // match if X-Request-ID == this value
 	filterUserID    string // match if X-User-ID == this value
 	filterAuth      string // match if Authorization == this value
+	filterCode      string // match if the OAuth code (query, else form body) == this value
 
 	owner *MockServer
 }
@@ -59,6 +61,19 @@ func NewMockServer() *MockServer {
 
 // serveHTTP handles incoming requests against registered expectations.
 func (m *MockServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
+	// Read the body before the lock: the code filter and the body matcher both need it.
+	reqBody, err := io.ReadAll(r.Body)
+	if err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+	code := r.URL.Query().Get("code")
+	if code == "" {
+		if form, parseErr := url.ParseQuery(string(reqBody)); parseErr == nil {
+			code = form.Get("code")
+		}
+	}
+
 	m.mu.Lock()
 
 	key := r.Method + " " + r.URL.Path
@@ -122,10 +137,20 @@ func (m *MockServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Priority 4 — FIFO unfiltered.
+	// Priority 4 — OAuth code match.
+	if matched == nil && code != "" {
+		for _, e := range candidates {
+			if e.filterCode != "" && e.filterCode == code {
+				matched = e
+				break
+			}
+		}
+	}
+
+	// Priority 5 — FIFO unfiltered.
 	if matched == nil {
 		for _, e := range candidates {
-			if e.filterRequestID == "" && e.filterUserID == "" && e.filterAuth == "" {
+			if e.filterRequestID == "" && e.filterUserID == "" && e.filterAuth == "" && e.filterCode == "" {
 				matched = e
 				break
 			}
@@ -145,16 +170,8 @@ func (m *MockServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Read body for matcher if needed.
-	var reqBody []byte
 	if matched.bodyMatcher != nil {
 		m.mu.Unlock()
-		var err error
-		reqBody, err = io.ReadAll(r.Body)
-		if err != nil {
-			w.WriteHeader(http.StatusInternalServerError)
-			return
-		}
 		if matchErr := matched.bodyMatcher(reqBody); matchErr != nil {
 			w.WriteHeader(http.StatusBadRequest)
 			fmt.Fprintf(w, "%s", matchErr.Error())
@@ -229,6 +246,13 @@ func (e *Expectation) ForUserID(id string) *Expectation {
 // Authorization header equals token.
 func (e *Expectation) ForAuth(token string) *Expectation {
 	e.filterAuth = token
+	return e
+}
+
+// ForCode constrains this expectation to only match requests whose OAuth
+// code equals code (query parameter, else form-encoded body).
+func (e *Expectation) ForCode(code string) *Expectation {
+	e.filterCode = code
 	return e
 }
 
