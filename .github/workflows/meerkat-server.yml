@@ -65,7 +65,7 @@ jobs:
         run: go mod download
       # The image builds without go.work, so an untidy go.mod fails only there.
       - name: Build as the image does
-        run: env GOWORK=off go build -o /dev/null .
+        run: env GOWORK=off go build -o /dev/null ./cmd/api ./cmd/workers ./cmd/dev
       - name: Vet platform
         working-directory: platform
         run: go vet ./...
