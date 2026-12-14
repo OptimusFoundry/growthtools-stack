@@ -10,9 +10,9 @@
 package handler
 
 import (
-	processor "base-server/internal/github/processor"
-	store "base-server/internal/infra/store"
 	context "context"
+	processor "meerkat/services/core/internal/github/processor"
+	store "meerkat/services/core/internal/infra/store"
 	reflect "reflect"
 
 	uuid "github.com/google/uuid"

@@ -5,8 +5,8 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"base-server/internal/infra/observability"
-	"base-server/internal/posts/processor"
+	"meerkat/services/core/internal/infra/observability"
+	"meerkat/services/core/internal/posts/processor"
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"

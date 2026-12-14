@@ -3,7 +3,7 @@ package apierrors
 import (
 	"net/http"
 
-	"base-server/internal/infra/observability"
+	"meerkat/services/core/internal/infra/observability"
 
 	"github.com/gin-gonic/gin"
 )

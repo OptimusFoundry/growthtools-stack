@@ -10,12 +10,12 @@
 package processor
 
 import (
-	commitclassifier "base-server/internal/ai/commitclassifier"
-	github "base-server/internal/infra/clients/github"
-	storybook "base-server/internal/infra/clients/storybook"
-	store "base-server/internal/infra/store"
 	context "context"
 	json "encoding/json"
+	commitclassifier "meerkat/services/core/internal/ai/commitclassifier"
+	github "meerkat/services/core/internal/infra/clients/github"
+	storybook "meerkat/services/core/internal/infra/clients/storybook"
+	store "meerkat/services/core/internal/infra/store"
 	reflect "reflect"
 	time "time"
 

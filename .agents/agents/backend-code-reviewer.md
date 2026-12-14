@@ -80,7 +80,7 @@ import (
     "context"
     "errors"
 
-    "base-server/platform/apierrors"
+    "meerkat/platform/apierrors"
 
     "github.com/gin-gonic/gin"
 )

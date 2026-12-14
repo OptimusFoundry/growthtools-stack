@@ -11,8 +11,8 @@ import (
 	"testing"
 	"time"
 
-	"base-server/internal/infra/store"
-	"base-server/tests/testenv"
+	"meerkat/services/core/internal/infra/store"
+	"meerkat/services/core/tests/testenv"
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"

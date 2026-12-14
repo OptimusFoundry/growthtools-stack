@@ -1,10 +1,10 @@
 package products
 
 import (
-	"base-server/internal/infra/observability"
-	"base-server/internal/infra/store"
 	"context"
 	"fmt"
+	"meerkat/services/core/internal/infra/observability"
+	"meerkat/services/core/internal/infra/store"
 
 	"github.com/google/uuid"
 	"github.com/stripe/stripe-go/v85"

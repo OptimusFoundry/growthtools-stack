@@ -4,8 +4,8 @@ import (
 	"encoding/json"
 	"testing"
 
-	"base-server/internal/ai/socialposts"
-	"base-server/internal/infra/store"
+	"meerkat/services/core/internal/ai/socialposts"
+	"meerkat/services/core/internal/infra/store"
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"

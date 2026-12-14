@@ -1,9 +1,9 @@
 package store
 
 import (
-	"base-server/internal/infra/observability"
 	"errors"
 	"log"
+	"meerkat/services/core/internal/infra/observability"
 	"time"
 
 	"github.com/google/uuid"

@@ -3,11 +3,11 @@ package processor
 //go:generate go run go.uber.org/mock/mockgen@latest -source=auth.go -destination=mocks_test.go -package=processor
 
 import (
-	"base-server/internal/infra/clients/googleoauth"
-	"base-server/internal/infra/observability"
-	"base-server/internal/infra/store"
 	"context"
 	"errors"
+	"meerkat/services/core/internal/infra/clients/googleoauth"
+	"meerkat/services/core/internal/infra/observability"
+	"meerkat/services/core/internal/infra/store"
 
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"

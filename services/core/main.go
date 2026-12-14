@@ -1,11 +1,11 @@
 package main
 
 import (
-	"base-server/internal/infra/bootstrap"
-	"base-server/internal/infra/config"
-	"base-server/internal/infra/observability"
-	"base-server/internal/infra/server"
 	"context"
+	"meerkat/services/core/internal/infra/bootstrap"
+	"meerkat/services/core/internal/infra/config"
+	"meerkat/services/core/internal/infra/observability"
+	"meerkat/services/core/internal/infra/server"
 	"os"
 )
 

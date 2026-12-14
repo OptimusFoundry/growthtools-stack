@@ -4,7 +4,7 @@ import (
 	"context"
 	"fmt"
 
-	"base-server/internal/infra/observability"
+	"meerkat/services/core/internal/infra/observability"
 
 	kafkago "github.com/segmentio/kafka-go"
 )

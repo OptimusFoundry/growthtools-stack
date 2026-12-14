@@ -3,9 +3,9 @@ package handler
 import (
 	"errors"
 
-	"base-server/internal/money/billing/processor"
-	"base-server/internal/infra/apierrors"
-	"base-server/internal/infra/observability"
+	"meerkat/services/core/internal/infra/apierrors"
+	"meerkat/services/core/internal/infra/observability"
+	"meerkat/services/core/internal/money/billing/processor"
 
 	"github.com/gin-gonic/gin"
 )

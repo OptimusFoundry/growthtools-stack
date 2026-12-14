@@ -3,11 +3,11 @@
 package processor
 
 import (
-	"base-server/internal/infra/clients/googleoauth"
-	"base-server/internal/infra/observability"
-	"base-server/internal/infra/store"
 	"context"
 	"errors"
+	"meerkat/services/core/internal/infra/clients/googleoauth"
+	"meerkat/services/core/internal/infra/observability"
+	"meerkat/services/core/internal/infra/store"
 	"testing"
 
 	"github.com/google/uuid"

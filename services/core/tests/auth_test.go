@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"base-server/tests/testenv"
+	"meerkat/services/core/tests/testenv"
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"

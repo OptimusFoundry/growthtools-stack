@@ -3,7 +3,7 @@ package handler
 import (
 	"net/http"
 
-	"base-server/internal/infra/apierrors"
+	"meerkat/services/core/internal/infra/apierrors"
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"

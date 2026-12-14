@@ -9,11 +9,11 @@ import (
 	"sync"
 	"time"
 
-	"base-server/internal/ai/commitclassifier"
-	githubclient "base-server/internal/infra/clients/github"
-	storybookclient "base-server/internal/infra/clients/storybook"
-	"base-server/internal/infra/observability"
-	"base-server/internal/infra/store"
+	"meerkat/services/core/internal/ai/commitclassifier"
+	githubclient "meerkat/services/core/internal/infra/clients/github"
+	storybookclient "meerkat/services/core/internal/infra/clients/storybook"
+	"meerkat/services/core/internal/infra/observability"
+	"meerkat/services/core/internal/infra/store"
 
 	"github.com/google/uuid"
 )

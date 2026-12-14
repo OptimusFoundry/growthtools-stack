@@ -6,10 +6,10 @@ import (
 	"errors"
 	"fmt"
 
-	"base-server/internal/infra/clients/kafka"
-	"base-server/internal/infra/observability"
-	"base-server/internal/infra/store"
-	"base-server/internal/platform/adapters"
+	"meerkat/services/core/internal/infra/clients/kafka"
+	"meerkat/services/core/internal/infra/observability"
+	"meerkat/services/core/internal/infra/store"
+	"meerkat/services/core/internal/platform/adapters"
 
 	"github.com/google/uuid"
 )

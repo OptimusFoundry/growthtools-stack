@@ -5,8 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 
-	"base-server/internal/infra/store"
-	"base-server/internal/platform/clients/x"
+	"meerkat/services/core/internal/infra/store"
+	"meerkat/services/core/internal/platform/clients/x"
 )
 
 // XAdapter's async surface. Splits the old blocking Publish/PublishThread

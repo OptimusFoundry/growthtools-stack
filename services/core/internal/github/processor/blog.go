@@ -11,10 +11,10 @@ import (
 	"regexp"
 	"strings"
 
-	aiblog "base-server/internal/ai/blog"
-	"base-server/internal/infra/clients/aiclient"
-	"base-server/internal/infra/observability"
-	"base-server/internal/infra/store"
+	aiblog "meerkat/services/core/internal/ai/blog"
+	"meerkat/services/core/internal/infra/clients/aiclient"
+	"meerkat/services/core/internal/infra/observability"
+	"meerkat/services/core/internal/infra/store"
 
 	"github.com/google/uuid"
 )

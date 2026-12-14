@@ -6,8 +6,8 @@ import (
 	"fmt"
 	"time"
 
-	"base-server/internal/infra/store"
-	"base-server/internal/platform/clients/threads"
+	"meerkat/services/core/internal/infra/store"
+	"meerkat/services/core/internal/platform/clients/threads"
 )
 
 // Threads async surface. Meta's container flow splits naturally into

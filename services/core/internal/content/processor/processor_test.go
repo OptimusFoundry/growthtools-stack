@@ -7,12 +7,12 @@ import (
 	"strings"
 	"testing"
 
-	"base-server/internal/ai/mediadescriber"
-	"base-server/internal/ai/socialposts"
-	"base-server/internal/content/processor"
-	"base-server/internal/infra/clients/aiclient"
-	"base-server/internal/infra/observability"
-	"base-server/internal/infra/store"
+	"meerkat/services/core/internal/ai/mediadescriber"
+	"meerkat/services/core/internal/ai/socialposts"
+	"meerkat/services/core/internal/content/processor"
+	"meerkat/services/core/internal/infra/clients/aiclient"
+	"meerkat/services/core/internal/infra/observability"
+	"meerkat/services/core/internal/infra/store"
 
 	"github.com/google/uuid"
 	"go.uber.org/mock/gomock"

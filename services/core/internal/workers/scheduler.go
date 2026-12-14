@@ -5,9 +5,9 @@ import (
 	"fmt"
 	"time"
 
-	"base-server/internal/infra/clients/kafka"
-	"base-server/internal/infra/observability"
-	"base-server/internal/infra/store"
+	"meerkat/services/core/internal/infra/clients/kafka"
+	"meerkat/services/core/internal/infra/observability"
+	"meerkat/services/core/internal/infra/store"
 )
 
 // SchedulerStore defines store operations needed by the scheduler worker

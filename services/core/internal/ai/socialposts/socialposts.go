@@ -12,11 +12,11 @@ import (
 	"strconv"
 	"strings"
 
-	"base-server/internal/ai/mediadescriber"
-	"base-server/internal/ai/platforms"
-	"base-server/internal/ai/socialposts/prompts"
-	"base-server/internal/infra/clients/aiclient"
-	"base-server/internal/infra/observability"
+	"meerkat/services/core/internal/ai/mediadescriber"
+	"meerkat/services/core/internal/ai/platforms"
+	"meerkat/services/core/internal/ai/socialposts/prompts"
+	"meerkat/services/core/internal/infra/clients/aiclient"
+	"meerkat/services/core/internal/infra/observability"
 
 	"golang.org/x/sync/errgroup"
 )

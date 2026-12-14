@@ -3,8 +3,8 @@ package processor
 import (
 	"context"
 
-	aiblog "base-server/internal/ai/blog"
-	"base-server/internal/infra/store"
+	aiblog "meerkat/services/core/internal/ai/blog"
+	"meerkat/services/core/internal/infra/store"
 
 	"github.com/google/uuid"
 )

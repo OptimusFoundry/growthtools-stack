@@ -1,10 +1,10 @@
 package email
 
 import (
-	"base-server/internal/infra/clients/mail"
-	"base-server/internal/infra/observability"
 	"context"
 	"fmt"
+	"meerkat/services/core/internal/infra/clients/mail"
+	"meerkat/services/core/internal/infra/observability"
 )
 
 // EmailService handles sending emails

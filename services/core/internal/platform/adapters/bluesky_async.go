@@ -7,8 +7,8 @@ import (
 	"strings"
 	"time"
 
-	"base-server/internal/infra/store"
-	"base-server/internal/platform/clients/bluesky"
+	"meerkat/services/core/internal/infra/store"
+	"meerkat/services/core/internal/platform/clients/bluesky"
 )
 
 // Bluesky's async surface. Today every Bluesky operation we use (blob

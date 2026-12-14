@@ -13,10 +13,10 @@ import (
 	"sync"
 	"time"
 
-	"base-server/internal/blog/processor"
-	"base-server/internal/infra/apierrors"
-	"base-server/internal/infra/observability"
-	"base-server/internal/infra/store"
+	"meerkat/services/core/internal/blog/processor"
+	"meerkat/services/core/internal/infra/apierrors"
+	"meerkat/services/core/internal/infra/observability"
+	"meerkat/services/core/internal/infra/store"
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"

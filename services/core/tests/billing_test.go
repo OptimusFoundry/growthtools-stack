@@ -26,7 +26,7 @@ import (
 	"testing"
 	"time"
 
-	"base-server/tests/testenv"
+	"meerkat/services/core/tests/testenv"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -101,7 +101,7 @@ func TestBillingAPI_Webhook(t *testing.T) {
 			name:    "400 when signature is malformed",
 			payload: []byte(`{"type":"product.created","data":{"object":{}}}`),
 			headers: map[string]string{
-				"Content-Type":    "application/json",
+				"Content-Type":     "application/json",
 				"Stripe-Signature": "t=invalid,v1=badsig",
 			},
 			wantStatus: http.StatusBadRequest,
@@ -113,7 +113,7 @@ func TestBillingAPI_Webhook(t *testing.T) {
 				payload := []byte(`{"type":"product.created","data":{"object":{}}}`)
 				sig := computeStripeSignature(payload, "whsec_wrong_secret")
 				return map[string]string{
-					"Content-Type":    "application/json",
+					"Content-Type":     "application/json",
 					"Stripe-Signature": sig,
 				}
 			}(),

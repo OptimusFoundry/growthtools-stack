@@ -7,9 +7,9 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"base-server/internal/infra/observability"
-	"base-server/internal/infra/store"
-	"base-server/internal/platform/clients/bluesky"
+	"meerkat/services/core/internal/infra/observability"
+	"meerkat/services/core/internal/infra/store"
+	"meerkat/services/core/internal/platform/clients/bluesky"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"

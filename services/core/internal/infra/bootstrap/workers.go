@@ -1,10 +1,10 @@
 package bootstrap
 
 import (
-	"base-server/internal/infra/config"
-	"base-server/internal/infra/observability"
-	"base-server/internal/infra/store"
-	"base-server/internal/workers"
+	"meerkat/services/core/internal/infra/config"
+	"meerkat/services/core/internal/infra/observability"
+	"meerkat/services/core/internal/infra/store"
+	"meerkat/services/core/internal/workers"
 )
 
 // buildWorkers constructs the workers.Manager and registers all background

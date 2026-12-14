@@ -5,8 +5,8 @@ import (
 	"errors"
 	"testing"
 
-	"base-server/internal/ai/mediadescriber"
-	"base-server/internal/infra/observability"
+	"meerkat/services/core/internal/ai/mediadescriber"
+	"meerkat/services/core/internal/infra/observability"
 
 	"go.uber.org/mock/gomock"
 )

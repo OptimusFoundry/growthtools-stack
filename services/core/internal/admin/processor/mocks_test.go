@@ -10,7 +10,7 @@ import (
 	"context"
 	"reflect"
 
-	"base-server/internal/infra/store"
+	"meerkat/services/core/internal/infra/store"
 
 	"github.com/google/uuid"
 	"go.uber.org/mock/gomock"

@@ -4,28 +4,28 @@ import (
 	"context"
 	"fmt"
 
-	"base-server/internal/infra/config"
-	"base-server/internal/infra/observability"
-	"base-server/internal/infra/store"
+	"meerkat/services/core/internal/infra/config"
+	"meerkat/services/core/internal/infra/observability"
+	"meerkat/services/core/internal/infra/store"
 
 	// Auth & billing
-	adminHandler "base-server/internal/admin/handler"
-	authHandler "base-server/internal/auth/handler"
-	billingHandler "base-server/internal/money/billing/handler"
+	adminHandler "meerkat/services/core/internal/admin/handler"
+	authHandler "meerkat/services/core/internal/auth/handler"
+	billingHandler "meerkat/services/core/internal/money/billing/handler"
 
 	// Growth Tools handlers
-	analyticsHandler "base-server/internal/analytics/handler"
-	blogHandler "base-server/internal/blog/handler"
-	chatHandler "base-server/internal/chat/handler"
-	contentHandler "base-server/internal/content/handler"
-	githubHandler "base-server/internal/github/handler"
-	mediaHandler "base-server/internal/media/handler"
-	platformsHandler "base-server/internal/platform/handler"
-	postsHandler "base-server/internal/posts/handler"
-	settingsHandler "base-server/internal/settings/handler"
-	showcaseHandler "base-server/internal/showcase/handler"
+	analyticsHandler "meerkat/services/core/internal/analytics/handler"
+	blogHandler "meerkat/services/core/internal/blog/handler"
+	chatHandler "meerkat/services/core/internal/chat/handler"
+	contentHandler "meerkat/services/core/internal/content/handler"
+	githubHandler "meerkat/services/core/internal/github/handler"
+	mediaHandler "meerkat/services/core/internal/media/handler"
+	platformsHandler "meerkat/services/core/internal/platform/handler"
+	postsHandler "meerkat/services/core/internal/posts/handler"
+	settingsHandler "meerkat/services/core/internal/settings/handler"
+	showcaseHandler "meerkat/services/core/internal/showcase/handler"
 
-	"base-server/internal/workers"
+	"meerkat/services/core/internal/workers"
 )
 
 // Dependencies holds all initialized application dependencies

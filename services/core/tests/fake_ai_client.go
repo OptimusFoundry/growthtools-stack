@@ -6,7 +6,7 @@ import (
 	"context"
 	"strings"
 
-	"base-server/internal/infra/clients/aiclient"
+	"meerkat/services/core/internal/infra/clients/aiclient"
 )
 
 // fakeAIClient is a shared test double for every internal/ai/* package.

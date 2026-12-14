@@ -6,7 +6,7 @@ import (
 	"strings"
 	"time"
 
-	"base-server/internal/infra/store"
+	"meerkat/services/core/internal/infra/store"
 )
 
 // mediaPresignTTL is the lifetime of the presigned URLs the publish and

@@ -3,7 +3,7 @@ package platforms_test
 import (
 	"testing"
 
-	"base-server/internal/ai/platforms"
+	"meerkat/services/core/internal/ai/platforms"
 )
 
 func TestGet_KnownPlatform(t *testing.T) {

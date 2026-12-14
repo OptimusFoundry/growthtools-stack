@@ -1,11 +1,11 @@
 package processor
 
 import (
-	"base-server/internal/money/subscriptions"
-	"base-server/internal/infra/observability"
 	"context"
 	"errors"
 	"fmt"
+	"meerkat/services/core/internal/infra/observability"
+	"meerkat/services/core/internal/money/subscriptions"
 
 	"github.com/google/uuid"
 	"github.com/stripe/stripe-go/v85"

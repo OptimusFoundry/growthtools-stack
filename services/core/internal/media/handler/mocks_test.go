@@ -10,9 +10,9 @@
 package handler
 
 import (
-	store "base-server/internal/infra/store"
 	context "context"
 	io "io"
+	store "meerkat/services/core/internal/infra/store"
 	reflect "reflect"
 
 	uuid "github.com/google/uuid"

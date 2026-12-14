@@ -4,7 +4,7 @@ import (
 	"strings"
 	"testing"
 
-	"base-server/internal/infra/store"
+	"meerkat/services/core/internal/infra/store"
 
 	"github.com/stretchr/testify/assert"
 )

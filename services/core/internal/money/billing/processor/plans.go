@@ -1,8 +1,8 @@
 package processor
 
 import (
-	"base-server/internal/money/products"
 	"context"
+	"meerkat/services/core/internal/money/products"
 )
 
 func (p *BillingProcessor) ListPrices(ctx context.Context) ([]products.Price, error) {

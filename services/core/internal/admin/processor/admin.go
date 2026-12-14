@@ -9,8 +9,8 @@ import (
 	"strings"
 	"time"
 
-	"base-server/internal/infra/observability"
-	"base-server/internal/infra/store"
+	"meerkat/services/core/internal/infra/observability"
+	"meerkat/services/core/internal/infra/store"
 
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"

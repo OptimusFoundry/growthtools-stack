@@ -13,9 +13,9 @@ import (
 	"fmt"
 	"strings"
 
-	"base-server/internal/ai/mediadescriber"
-	"base-server/internal/infra/clients/aiclient"
-	"base-server/internal/infra/observability"
+	"meerkat/services/core/internal/ai/mediadescriber"
+	"meerkat/services/core/internal/infra/clients/aiclient"
+	"meerkat/services/core/internal/infra/observability"
 )
 
 // AIClient is the subset of aiclient.Client used by this package.

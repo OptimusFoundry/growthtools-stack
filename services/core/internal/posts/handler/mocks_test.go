@@ -10,9 +10,9 @@
 package handler
 
 import (
-	store "base-server/internal/infra/store"
-	processor "base-server/internal/posts/processor"
 	context "context"
+	store "meerkat/services/core/internal/infra/store"
+	processor "meerkat/services/core/internal/posts/processor"
 	reflect "reflect"
 	time "time"
 

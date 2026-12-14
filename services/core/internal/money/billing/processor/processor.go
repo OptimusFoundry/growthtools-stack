@@ -3,13 +3,13 @@ package processor
 //go:generate go run go.uber.org/mock/mockgen@latest -source=processor.go -destination=mocks_test.go -package=processor
 
 import (
-	"base-server/internal/money/products"
-	"base-server/internal/money/subscriptions"
-	"base-server/internal/infra/observability"
-	"base-server/internal/infra/store"
-	"base-server/internal/infra/stripeclient"
 	"context"
 	"errors"
+	"meerkat/services/core/internal/infra/observability"
+	"meerkat/services/core/internal/infra/store"
+	"meerkat/services/core/internal/infra/stripeclient"
+	"meerkat/services/core/internal/money/products"
+	"meerkat/services/core/internal/money/subscriptions"
 	"time"
 
 	"github.com/google/uuid"

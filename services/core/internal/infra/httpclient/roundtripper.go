@@ -3,7 +3,7 @@ package httpclient
 import (
 	"net/http"
 
-	"base-server/internal/infra/observability"
+	"meerkat/services/core/internal/infra/observability"
 )
 
 // TracingTransport is an http.RoundTripper that reads X-Request-ID and X-User-ID

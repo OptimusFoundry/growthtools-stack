@@ -5,8 +5,8 @@ import (
 	"testing"
 	"time"
 
-	"base-server/internal/admin/processor"
-	"base-server/internal/infra/store"
+	"meerkat/services/core/internal/admin/processor"
+	"meerkat/services/core/internal/infra/store"
 
 	"github.com/google/uuid"
 	"go.uber.org/mock/gomock"

@@ -1,10 +1,10 @@
 package processor
 
 import (
-	"base-server/internal/infra/store"
 	"context"
 	"errors"
 	"fmt"
+	"meerkat/services/core/internal/infra/store"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"

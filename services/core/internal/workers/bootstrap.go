@@ -4,7 +4,7 @@ import (
 	"context"
 	"sync"
 
-	"base-server/internal/infra/observability"
+	"meerkat/services/core/internal/infra/observability"
 )
 
 // Worker is an interface for background workers

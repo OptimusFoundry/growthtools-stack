@@ -5,9 +5,9 @@ import (
 	"errors"
 	"fmt"
 
-	"base-server/internal/infra/observability"
-	"base-server/internal/infra/store"
-	"base-server/internal/platform/clients/linkedin"
+	"meerkat/services/core/internal/infra/observability"
+	"meerkat/services/core/internal/infra/store"
+	"meerkat/services/core/internal/platform/clients/linkedin"
 )
 
 const linkedinCharacterLimit = 3000

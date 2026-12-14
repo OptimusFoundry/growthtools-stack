@@ -5,7 +5,7 @@ import (
 	"sort"
 	"strings"
 
-	storybookclient "base-server/internal/infra/clients/storybook"
+	storybookclient "meerkat/services/core/internal/infra/clients/storybook"
 )
 
 // storyNameSuffixes are the Storybook file-naming conventions trimmed off an

@@ -10,9 +10,9 @@
 package processor
 
 import (
-	googleoauth "base-server/internal/infra/clients/googleoauth"
-	store "base-server/internal/infra/store"
 	context "context"
+	googleoauth "meerkat/services/core/internal/infra/clients/googleoauth"
+	store "meerkat/services/core/internal/infra/store"
 	reflect "reflect"
 
 	uuid "github.com/google/uuid"

@@ -16,12 +16,12 @@ import (
 	"testing"
 	"time"
 
-	"base-server/internal/infra/bootstrap"
-	"base-server/internal/infra/config"
-	"base-server/internal/infra/observability"
-	"base-server/internal/infra/server"
-	"base-server/internal/infra/store"
-	"base-server/tests/mocks"
+	"meerkat/services/core/internal/infra/bootstrap"
+	"meerkat/services/core/internal/infra/config"
+	"meerkat/services/core/internal/infra/observability"
+	"meerkat/services/core/internal/infra/server"
+	"meerkat/services/core/internal/infra/store"
+	"meerkat/services/core/tests/mocks"
 
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"

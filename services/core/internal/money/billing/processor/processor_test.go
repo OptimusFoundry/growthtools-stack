@@ -1,12 +1,12 @@
 package processor
 
 import (
-	"base-server/internal/money/products"
-	"base-server/internal/money/subscriptions"
-	"base-server/internal/infra/observability"
-	"base-server/internal/infra/stripeclient"
 	"context"
 	"errors"
+	"meerkat/services/core/internal/infra/observability"
+	"meerkat/services/core/internal/infra/stripeclient"
+	"meerkat/services/core/internal/money/products"
+	"meerkat/services/core/internal/money/subscriptions"
 	"testing"
 	"time"
 

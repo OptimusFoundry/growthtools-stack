@@ -14,7 +14,7 @@
     },
     ".agents/agents/backend-code-reviewer.md": {
       "class": "generated",
-      "sha256": "4659c474db304a7936b098e929dc1b1a3afc40e3734a2926ce488bc887003024"
+      "sha256": "8080f968f1808ceba59cf1aad03eaad4c265c6a1f601f94c2c41372cc24f0fbf"
     },
     ".agents/agents/backend-debug-helper.md": {
       "class": "generated",
@@ -318,7 +318,7 @@
     },
     ".claude/agents/qa/backend-code-reviewer.md": {
       "class": "rendered",
-      "sha256": "4f0d0d92a1a7697d7e126763d7a25480a3c6fc8a742941004ea4885e16446c78"
+      "sha256": "484808bec50e2233566c67eaa906289c6a5ebd7075a487be469a38176fa8d990"
     },
     ".claude/agents/qa/code-reviewer.md": {
       "class": "managed",
@@ -734,7 +734,7 @@
     },
     "AGENTS.md": {
       "class": "rendered",
-      "sha256": "70a3ad11537d7fbfc1e1de7c22497911ebe063fba9bb0b81bcecf6136bb511e1"
+      "sha256": "edbccf54a4a62a741f4ac0915cc51b345c50b46f5df44a84dbc8b270f130f3aa"
     },
     "CLAUDE.md": {
       "class": "rendered",
@@ -1093,6 +1093,6 @@
     "evals",
     "*-workspace"
   ],
-  "inputs_sha256": "3ed155ee5ae3afc8c2675fd5e8fe8a44b2d61742e7291132802f33e724c16447",
+  "inputs_sha256": "5af8e8946470150d469136d4770330100a0d1ef24a5cd12e47ff37acf9961c04",
   "source_version": "v6.0.1"
 }
