@@ -395,6 +395,84 @@ func (s *Store) ListPlatformPostsAwaitingMedia(ctx context.Context, limit int) (
 	return posts, nil
 }
 
+// ErrInvalidStaleStatus means that a take got a status that it must not bump.
+var ErrInvalidStaleStatus = errors.New("platform post status cannot be taken")
+
+// StalePlatformPost is a platform post row that a recovery take returned.
+type StalePlatformPost struct {
+	ID        uuid.UUID `db:"id"`
+	PostID    uuid.UUID `db:"post_id"`
+	AccountID uuid.UUID `db:"account_id"`
+}
+
+// The take has no account_id condition: a background worker serves all accounts.
+// A common table expression keeps the limit exact; IN (SELECT ... FOR UPDATE) can run twice.
+const sqlTakeStalePlatformPosts = `
+WITH due AS (
+    SELECT pp.id, p.account_id
+    FROM platform_posts pp
+    JOIN posts p ON p.id = pp.post_id
+    WHERE pp.status = $1::platform_post_status
+      AND pp.updated_at < $2
+      AND p.deleted_at IS NULL
+      AND p.status NOT IN ('draft', 'scheduled')
+    ORDER BY pp.updated_at ASC
+    LIMIT $3
+    FOR UPDATE OF pp SKIP LOCKED
+)
+UPDATE platform_posts pp
+SET updated_at = CURRENT_TIMESTAMP
+FROM due
+WHERE pp.id = due.id
+  AND pp.status = $1::platform_post_status
+  AND pp.updated_at < $2
+  AND EXISTS (
+      SELECT 1 FROM posts p2
+      WHERE p2.id = pp.post_id
+        AND p2.deleted_at IS NULL
+        AND p2.status NOT IN ('draft', 'scheduled')
+  )
+RETURNING pp.id, pp.post_id, due.account_id
+`
+
+// TakeStalePlatformPosts returns each old row in status and marks it as taken.
+// It serves only queued and media_ready. A pending row needs the parent-age rule of
+// TakeStalePendingPosts, and awaiting_media uses updated_at as its age clock, so a take must not bump it.
+func (s *Store) TakeStalePlatformPosts(ctx context.Context, status string, staleBefore time.Time, limit int) ([]StalePlatformPost, error) {
+	if status != PlatformPostStatusQueued && status != PlatformPostStatusMediaReady {
+		return nil, fmt.Errorf("%w: %q", ErrInvalidStaleStatus, status)
+	}
+	posts := make([]StalePlatformPost, 0)
+	if err := s.q(ctx).SelectContext(ctx, &posts, sqlTakeStalePlatformPosts, status, staleBefore, limit); err != nil {
+		return nil, fmt.Errorf("failed to take stale platform posts: %w", err)
+	}
+	return posts, nil
+}
+
+const sqlUpdateAwaitingMediaHandle = `
+UPDATE platform_posts
+SET media_handle = COALESCE($2::jsonb, media_handle)
+WHERE id = $1
+  AND status = 'awaiting_media'
+`
+
+// UpdateAwaitingMediaHandle saves a media handle of an awaiting_media row without a change of updated_at.
+func (s *Store) UpdateAwaitingMediaHandle(ctx context.Context, id uuid.UUID, handle json.RawMessage) (bool, error) {
+	var h any
+	if len(handle) > 0 {
+		h = []byte(handle)
+	}
+	res, err := s.q(ctx).ExecContext(ctx, sqlUpdateAwaitingMediaHandle, id, h)
+	if err != nil {
+		return false, fmt.Errorf("failed to update awaiting media handle: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("failed to read rows affected: %w", err)
+	}
+	return n == 1, nil
+}
+
 // ResetPlatformPostsForRetry resets permanently failed platform_posts so they can be retried
 const sqlResetPlatformPostsForRetry = `
 UPDATE platform_posts

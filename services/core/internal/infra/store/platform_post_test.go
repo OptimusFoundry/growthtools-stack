@@ -1022,6 +1022,224 @@ func TestUpdatePlatformPostStatus_PublishedAlwaysApplies(t *testing.T) {
 	}
 }
 
+func ownStalePlatformPosts(rows []StalePlatformPost, accountID uuid.UUID) []StalePlatformPost {
+	own := make([]StalePlatformPost, 0)
+	for _, row := range rows {
+		if row.AccountID == accountID {
+			own = append(own, row)
+		}
+	}
+	return own
+}
+
+// TestTakeStalePlatformPosts shares one database with the other tests, so it is the only test that
+// calls TakeStalePlatformPosts. Its subtests run one after the other.
+func TestTakeStalePlatformPosts(t *testing.T) {
+	t.Parallel()
+	if testing.Short() {
+		t.Skip("skipping store test in short mode")
+	}
+
+	s := SetupTestStore(t)
+
+	tests := []struct {
+		name        string
+		status      string
+		otherStatus string
+	}{
+		{name: "queued rows", status: PlatformPostStatusQueued, otherStatus: PlatformPostStatusMediaReady},
+		{name: "media_ready rows", status: PlatformPostStatusMediaReady, otherStatus: PlatformPostStatusQueued},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			accountID, postID := createTestPost(t, s)
+			now := time.Now().UTC()
+			cutoff := now.Add(-10 * time.Minute)
+			old := now.Add(-11 * time.Minute)
+			recent := now.Add(-9 * time.Minute)
+
+			setPostState(t, s, postID, PostStatusPublishing, now, false)
+			oldRow := seedPlatformPost(t, s, postID, platformPostSeed{Status: tt.status, UpdatedAt: &old})
+			recentRow := seedPlatformPost(t, s, postID, platformPostSeed{Status: tt.status, UpdatedAt: &recent})
+			seedPlatformPost(t, s, postID, platformPostSeed{Status: tt.otherStatus, UpdatedAt: &old})
+			deletedPostID := createExtraPost(t, s, accountID)
+			seedPlatformPost(t, s, deletedPostID, platformPostSeed{Status: tt.status, UpdatedAt: &old})
+			setPostState(t, s, deletedPostID, PostStatusPublishing, now, true)
+			for _, parentStatus := range []string{PostStatusDraft, PostStatusScheduled} {
+				notPublishingPostID := createExtraPost(t, s, accountID)
+				setPostState(t, s, notPublishingPostID, parentStatus, now, false)
+				seedPlatformPost(t, s, notPublishingPostID, platformPostSeed{Status: tt.status, UpdatedAt: &old})
+			}
+
+			beforeTake := time.Now().UTC()
+			first, err := s.TakeStalePlatformPosts(ctx, tt.status, cutoff, 1000)
+
+			require.NoError(t, err)
+			own := ownStalePlatformPosts(first, accountID)
+			require.Len(t, own, 1, "only the old row of the state is taken")
+			assert.Equal(t, oldRow.ID, own[0].ID)
+			assert.Equal(t, postID, own[0].PostID)
+			assert.Equal(t, accountID, own[0].AccountID)
+			taken, err := s.GetPlatformPostByID(ctx, oldRow.ID)
+			require.NoError(t, err)
+			assert.Equal(t, tt.status, taken.Status, "the status does not change")
+			assert.False(t, taken.UpdatedAt.Before(beforeTake), "updated_at is new")
+			untouched, err := s.GetPlatformPostByID(ctx, recentRow.ID)
+			require.NoError(t, err)
+			assert.Equal(t, recentRow.UpdatedAt, untouched.UpdatedAt, "a row that is not old keeps updated_at")
+
+			second, err := s.TakeStalePlatformPosts(ctx, tt.status, cutoff, 1000)
+
+			require.NoError(t, err)
+			require.NotNil(t, second)
+			assert.Empty(t, ownStalePlatformPosts(second, accountID))
+
+			t.Run("skips a locked row and does not return it after the commit", func(t *testing.T) {
+				lockedPostID := createExtraPost(t, s, accountID)
+				setPostState(t, s, lockedPostID, PostStatusPublishing, now, false)
+				lockedRow := seedPlatformPost(t, s, lockedPostID, platformPostSeed{Status: tt.status, UpdatedAt: &old})
+
+				txCtx, tx, err := s.BeginTx(ctx)
+				require.NoError(t, err)
+				defer func() { _ = tx.Rollback() }()
+				inTx, err := s.TakeStalePlatformPosts(txCtx, tt.status, cutoff, 1000)
+				require.NoError(t, err)
+				ownInTx := ownStalePlatformPosts(inTx, accountID)
+				require.Len(t, ownInTx, 1)
+				assert.Equal(t, lockedRow.ID, ownInTx[0].ID)
+
+				timeoutCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+				defer cancel()
+				whileLocked, err := s.TakeStalePlatformPosts(timeoutCtx, tt.status, cutoff, 1000)
+				require.NoError(t, err)
+				assert.Empty(t, ownStalePlatformPosts(whileLocked, accountID), "the locked row is skipped")
+
+				require.NoError(t, tx.Commit())
+				afterCommit, err := s.TakeStalePlatformPosts(ctx, tt.status, cutoff, 1000)
+				require.NoError(t, err)
+				assert.Empty(t, ownStalePlatformPosts(afterCommit, accountID), "the taken row does not come back")
+			})
+
+			t.Run("returns no more rows than the limit", func(t *testing.T) {
+				// Rows far older than any other test row sort first, so the limit applies to them.
+				veryOld := now.Add(-2 * time.Hour)
+				for i := 0; i < 3; i++ {
+					limitPostID := createExtraPost(t, s, accountID)
+					setPostState(t, s, limitPostID, PostStatusPublishing, now, false)
+					rowUpdatedAt := veryOld.Add(time.Duration(i) * time.Second)
+					seedPlatformPost(t, s, limitPostID, platformPostSeed{Status: tt.status, UpdatedAt: &rowUpdatedAt})
+				}
+
+				firstTake, err := s.TakeStalePlatformPosts(ctx, tt.status, cutoff, 2)
+				require.NoError(t, err)
+				assert.Len(t, ownStalePlatformPosts(firstTake, accountID), 2)
+
+				secondTake, err := s.TakeStalePlatformPosts(ctx, tt.status, cutoff, 2)
+				require.NoError(t, err)
+				assert.Len(t, ownStalePlatformPosts(secondTake, accountID), 1)
+			})
+		})
+	}
+}
+
+func TestTakeStalePlatformPosts_RejectsStatus(t *testing.T) {
+	t.Parallel()
+	if testing.Short() {
+		t.Skip("skipping store test in short mode")
+	}
+
+	s := SetupTestStore(t)
+
+	tests := []struct {
+		name   string
+		status string
+	}{
+		{name: "rejects pending", status: PlatformPostStatusPending},
+		{name: "rejects awaiting_media", status: PlatformPostStatusAwaitingMedia},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := context.Background()
+			_, postID := createTestPost(t, s)
+			old := time.Now().UTC().Add(-11 * time.Minute)
+			row := seedPlatformPost(t, s, postID, platformPostSeed{Status: tt.status, UpdatedAt: &old})
+
+			got, err := s.TakeStalePlatformPosts(ctx, tt.status, time.Now().UTC().Add(-10*time.Minute), 1000)
+
+			require.ErrorIs(t, err, ErrInvalidStaleStatus)
+			assert.Nil(t, got)
+			stored, err := s.GetPlatformPostByID(ctx, row.ID)
+			require.NoError(t, err)
+			assert.Equal(t, row.UpdatedAt, stored.UpdatedAt, "the row is not changed")
+			assert.Equal(t, tt.status, stored.Status)
+		})
+	}
+}
+
+func TestUpdateAwaitingMediaHandle(t *testing.T) {
+	t.Parallel()
+	if testing.Short() {
+		t.Skip("skipping store test in short mode")
+	}
+
+	s := SetupTestStore(t)
+
+	tests := []struct {
+		name        string
+		status      string
+		randomID    bool
+		handles     []string
+		wantUpdated bool
+		wantHandle  string
+	}{
+		{
+			name: "saves each new handle, keeps the handle on an empty one and keeps updated_at", status: PlatformPostStatusAwaitingMedia,
+			handles: []string{`{"step":1}`, `{"step":2}`, `{"step":3}`, ""}, wantUpdated: true, wantHandle: `{"step":3}`,
+		},
+		{
+			name: "returns false for a row in media_ready and keeps the handle", status: PlatformPostStatusMediaReady,
+			handles: []string{`{"step":1}`}, wantUpdated: false, wantHandle: `{"step":0}`,
+		},
+		{
+			name: "returns false for a random ID", status: PlatformPostStatusAwaitingMedia, randomID: true,
+			handles: []string{`{"step":1}`}, wantUpdated: false, wantHandle: `{"step":0}`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := context.Background()
+			_, postID := createTestPost(t, s)
+			fourteenMinutesAgo := time.Now().UTC().Add(-14 * time.Minute)
+			row := seedPlatformPost(t, s, postID, platformPostSeed{
+				Status: tt.status, MediaHandle: `{"step":0}`, UpdatedAt: &fourteenMinutesAgo,
+			})
+			id := row.ID
+			if tt.randomID {
+				id = uuid.New()
+			}
+
+			for _, handle := range tt.handles {
+				updated, err := s.UpdateAwaitingMediaHandle(ctx, id, json.RawMessage(handle))
+
+				require.NoError(t, err)
+				assert.Equal(t, tt.wantUpdated, updated)
+			}
+
+			stored, err := s.GetPlatformPostByID(ctx, row.ID)
+			require.NoError(t, err)
+			require.NotNil(t, stored.MediaHandle)
+			assert.JSONEq(t, tt.wantHandle, string(*stored.MediaHandle))
+			assert.Equal(t, row.UpdatedAt, stored.UpdatedAt, "updated_at does not change")
+		})
+	}
+}
+
 func TestGetStuckUploadingPlatformPosts(t *testing.T) {
 	t.Parallel()
 	if testing.Short() {

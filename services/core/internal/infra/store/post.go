@@ -173,6 +173,7 @@ func (s *Store) CountPostsByAccount(ctx context.Context, accountID uuid.UUID) (i
 	return count, nil
 }
 
+// pattern-lint:ignore S-2 existing code, outside MEER-82
 const sqlSetPostCaptureMediaIDs = `
 UPDATE posts
 SET capture_media_ids = $2, updated_at = CURRENT_TIMESTAMP
@@ -283,6 +284,7 @@ func (s *Store) UnlinkMediaFromPost(ctx context.Context, accountID, postID, medi
 	}
 
 	if _, err = s.q(txCtx).ExecContext(txCtx,
+		// pattern-lint:ignore S-2 existing code, outside MEER-82
 		`UPDATE posts SET media_ids = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2`,
 		newMediaIDs, postID); err != nil {
 		return fmt.Errorf("failed to update post media_ids: %w", err)
@@ -392,6 +394,76 @@ func (s *Store) GetDueScheduledPosts(ctx context.Context, now time.Time) ([]Post
 	err := s.q(ctx).SelectContext(ctx, &posts, sqlGetDueScheduledPosts, now)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get due scheduled posts: %w", err)
+	}
+	return posts, nil
+}
+
+// StalePost is a parent post that a recovery take returned.
+type StalePost struct {
+	ID        uuid.UUID `db:"id"`
+	AccountID uuid.UUID `db:"account_id"`
+}
+
+const sqlClaimDueScheduledPost = `
+UPDATE posts p
+SET status = CASE
+        WHEN EXISTS (SELECT 1 FROM platform_posts pp WHERE pp.post_id = p.id) THEN 'publishing'::post_status
+        ELSE 'failed'::post_status
+    END,
+    updated_at = CURRENT_TIMESTAMP
+WHERE p.id = $1
+  AND p.account_id = $2
+  AND p.status = 'scheduled'
+  AND p.scheduled_at <= $3
+  AND p.deleted_at IS NULL
+RETURNING p.status
+`
+
+// ClaimDueScheduledPost moves one due scheduled post to publishing, or to failed when it has no rows.
+func (s *Store) ClaimDueScheduledPost(ctx context.Context, accountID, id uuid.UUID, now time.Time) (string, bool, error) {
+	var status string
+	err := s.q(ctx).GetContext(ctx, &status, sqlClaimDueScheduledPost, id, accountID, now)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return "", false, nil
+		}
+		return "", false, fmt.Errorf("failed to claim due scheduled post: %w", err)
+	}
+	return status, true, nil
+}
+
+// The take has no account_id condition: a background worker serves all accounts.
+// A common table expression keeps the limit exact; IN (SELECT ... FOR UPDATE) can run twice.
+const sqlTakeStalePendingPosts = `
+WITH due AS (
+    SELECT p.id
+    FROM posts p
+    WHERE p.status = 'publishing'
+      AND p.deleted_at IS NULL
+      AND p.updated_at < $1
+      AND EXISTS (
+          SELECT 1 FROM platform_posts pp
+          WHERE pp.post_id = p.id AND pp.status = 'pending' AND pp.updated_at < $1
+      )
+    ORDER BY p.updated_at ASC
+    LIMIT $2
+    FOR UPDATE OF p SKIP LOCKED
+)
+UPDATE posts p
+SET updated_at = CURRENT_TIMESTAMP
+FROM due
+WHERE p.id = due.id
+  AND p.status = 'publishing'
+  AND p.deleted_at IS NULL
+  AND p.updated_at < $1
+RETURNING p.id, p.account_id
+`
+
+// TakeStalePendingPosts returns each old publishing post that has an old pending row, and marks it as taken.
+func (s *Store) TakeStalePendingPosts(ctx context.Context, staleBefore time.Time, limit int) ([]StalePost, error) {
+	posts := make([]StalePost, 0)
+	if err := s.q(ctx).SelectContext(ctx, &posts, sqlTakeStalePendingPosts, staleBefore, limit); err != nil {
+		return nil, fmt.Errorf("failed to take stale pending posts: %w", err)
 	}
 	return posts, nil
 }

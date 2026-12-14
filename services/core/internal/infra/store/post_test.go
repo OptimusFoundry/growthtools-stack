@@ -328,6 +328,361 @@ func TestGetDueScheduledPosts(t *testing.T) {
 	}
 }
 
+// createScheduledPostWithRows creates a scheduled post that is due and gives it rowCount pending platform rows.
+func createScheduledPostWithRows(t *testing.T, s *Store, accountID uuid.UUID, rowCount int) uuid.UUID {
+	t.Helper()
+	dueAt := time.Now().UTC().Add(-1 * time.Hour)
+	post, err := s.CreatePost(context.Background(), CreatePostParams{
+		AccountID:   accountID,
+		Content:     "due post " + uuid.New().String()[:8],
+		ContentType: ContentTypeText,
+		Status:      PostStatusScheduled,
+		ScheduledAt: &dueAt,
+		Source:      PostSourceManual,
+	})
+	require.NoError(t, err)
+	for i := 0; i < rowCount; i++ {
+		seedPlatformPost(t, s, post.ID, platformPostSeed{Status: PlatformPostStatusPending})
+	}
+	return post.ID
+}
+
+func TestClaimDueScheduledPost(t *testing.T) {
+	t.Parallel()
+	if testing.Short() {
+		t.Skip("skipping store test in short mode")
+	}
+
+	s := SetupTestStore(t)
+
+	tests := []struct {
+		name          string
+		postStatus    string
+		scheduledIn   time.Duration
+		rowCount      int
+		deleted       bool
+		otherAccount  bool
+		claimBefore   bool
+		wantStatus    string
+		wantClaimed   bool
+		wantStoredNow string
+	}{
+		{
+			name: "claims a due post with rows as publishing", postStatus: PostStatusScheduled, scheduledIn: -time.Hour, rowCount: 1,
+			wantStatus: PostStatusPublishing, wantClaimed: true, wantStoredNow: PostStatusPublishing,
+		},
+		{
+			name: "stores failed for a due post with no rows", postStatus: PostStatusScheduled, scheduledIn: -time.Hour, rowCount: 0,
+			wantStatus: PostStatusFailed, wantClaimed: true, wantStoredNow: PostStatusFailed,
+		},
+		{
+			name: "does not claim a post that is due in one hour", postStatus: PostStatusScheduled, scheduledIn: time.Hour, rowCount: 1,
+			wantStatus: "", wantClaimed: false, wantStoredNow: PostStatusScheduled,
+		},
+		{
+			name: "does not claim a draft post", postStatus: PostStatusDraft, scheduledIn: -time.Hour, rowCount: 1,
+			wantStatus: "", wantClaimed: false, wantStoredNow: PostStatusDraft,
+		},
+		{
+			name: "does not claim a deleted due post", postStatus: PostStatusScheduled, scheduledIn: -time.Hour, rowCount: 1, deleted: true,
+			wantStatus: "", wantClaimed: false, wantStoredNow: PostStatusScheduled,
+		},
+		{
+			name: "does not claim with the account ID of another account", postStatus: PostStatusScheduled, scheduledIn: -time.Hour, rowCount: 1, otherAccount: true,
+			wantStatus: "", wantClaimed: false, wantStoredNow: PostStatusScheduled,
+		},
+		{
+			name: "does not claim a post that was claimed before", postStatus: PostStatusScheduled, scheduledIn: -time.Hour, rowCount: 1, claimBefore: true,
+			wantStatus: "", wantClaimed: false, wantStoredNow: PostStatusPublishing,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := context.Background()
+			accountID := createTestAccount(t, s)
+			now := time.Now().UTC()
+			scheduledAt := now.Add(tt.scheduledIn)
+			post, err := s.CreatePost(ctx, CreatePostParams{
+				AccountID:   accountID,
+				Content:     "claim post " + uuid.New().String()[:8],
+				ContentType: ContentTypeText,
+				Status:      tt.postStatus,
+				ScheduledAt: &scheduledAt,
+				Source:      PostSourceManual,
+			})
+			require.NoError(t, err)
+			for i := 0; i < tt.rowCount; i++ {
+				seedPlatformPost(t, s, post.ID, platformPostSeed{Status: PlatformPostStatusPending})
+			}
+			if tt.deleted {
+				_, err = s.GetDB().ExecContext(ctx, `UPDATE posts SET deleted_at = NOW() WHERE id = $1`, post.ID)
+				require.NoError(t, err)
+			}
+			if tt.claimBefore {
+				_, claimed, claimErr := s.ClaimDueScheduledPost(ctx, accountID, post.ID, now)
+				require.NoError(t, claimErr)
+				require.True(t, claimed)
+			}
+			claimAccountID := accountID
+			if tt.otherAccount {
+				claimAccountID = createTestAccount(t, s)
+			}
+
+			gotStatus, gotClaimed, err := s.ClaimDueScheduledPost(ctx, claimAccountID, post.ID, now)
+
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantStatus, gotStatus)
+			assert.Equal(t, tt.wantClaimed, gotClaimed)
+			var storedStatus string
+			require.NoError(t, s.GetDB().GetContext(ctx, &storedStatus, `SELECT status::text FROM posts WHERE id = $1`, post.ID))
+			assert.Equal(t, tt.wantStoredNow, storedStatus)
+		})
+	}
+}
+
+func TestClaimDueScheduledPost_ConcurrentClaims(t *testing.T) {
+	t.Parallel()
+	if testing.Short() {
+		t.Skip("skipping store test in short mode")
+	}
+
+	s := SetupTestStore(t)
+
+	tests := []struct {
+		name string
+	}{
+		{name: "one of two overlapping claims of a due post wins"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			accountID := createTestAccount(t, s)
+			postID := createScheduledPostWithRows(t, s, accountID, 1)
+
+			firstClaimed, secondClaimed := runOverlappingClaims(t, s, func(ctx context.Context) (bool, error) {
+				_, claimed, err := s.ClaimDueScheduledPost(ctx, accountID, postID, time.Now().UTC())
+				return claimed, err
+			})
+
+			assert.True(t, firstClaimed, "the first claim wins")
+			assert.False(t, secondClaimed, "the second claim loses")
+			stored, err := s.GetPostByID(context.Background(), accountID, postID)
+			require.NoError(t, err)
+			assert.Equal(t, PostStatusPublishing, stored.Status)
+		})
+	}
+}
+
+// setPostState forces the status, updated_at and deleted_at of a parent post.
+func setPostState(t *testing.T, s *Store, postID uuid.UUID, status string, updatedAt time.Time, deleted bool) {
+	t.Helper()
+	_, err := s.GetDB().ExecContext(context.Background(), `
+UPDATE posts
+SET status = $2::post_status,
+    updated_at = $3,
+    deleted_at = CASE WHEN $4::boolean THEN NOW() ELSE NULL END
+WHERE id = $1`, postID, status, updatedAt, deleted)
+	require.NoError(t, err)
+}
+
+func ownStalePosts(posts []StalePost, accountID uuid.UUID) []StalePost {
+	own := make([]StalePost, 0)
+	for _, post := range posts {
+		if post.AccountID == accountID {
+			own = append(own, post)
+		}
+	}
+	return own
+}
+
+// TestTakeStalePendingPosts shares one database with the other tests, so it is the only test that
+// calls TakeStalePendingPosts. Its subtests run one after the other, because each take sees the
+// effect of the take before it.
+func TestTakeStalePendingPosts(t *testing.T) {
+	t.Parallel()
+	if testing.Short() {
+		t.Skip("skipping store test in short mode")
+	}
+
+	s := SetupTestStore(t)
+	ctx := context.Background()
+	accountID := createTestAccount(t, s)
+	now := time.Now().UTC()
+	old := now.Add(-11 * time.Minute)
+	cutoff := now.Add(-10 * time.Minute)
+
+	newParent := func(status string, parentUpdatedAt time.Time, deleted bool) uuid.UUID {
+		postID := createExtraPost(t, s, accountID)
+		setPostState(t, s, postID, status, parentUpdatedAt, deleted)
+		return postID
+	}
+
+	takenPostID := newParent(PostStatusPublishing, old, false)
+	oldRowUpdatedAt := old
+	seedPlatformPost(t, s, takenPostID, platformPostSeed{Status: PlatformPostStatusPending, UpdatedAt: &oldRowUpdatedAt})
+	seedPlatformPost(t, s, takenPostID, platformPostSeed{Status: PlatformPostStatusPending, UpdatedAt: &oldRowUpdatedAt})
+
+	oldRowNewParentID := newParent(PostStatusPublishing, now, false)
+	seedPlatformPost(t, s, oldRowNewParentID, platformPostSeed{Status: PlatformPostStatusPending, UpdatedAt: &oldRowUpdatedAt})
+
+	newRowOldParentID := newParent(PostStatusPublishing, old, false)
+	seedPlatformPost(t, s, newRowOldParentID, platformPostSeed{Status: PlatformPostStatusPending})
+
+	for _, status := range []string{PostStatusDraft, PostStatusScheduled} {
+		postID := newParent(status, old, false)
+		seedPlatformPost(t, s, postID, platformPostSeed{Status: PlatformPostStatusPending, UpdatedAt: &oldRowUpdatedAt})
+	}
+
+	deletedPostID := newParent(PostStatusPublishing, old, true)
+	seedPlatformPost(t, s, deletedPostID, platformPostSeed{Status: PlatformPostStatusPending, UpdatedAt: &oldRowUpdatedAt})
+
+	queuedOnlyPostID := newParent(PostStatusPublishing, old, false)
+	seedPlatformPost(t, s, queuedOnlyPostID, platformPostSeed{Status: PlatformPostStatusQueued, UpdatedAt: &oldRowUpdatedAt})
+
+	tests := []struct {
+		name string
+		run  func(t *testing.T)
+	}{
+		{
+			name: "first take returns only the old publishing post one time and marks it as taken",
+			run: func(t *testing.T) {
+				beforeTake := time.Now().UTC()
+				got, err := s.TakeStalePendingPosts(ctx, cutoff, 1000)
+
+				require.NoError(t, err)
+				own := ownStalePosts(got, accountID)
+				require.Len(t, own, 1)
+				assert.Equal(t, takenPostID, own[0].ID)
+				assert.Equal(t, accountID, own[0].AccountID)
+				stored, err := s.GetPostByID(ctx, accountID, takenPostID)
+				require.NoError(t, err)
+				assert.False(t, stored.UpdatedAt.Before(beforeTake), "updated_at of the taken parent is new")
+				assert.Equal(t, PostStatusPublishing, stored.Status)
+			},
+		},
+		{
+			name: "second take returns no post of the account",
+			run: func(t *testing.T) {
+				got, err := s.TakeStalePendingPosts(ctx, cutoff, 1000)
+
+				require.NoError(t, err)
+				require.NotNil(t, got)
+				assert.Empty(t, ownStalePosts(got, accountID))
+			},
+		},
+		{
+			name: "skips a locked post and does not return it after the commit",
+			run: func(t *testing.T) {
+				lockedPostID := newParent(PostStatusPublishing, old, false)
+				seedPlatformPost(t, s, lockedPostID, platformPostSeed{Status: PlatformPostStatusPending, UpdatedAt: &oldRowUpdatedAt})
+
+				txCtx, tx, err := s.BeginTx(ctx)
+				require.NoError(t, err)
+				defer func() { _ = tx.Rollback() }()
+				inTx, err := s.TakeStalePendingPosts(txCtx, cutoff, 1000)
+				require.NoError(t, err)
+				ownInTx := ownStalePosts(inTx, accountID)
+				require.Len(t, ownInTx, 1)
+				assert.Equal(t, lockedPostID, ownInTx[0].ID)
+
+				timeoutCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+				defer cancel()
+				whileLocked, err := s.TakeStalePendingPosts(timeoutCtx, cutoff, 1000)
+				require.NoError(t, err)
+				assert.Empty(t, ownStalePosts(whileLocked, accountID), "the locked post is skipped")
+
+				require.NoError(t, tx.Commit())
+				afterCommit, err := s.TakeStalePendingPosts(ctx, cutoff, 1000)
+				require.NoError(t, err)
+				assert.Empty(t, ownStalePosts(afterCommit, accountID), "the taken post does not come back")
+			},
+		},
+		{
+			name: "returns no more posts than the limit",
+			run: func(t *testing.T) {
+				// Parents far older than any other test row sort first, so the limit applies to them.
+				veryOld := now.Add(-2 * time.Hour)
+				for i := 0; i < 3; i++ {
+					rowUpdatedAt := veryOld.Add(time.Duration(i) * time.Second)
+					limitPostID := newParent(PostStatusPublishing, rowUpdatedAt, false)
+					seedPlatformPost(t, s, limitPostID, platformPostSeed{Status: PlatformPostStatusPending, UpdatedAt: &rowUpdatedAt})
+				}
+
+				firstTake, err := s.TakeStalePendingPosts(ctx, cutoff, 2)
+				require.NoError(t, err)
+				assert.Len(t, ownStalePosts(firstTake, accountID), 2)
+
+				secondTake, err := s.TakeStalePendingPosts(ctx, cutoff, 2)
+				require.NoError(t, err)
+				assert.Len(t, ownStalePosts(secondTake, accountID), 1)
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, tt.run)
+	}
+}
+
+func TestRecoveryStoreMethods_DatabaseError(t *testing.T) {
+	t.Parallel()
+	if testing.Short() {
+		t.Skip("skipping store test in short mode")
+	}
+
+	s := SetupTestStore(t)
+
+	tests := []struct {
+		name string
+		call func(ctx context.Context) error
+	}{
+		{
+			name: "ClaimDueScheduledPost returns the database error",
+			call: func(ctx context.Context) error {
+				_, _, err := s.ClaimDueScheduledPost(ctx, uuid.New(), uuid.New(), time.Now().UTC())
+				return err
+			},
+		},
+		{
+			name: "TakeStalePendingPosts returns the database error",
+			call: func(ctx context.Context) error {
+				_, err := s.TakeStalePendingPosts(ctx, time.Now().UTC(), 10)
+				return err
+			},
+		},
+		{
+			name: "TakeStalePlatformPosts returns the database error",
+			call: func(ctx context.Context) error {
+				_, err := s.TakeStalePlatformPosts(ctx, PlatformPostStatusQueued, time.Now().UTC(), 10)
+				return err
+			},
+		},
+		{
+			name: "UpdateAwaitingMediaHandle returns the database error",
+			call: func(ctx context.Context) error {
+				_, err := s.UpdateAwaitingMediaHandle(ctx, uuid.New(), json.RawMessage(`{"step":1}`))
+				return err
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+
+			err := tt.call(ctx)
+
+			require.ErrorIs(t, err, context.Canceled)
+			assert.NotErrorIs(t, err, ErrNotFound)
+		})
+	}
+}
+
 func TestCountPostsByAccount(t *testing.T) {
 	t.Parallel()
 	if testing.Short() {
@@ -513,6 +868,7 @@ func TestRewriteSegmentsAfterUnlink(t *testing.T) {
 	t.Run("invalid json surfaces an error", func(t *testing.T) {
 		t.Parallel()
 		_, err := rewriteSegmentsAfterUnlink(json.RawMessage("not json"), 1)
+		// pattern-lint:ignore TS-11 existing code, outside MEER-82
 		require.Error(t, err)
 	})
 

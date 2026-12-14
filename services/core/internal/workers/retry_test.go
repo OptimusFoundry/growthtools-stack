@@ -321,6 +321,7 @@ func TestRetryWorker_ProcessRetries(t *testing.T) {
 		w := &RetryWorker{store: ms, logger: logger}
 		err := w.processRetries(context.Background())
 		require.NoError(t, err)
+		assert.Empty(t, ms.claimPlatformPostForRetryCalls, "no claim")
 	})
 
 	t.Run("retryable post gets republished successfully", func(t *testing.T) {
@@ -371,6 +372,7 @@ func TestRetryWorker_ProcessRetries(t *testing.T) {
 		require.NotNil(t, publishCall)
 		assert.Equal(t, ppIDX, publishCall.ID)
 		assert.Equal(t, 2, *publishCall.AttemptCount)
+		assert.Equal(t, []uuid.UUID{ppIDX}, ms.claimPlatformPostForRetryCalls)
 	})
 
 	t.Run("retryable post fails again and schedules next retry", func(t *testing.T) {
@@ -420,6 +422,7 @@ func TestRetryWorker_ProcessRetries(t *testing.T) {
 		assert.Equal(t, 1, failCall.AttemptCount)
 		assert.Equal(t, "still failing", failCall.ErrorMessage)
 		assert.NotNil(t, failCall.NextRetryAt, "should schedule another retry since attempt 2 < max 3")
+		assert.Equal(t, []uuid.UUID{ppIDX}, ms.claimPlatformPostForRetryCalls)
 	})
 
 	t.Run("retryable post at max attempts becomes permanent failure", func(t *testing.T) {
@@ -467,6 +470,7 @@ func TestRetryWorker_ProcessRetries(t *testing.T) {
 		assert.Equal(t, 2, failCall.AttemptCount)
 		assert.Equal(t, "permanent failure", failCall.ErrorMessage)
 		assert.Nil(t, failCall.NextRetryAt, "should NOT schedule retry at max attempts")
+		assert.Equal(t, []uuid.UUID{ppIDX}, ms.claimPlatformPostForRetryCalls)
 
 		// Post status should be failed
 		require.Len(t, ms.updatePostStatusCalls, 1)
@@ -487,6 +491,7 @@ func TestRetryWorker_ProcessRetries(t *testing.T) {
 		err := w.processRetries(context.Background())
 		require.ErrorIs(t, err, errDBDown)
 		assert.Contains(t, err.Error(), "failed to get retryable posts")
+		assert.Empty(t, ms.claimPlatformPostForRetryCalls, "no claim")
 	})
 
 	t.Run("get post error skips post group without stopping", func(t *testing.T) {
@@ -529,6 +534,7 @@ func TestRetryWorker_ProcessRetries(t *testing.T) {
 
 		// Second post should still have been processed
 		assert.Equal(t, 1, xAdapter.publishCallCount)
+		assert.Equal(t, []uuid.UUID{ppID2}, ms.claimPlatformPostForRetryCalls, "only the row of the group that loads is claimed")
 	})
 
 	t.Run("no connection for platform fails retry", func(t *testing.T) {
@@ -567,6 +573,7 @@ func TestRetryWorker_ProcessRetries(t *testing.T) {
 		assert.Equal(t, store.PlatformPostStatusPublishing, ms.failPlatformPostCalls[0].From)
 		assert.Equal(t, 0, ms.failPlatformPostCalls[0].AttemptCount)
 		assert.Contains(t, ms.failPlatformPostCalls[0].ErrorMessage, "no platform connection")
+		assert.Equal(t, []uuid.UUID{ppIDX}, ms.claimPlatformPostForRetryCalls)
 	})
 
 	t.Run("multiple platform posts for same post grouped correctly", func(t *testing.T) {
@@ -612,6 +619,7 @@ func TestRetryWorker_ProcessRetries(t *testing.T) {
 
 		assert.Equal(t, 1, xAdapter.publishCallCount)
 		assert.Equal(t, 1, liAdapter.publishCallCount)
+		assert.ElementsMatch(t, []uuid.UUID{ppID1, ppID2}, ms.claimPlatformPostForRetryCalls, "each row of the group is claimed")
 
 		// Post should be resolved to published
 		require.Len(t, ms.updatePostStatusCalls, 1)
