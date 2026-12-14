@@ -52,6 +52,7 @@ type AsyncPublishStore interface {
 	TransitionPlatformPost(ctx context.Context, params store.TransitionPlatformPostParams) (store.PlatformPost, bool, error)
 	FailPlatformPost(ctx context.Context, params store.FailPlatformPostParams) (bool, error)
 	ListPlatformPostsAwaitingMedia(ctx context.Context, limit int) ([]store.RetryablePlatformPost, error)
+	UpdateAwaitingMediaHandle(ctx context.Context, id uuid.UUID, handle json.RawMessage) (bool, error)
 }
 
 // buildPostSpec assembles the adapters.PostSpec each async method

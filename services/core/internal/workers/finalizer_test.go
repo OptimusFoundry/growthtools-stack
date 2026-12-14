@@ -21,6 +21,8 @@ type finalizeRun struct {
 	store          *mockAsyncStore
 	adapter        *mockAsyncAdapter
 	useSyncAdapter bool
+	noAdapter      bool
+	refreshErr     error
 	tokenRefreshes int
 	callLog        []string
 	finalizeHandle json.RawMessage
@@ -255,6 +257,56 @@ func TestFinalizerWorker_Handle(t *testing.T) {
 			},
 		},
 		{
+			name: "token refresh failure fails the claimed row",
+			setup: func(run *finalizeRun) {
+				run.claimResult = withAttempt(1)
+				run.refreshErr = errors.New("refresh denied")
+			},
+			assertFn: func(t *testing.T, run *finalizeRun) {
+				require.Len(t, run.store.failPlatformPostCalls, 1)
+				call := run.store.failPlatformPostCalls[0]
+				assert.Equal(t, store.PlatformPostStatusPublishing, call.From)
+				assert.Equal(t, 1, call.AttemptCount)
+				assert.Contains(t, call.ErrorMessage, "refresh denied")
+				assert.Equal(t, 0, run.adapter.finalizeCalls, "no Finalize call")
+			},
+		},
+		{
+			name: "missing adapter fails the claimed row",
+			setup: func(run *finalizeRun) {
+				run.claimResult = withAttempt(1)
+				run.noAdapter = true
+			},
+			assertFn: func(t *testing.T, run *finalizeRun) {
+				require.Len(t, run.store.failPlatformPostCalls, 1)
+				call := run.store.failPlatformPostCalls[0]
+				assert.Equal(t, store.PlatformPostStatusPublishing, call.From)
+				assert.Equal(t, 1, call.AttemptCount)
+				assert.Contains(t, call.ErrorMessage, "no adapter for platform x")
+				assert.Equal(t, 0, run.adapter.finalizeCalls, "no Finalize call")
+			},
+		},
+		{
+			name: "thread_segments that is not valid JSON fails the claimed row",
+			setup: func(run *finalizeRun) {
+				run.claimResult = func() (store.PlatformPost, bool, error) {
+					row := claimedPP
+					row.AttemptCount = 1
+					badSegments := json.RawMessage(`not json`)
+					row.ThreadSegments = &badSegments
+					return row, true, nil
+				}
+			},
+			assertFn: func(t *testing.T, run *finalizeRun) {
+				require.Len(t, run.store.failPlatformPostCalls, 1)
+				call := run.store.failPlatformPostCalls[0]
+				assert.Equal(t, store.PlatformPostStatusPublishing, call.From)
+				assert.Equal(t, 1, call.AttemptCount)
+				assert.Contains(t, call.ErrorMessage, "thread_segments")
+				assert.Equal(t, 0, run.adapter.finalizeCalls, "no Finalize call")
+			},
+		},
+		{
 			name: "invalid event JSON returns error",
 			setup: func(run *finalizeRun) {
 				run.payload = []byte("not json")
@@ -277,10 +329,17 @@ func TestFinalizerWorker_Handle(t *testing.T) {
 			if run.useSyncAdapter {
 				adapter = &mockAdapter{} // does not implement AsyncPlatformAdapter
 			}
-			registry := adapters.NewAdapterRegistry(map[string]adapters.PlatformAdapter{"x": adapter})
+			registered := map[string]adapters.PlatformAdapter{"x": adapter}
+			if run.noAdapter {
+				registered = map[string]adapters.PlatformAdapter{}
+			}
+			registry := adapters.NewAdapterRegistry(registered)
 			refresher := &mockTokenRefresher{
 				ensureFreshFn: func(_ context.Context, conn store.PlatformConnection) (store.PlatformConnection, error) {
 					run.tokenRefreshes++
+					if run.refreshErr != nil {
+						return store.PlatformConnection{}, run.refreshErr
+					}
 					return conn, nil
 				},
 			}

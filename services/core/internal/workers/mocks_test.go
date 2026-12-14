@@ -227,8 +227,93 @@ type mockAsyncStore struct {
 	listPlatformPostsAwaitingMedia func(ctx context.Context, limit int) ([]store.RetryablePlatformPost, error)
 	transitionPlatformPost         func(ctx context.Context, params store.TransitionPlatformPostParams) (store.PlatformPost, bool, error)
 
+	updateAwaitingMediaHandle func(ctx context.Context, id uuid.UUID, handle json.RawMessage) (bool, error)
+
 	// call tracking
-	transitionCalls []store.TransitionPlatformPostParams
+	transitionCalls   []store.TransitionPlatformPostParams
+	handleUpdateCalls []handleUpdateCall
+}
+
+type handleUpdateCall struct {
+	ID     uuid.UUID
+	Handle json.RawMessage
+}
+
+// UpdateAwaitingMediaHandle records the call. The default result is true, nil.
+func (m *mockAsyncStore) UpdateAwaitingMediaHandle(ctx context.Context, id uuid.UUID, handle json.RawMessage) (bool, error) {
+	m.handleUpdateCalls = append(m.handleUpdateCalls, handleUpdateCall{ID: id, Handle: handle})
+	if m.updateAwaitingMediaHandle != nil {
+		return m.updateAwaitingMediaHandle(ctx, id, handle)
+	}
+	return true, nil
+}
+
+// mockSchedulerStore implements SchedulerStore for testing.
+type mockSchedulerStore struct {
+	getDueScheduledPosts  func(ctx context.Context, now time.Time) ([]store.Post, error)
+	claimDueScheduledPost func(ctx context.Context, accountID, id uuid.UUID, now time.Time) (string, bool, error)
+
+	getDueCalls []time.Time
+	claimCalls  []claimDueCall
+}
+
+type claimDueCall struct {
+	AccountID uuid.UUID
+	ID        uuid.UUID
+	Now       time.Time
+}
+
+func (m *mockSchedulerStore) GetDueScheduledPosts(ctx context.Context, now time.Time) ([]store.Post, error) {
+	m.getDueCalls = append(m.getDueCalls, now)
+	if m.getDueScheduledPosts != nil {
+		return m.getDueScheduledPosts(ctx, now)
+	}
+	return nil, nil
+}
+
+// ClaimDueScheduledPost records the call. The default result is "", false, nil.
+func (m *mockSchedulerStore) ClaimDueScheduledPost(ctx context.Context, accountID, id uuid.UUID, now time.Time) (string, bool, error) {
+	m.claimCalls = append(m.claimCalls, claimDueCall{AccountID: accountID, ID: id, Now: now})
+	if m.claimDueScheduledPost != nil {
+		return m.claimDueScheduledPost(ctx, accountID, id, now)
+	}
+	return "", false, nil
+}
+
+// mockRecoveryStore implements RecoveryStore for testing.
+type mockRecoveryStore struct {
+	takeStalePendingPosts  func(ctx context.Context, staleBefore time.Time, limit int) ([]store.StalePost, error)
+	takeStalePlatformPosts func(ctx context.Context, status string, staleBefore time.Time, limit int) ([]store.StalePlatformPost, error)
+
+	takePendingCalls  []takeCall
+	takePlatformCalls []takeCall
+	takeOrder         []string
+}
+
+type takeCall struct {
+	Status      string
+	StaleBefore time.Time
+	Limit       int
+}
+
+// TakeStalePendingPosts records the call. The default result is an empty slice.
+func (m *mockRecoveryStore) TakeStalePendingPosts(ctx context.Context, staleBefore time.Time, limit int) ([]store.StalePost, error) {
+	m.takePendingCalls = append(m.takePendingCalls, takeCall{Status: store.PlatformPostStatusPending, StaleBefore: staleBefore, Limit: limit})
+	m.takeOrder = append(m.takeOrder, store.PlatformPostStatusPending)
+	if m.takeStalePendingPosts != nil {
+		return m.takeStalePendingPosts(ctx, staleBefore, limit)
+	}
+	return []store.StalePost{}, nil
+}
+
+// TakeStalePlatformPosts records the call. The default result is an empty slice.
+func (m *mockRecoveryStore) TakeStalePlatformPosts(ctx context.Context, status string, staleBefore time.Time, limit int) ([]store.StalePlatformPost, error) {
+	m.takePlatformCalls = append(m.takePlatformCalls, takeCall{Status: status, StaleBefore: staleBefore, Limit: limit})
+	m.takeOrder = append(m.takeOrder, status)
+	if m.takeStalePlatformPosts != nil {
+		return m.takeStalePlatformPosts(ctx, status, staleBefore, limit)
+	}
+	return []store.StalePlatformPost{}, nil
 }
 
 // TransitionPlatformPost records the call. The default result is a row with the ID, the To

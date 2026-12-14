@@ -22,6 +22,7 @@ type uploadRun struct {
 	asyncAdapter   *mockAsyncAdapter
 	syncAdapter    *mockAdapter
 	useSyncAdapter bool
+	noAdapter      bool
 	tokenRefreshes int
 	refreshErr     error
 	payload        []byte
@@ -315,6 +316,69 @@ func TestMediaUploadWorker_Handle(t *testing.T) {
 			},
 		},
 		{
+			name: "missing adapter fails the claimed row",
+			setup: func(run *uploadRun) {
+				run.claimResult = func() (store.PlatformPost, bool, error) {
+					row := claimedPP
+					row.AttemptCount = 1
+					return row, true, nil
+				}
+				run.noAdapter = true
+			},
+			assertFn: func(t *testing.T, run *uploadRun) {
+				require.Len(t, run.store.failPlatformPostCalls, 1)
+				call := run.store.failPlatformPostCalls[0]
+				assert.Equal(t, store.PlatformPostStatusUploading, call.From)
+				assert.Equal(t, 1, call.AttemptCount)
+				assert.Contains(t, call.ErrorMessage, "no adapter for platform x")
+				assert.Equal(t, 0, run.asyncAdapter.startCalls, "no StartPublish call")
+				assert.Empty(t, run.pub.publishCalls, "no event")
+			},
+		},
+		{
+			name: "thread_segments that is not valid JSON fails the claimed row",
+			setup: func(run *uploadRun) {
+				run.claimResult = func() (store.PlatformPost, bool, error) {
+					row := claimedPP
+					row.AttemptCount = 1
+					badSegments := json.RawMessage(`not json`)
+					row.ThreadSegments = &badSegments
+					return row, true, nil
+				}
+			},
+			assertFn: func(t *testing.T, run *uploadRun) {
+				require.Len(t, run.store.failPlatformPostCalls, 1)
+				call := run.store.failPlatformPostCalls[0]
+				assert.Equal(t, store.PlatformPostStatusUploading, call.From)
+				assert.Equal(t, 1, call.AttemptCount)
+				assert.Contains(t, call.ErrorMessage, "thread_segments")
+				assert.Equal(t, 0, run.asyncAdapter.startCalls, "no StartPublish call")
+				assert.Empty(t, run.pub.publishCalls, "no event")
+			},
+		},
+		{
+			name: "transition error after StartPublish fails the claimed row",
+			setup: func(run *uploadRun) {
+				run.claimResult = func() (store.PlatformPost, bool, error) {
+					row := claimedPP
+					row.AttemptCount = 1
+					return row, true, nil
+				}
+				run.laterTransition = func(store.TransitionPlatformPostParams) (store.PlatformPost, bool, error) {
+					return store.PlatformPost{}, false, errTransitionQuery
+				}
+			},
+			assertFn: func(t *testing.T, run *uploadRun) {
+				require.Len(t, run.store.failPlatformPostCalls, 1)
+				call := run.store.failPlatformPostCalls[0]
+				assert.Equal(t, store.PlatformPostStatusUploading, call.From)
+				assert.Equal(t, 1, call.AttemptCount)
+				assert.Contains(t, call.ErrorMessage, errTransitionQuery.Error())
+				assert.Equal(t, 1, run.asyncAdapter.startCalls)
+				assert.Empty(t, run.pub.publishCalls, "no event")
+			},
+		},
+		{
 			name: "invalid event JSON returns error",
 			setup: func(run *uploadRun) {
 				run.payload = []byte("not json")
@@ -337,7 +401,11 @@ func TestMediaUploadWorker_Handle(t *testing.T) {
 			if run.useSyncAdapter {
 				adapter = run.syncAdapter
 			}
-			registry := adapters.NewAdapterRegistry(map[string]adapters.PlatformAdapter{"x": adapter})
+			registered := map[string]adapters.PlatformAdapter{"x": adapter}
+			if run.noAdapter {
+				registered = map[string]adapters.PlatformAdapter{}
+			}
+			registry := adapters.NewAdapterRegistry(registered)
 			refresher := &mockTokenRefresher{
 				ensureFreshFn: func(_ context.Context, conn store.PlatformConnection) (store.PlatformConnection, error) {
 					run.tokenRefreshes++
@@ -372,6 +440,8 @@ func TestMediaUploadWorker_Handle(t *testing.T) {
 }
 
 var errClaimQuery = errors.New("claim query failed")
+
+var errTransitionQuery = errors.New("transition query failed")
 
 // Compile-time check: mockAsyncStore satisfies AsyncPublishStore
 var _ AsyncPublishStore = (*mockAsyncStore)(nil)

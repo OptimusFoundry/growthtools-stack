@@ -49,7 +49,7 @@ func NewReadyReconciler(
 		logger:         logger,
 		interval:       5 * time.Second,
 		batchSize:      50,
-		stuckAfter:     3 * time.Minute,
+		stuckAfter:     15 * time.Minute,
 	}
 }
 
@@ -128,12 +128,8 @@ func (w *ReadyReconciler) advance(ctx context.Context, row store.RetryablePlatfo
 	if !ready {
 		// Persist the updated handle (e.g. X's refreshed
 		// processing_info) so the next tick reads the latest state.
-		_, applied, err := w.store.TransitionPlatformPost(ctx, store.TransitionPlatformPostParams{
-			ID:          row.ID,
-			From:        store.PlatformPostStatusAwaitingMedia,
-			To:          store.PlatformPostStatusAwaitingMedia,
-			MediaHandle: updated,
-		})
+		// A transition would reset updated_at, which is the age that stuckAfter measures.
+		applied, err := w.store.UpdateAwaitingMediaHandle(ctx, row.ID, updated)
 		if err != nil {
 			w.logger.Error(ctx, "failed to persist updated handle", err)
 		} else if !applied {
