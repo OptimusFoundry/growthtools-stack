@@ -1,0 +1,1129 @@
+#!/usr/bin/env python3
+"""Selftest for scripts/check and scripts/pattern-lint (stdlib unittest).
+
+Builds a throwaway repo (a Go module with passing, failing and rule-breaking
+packages), copies both scripts into it, and runs them there. The test database
+parts need Docker and are skipped by design: no case here opens a connection.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from importlib.machinery import SourceFileLoader
+
+HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+HAVE_GO = shutil.which("go") is not None
+
+FILES = {
+    ".harness/config.json": '{"vars": {"go_services": "core edge"}}\n',
+    "services/core/go.mod": "module fx\n\ngo 1.21\n",
+    "services/core/go.sum": "",
+    "database/migrations/V0001__init.sql": (
+        "CREATE TABLE posts (\n  id UUID PRIMARY KEY,\n  account_id UUID NOT NULL,\n  deleted_at TIMESTAMPTZ\n);\n"
+        "CREATE TABLE events (\n  id UUID PRIMARY KEY,\n  account_id UUID NOT NULL\n);\n"
+    ),
+    # passes everything
+    "services/core/internal/good/processor/p.go": "package processor\n\nfunc Add(a, b int) int { return a + b }\n",
+    "services/core/internal/good/processor/p_test.go": (
+        'package processor\n\nimport "testing"\n\n'
+        "func TestAdd(t *testing.T) {\n\tt.Parallel()\n\tif Add(1, 2) != 3 {\n\t\tt.Fatal(\"bad\")\n\t}\n}\n\n"
+        "func TestSkipped(t *testing.T) {\n\tt.Parallel()\n\tt.Skip(\"no\")\n}\n"
+    ),
+    "services/core/internal/good/processor/table_test.go": (
+        'package processor\n\nimport "testing"\n\n'
+        "func TestTable(t *testing.T) {\n\tt.Parallel()\n"
+        "\tfor _, name := range []string{\"web search turn bills searches\", \"a+b (x)\"} {\n"
+        "\t\tt.Run(name, func(t *testing.T) { t.Parallel() })\n\t}\n"
+        "\tt.Run(\"outer\", func(t *testing.T) {\n\t\tt.Parallel()\n"
+        "\t\tt.Run(\"inner one\", func(t *testing.T) { t.Parallel() })\n\t})\n}\n"
+    ),
+    # a test that skips itself under -short: a named run must re-run it without -short
+    "services/core/internal/good/processor/long_test.go": (
+        'package processor\n\nimport "testing"\n\n'
+        "func TestLong(t *testing.T) {\n\tt.Parallel()\n\tif testing.Short() {\n\t\tt.Skip(\"long\")\n\t}\n}\n\n"
+        # the parent skips before t.Run, so -short reports only the parent as skipped
+        "func TestLongTable(t *testing.T) {\n\tt.Parallel()\n\tif testing.Short() {\n\t\tt.Skip(\"long\")\n\t}\n"
+        "\tt.Run(\"sub one\", func(t *testing.T) { t.Parallel() })\n}\n"
+    ),
+    # a package with no _test.go files: build and vet only
+    "services/core/internal/notests/model/m.go": "package model\n\nfunc One() int { return 1 }\n",
+    # one failing and one passing test: fail fast and --red
+    "services/core/internal/broken/processor/p.go": "package processor\n\nfunc Two() int { return 3 }\n",
+    "services/core/internal/broken/processor/p_test.go": (
+        'package processor\n\nimport "testing"\n\n'
+        "func TestBroken(t *testing.T) {\n\tt.Parallel()\n\tif Two() != 2 {\n\t\tt.Fatal(\"two is not 2\")\n\t}\n}\n\n"
+        "func TestFine(t *testing.T) {\n\tt.Parallel()\n\tt.Log(\"noise from a passing test\")\n}\n"
+    ),
+    # a test that never ends: the -timeout must end it
+    "services/core/internal/hang/processor/p.go": "package processor\n\nfunc One() int { return 1 }\n",
+    "services/core/internal/hang/processor/p_test.go": (
+        'package processor\n\nimport (\n\t"testing"\n\t"time"\n)\n\n'
+        "func TestHang(t *testing.T) {\n\tt.Parallel()\n\ttime.Sleep(time.Hour)\n}\n"
+    ),
+    # a new test for code not written yet: a red build
+    "services/core/internal/redbuild/processor/p.go": "package processor\n",
+    "services/core/internal/redbuild/processor/p_test.go": (
+        'package processor\n\nimport "testing"\n\n'
+        "func TestNotYet(t *testing.T) {\n\tt.Parallel()\n\t_ = NotYet()\n}\n"
+    ),
+    # a second package for a multi-package card
+    "services/core/internal/other/processor/p.go": "package processor\n\nfunc Three() int { return 3 }\n",
+    "services/core/internal/other/processor/p_test.go": (
+        'package processor\n\nimport "testing"\n\n'
+        "func TestOther(t *testing.T) {\n\tt.Parallel()\n\tif Three() != 3 {\n\t\tt.Fatal(\"bad\")\n\t}\n}\n"
+    ),
+    # fails go build
+    "services/core/internal/bad/processor/p.go": "package processor\n\nfunc Add() int { return undefinedThing }\n",
+    # fails gofmt only
+    "services/core/internal/ugly/processor/p.go": "package processor\n\nfunc   Add() int {return 1}\n",
+    # fails gofmt only; checked with --no-write, so it must stay as it is
+    "services/core/internal/ugly2/processor/p.go": "package processor\n\nfunc   Add() int {return 1}\n",
+    # breaks pattern rules
+    "services/core/internal/infra/store/thing.go": (
+        "package store\n\n"
+        "type Store struct{}\ntype Thing struct{}\n\n"
+        "const sqlBad = `SELECT * FROM things WHERE id = $1`\n"
+        "const sqlPosts = `SELECT id FROM posts WHERE id = $1`\n"
+        "const sqlEvents = `SELECT id FROM events WHERE id = $1`\n\n"
+        "func (s Store) Get() int { return 1 }\n\n"
+        "func (s *Store) List(db interface{ Select(any, string) error }) ([]Thing, error) {\n"
+        "\tvar things []Thing\n"
+        "\tif err := db.Select(&things, sqlBad); err != nil {\n\t\treturn nil, err\n\t}\n"
+        "\treturn things, nil\n}\n\n"
+        "func (s *Store) Ok() []Thing {\n\tlist := make([]Thing, 0)\n\treturn list\n}\n"
+    ),
+    "services/core/internal/infra/store/waived.go": (
+        "package store\n\n"
+        "// pattern-lint:ignore S-1 legacy table\n"
+        "const sqlLegacy = `SELECT * FROM legacy`\n"
+    ),
+    "services/core/internal/infra/store/BadName.go": "package store\n",
+    # a clean package whose subpackage breaks a rule: `go test ./pkg` never reads pkg/sub
+    "services/core/internal/parent/processor/p.go": "package processor\n\nfunc One() int { return 1 }\n",
+    "services/core/internal/parent/processor/sub/s.go": "package sub\n\nconst q = `SELECT * FROM x`\n",
+    "services/core/internal/parent/processor/sub/BadName.go": "package sub\n",
+    # a second module: go must run with platform/ as cwd, not services/core
+    "platform/go.mod": "module plat\n\ngo 1.21\n",
+    "platform/go.sum": "",
+    "platform/kafka/k.go": "package kafka\n\nfunc One() int { return 1 }\n",
+    # stands in for the real stub builder: leaves a marker the integration test looks for
+    "services/core/tests/testenv/cmd/buildstubs/main.go": (
+        'package main\n\nimport "os"\n\n'
+        'func main() { _ = os.WriteFile(os.Args[1]+"/stub-marker", []byte("x"), 0o644) }\n'
+    ),
+    # only _test.go files, like every real tests/<domain> package: `go build` alone refuses it
+    "services/core/tests/dom/d_test.go": (
+        "//go:build integration\n\npackage dom\n\nimport (\n\t\"os\"\n\t\"testing\"\n)\n\n"
+        "func TestUsesPrebuiltStubs(t *testing.T) {\n\tt.Parallel()\n"
+        "\tif _, err := os.Stat(os.Getenv(\"TESTENV_STUB_DIR\") + \"/stub-marker\"); err != nil {\n"
+        "\t\tt.Fatal(err)\n\t}\n}\n"
+    ),
+    # its own build tag: under -tags=integration the package has no files, so a pass proves the tag
+    "services/core/tests/system/s_test.go": (
+        "//go:build system\n\npackage system\n\nimport (\n\t\"os\"\n\t\"testing\"\n)\n\n"
+        "func TestUsesPrebuiltStubs(t *testing.T) {\n\tt.Parallel()\n"
+        "\tif _, err := os.Stat(os.Getenv(\"TESTENV_STUB_DIR\") + \"/stub-marker\"); err != nil {\n"
+        "\t\tt.Fatal(err)\n\t}\n}\n"
+    ),
+    # a second service: its tests/ packages are integration packages too, read its own env.test,
+    # and get no stubs, because it has no tests/testenv/cmd/buildstubs
+    "services/edge/go.mod": "module edgefx\n\ngo 1.21\n",
+    "services/edge/go.sum": "",
+    "services/edge/env.test": "EDGE_MARKER=from-edge-env\n",
+    "services/edge/tests/live/l_test.go": (
+        "package live\n\nimport (\n\t\"os\"\n\t\"testing\"\n)\n\n"
+        "func TestReadsItsOwnEnv(t *testing.T) {\n\tt.Parallel()\n"
+        "\tif os.Getenv(\"EDGE_MARKER\") != \"from-edge-env\" {\n"
+        "\t\tt.Fatal(\"services/edge/env.test was not loaded\")\n\t}\n"
+        "\tif os.Getenv(\"TESTENV_STUB_DIR\") != \"\" {\n"
+        "\t\tt.Fatal(\"edge has no stub builder, so it must get no stub dir\")\n\t}\n}\n"
+    ),
+}
+
+
+def load(name: str, path: str):
+    loader = SourceFileLoader(name, path)
+    spec = importlib.util.spec_from_loader(name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+def write(root: str, rel: str, text: str) -> None:
+    path = os.path.join(root, rel)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(text)
+
+
+def read(root: str, rel: str) -> str:
+    with open(os.path.join(root, rel), encoding="utf-8") as f:
+        return f.read()
+
+
+class Fixture(unittest.TestCase):
+    root = ""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.root = os.path.realpath(tempfile.mkdtemp(prefix="check-selftest-"))
+        for rel, text in FILES.items():
+            write(cls.root, rel, text)
+        os.makedirs(os.path.join(cls.root, "scripts", "lib"))
+        for name in ("check", "pattern-lint"):
+            dst = os.path.join(cls.root, "scripts", name)
+            shutil.copy(os.path.join(HERE, name), dst)
+            os.chmod(dst, 0o755)
+        for name in ("affected.py", "check_stamp.py", "gitutil.py", "services.py", "stackenv.py", "stubs.py"):
+            shutil.copy(os.path.join(HERE, "lib", name), os.path.join(cls.root, "scripts", "lib"))
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.root, ignore_errors=True)
+
+    def run_script(self, name, *args, env=None):
+        # The stub cache lives under the fixture root, never in the user's ~/.cache.
+        full = dict(os.environ, HARNESS_CACHE_DIR=os.path.join(self.root, ".cache"), **(env or {}))
+        p = subprocess.run([sys.executable, os.path.join(self.root, "scripts", name), *args],
+                           cwd=self.root, capture_output=True, text=True, env=full, timeout=300)
+        return p.returncode, p.stdout, p.stderr
+
+
+class TestPatternLint(Fixture):
+    def lint(self, rel):
+        return self.run_script("pattern-lint", rel)
+
+    def test_store_errors_are_reported_with_rule_ids(self):
+        code, out, _ = self.lint("services/core/internal/infra/store/thing.go")
+        self.assertEqual(code, 1)
+        self.assertRegex(out, r"(?m)^S-1 services/core/internal/infra/store/thing\.go:6 ")
+        self.assertRegex(out, r"(?m)^S-6 services/core/internal/infra/store/thing\.go:10 .*value receiver")
+        self.assertRegex(out, r"(?m)^S-3 services/core/internal/infra/store/thing\.go:14 ")
+
+    def test_make_slice_is_not_flagged(self):
+        _, out, _ = self.lint("services/core/internal/infra/store/thing.go")
+        self.assertNotIn("Ok:", out)
+        self.assertEqual(len([l for l in out.splitlines() if l.startswith("S-3 ")]), 1)
+
+    def test_soft_delete_warning_only_for_tables_with_deleted_at(self):
+        _, out, _ = self.lint("services/core/internal/infra/store/thing.go")
+        warns = [l for l in out.splitlines() if l.startswith("warn S-2 ")]
+        self.assertTrue(any("posts has no `deleted_at IS NULL`" in l for l in warns), out)
+        self.assertFalse(any("events" in l for l in warns), "immutable table must be waived")
+
+    def test_ignore_comment_waives_one_finding(self):
+        code, out, _ = self.lint("services/core/internal/infra/store/waived.go")
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("S-1", out)
+
+    def test_file_name_rule(self):
+        code, out, _ = self.lint("services/core/internal/infra/store/BadName.go")
+        self.assertEqual(code, 1)
+        self.assertIn("A-4 services/core/internal/infra/store/BadName.go:1 ", out)
+
+    def test_clean_package_exits_zero(self):
+        code, out, err = self.lint("services/core/internal/good/processor/p.go")
+        self.assertEqual((code, out.strip()), (0, ""))
+        self.assertIn("0 error(s)", err)
+
+    def test_missing_parallel_is_a_warning(self):
+        write(self.root, "services/core/internal/tmpwarn/x_test.go",
+              'package x\n\nimport "testing"\n\nfunc TestNoPar(t *testing.T) {}\n')
+        code, out, _ = self.lint("services/core/internal/tmpwarn")
+        self.assertEqual(code, 0)
+        self.assertIn("warn TS-2 ", out)
+
+    def test_every_services_tests_are_left_to_integration_test_lint(self):
+        write(self.root, "services/edge/tests/fixtures/BadName.go", "package fixtures\n")
+        write(self.root, "services/edge/internal/x/BadName.go", "package x\n")
+        self.addCleanup(shutil.rmtree, os.path.join(self.root, "services", "edge", "tests", "fixtures"), True)
+        self.addCleanup(shutil.rmtree, os.path.join(self.root, "services", "edge", "internal"), True)
+        code, out, _ = self.lint("services/edge/tests/fixtures/BadName.go")
+        self.assertEqual((code, out.strip()), (0, ""))
+        code, out, _ = self.run_script("pattern-lint", "services/edge")
+        self.assertEqual(code, 1)
+        self.assertIn("A-4 services/edge/internal/x/BadName.go:1 ", out)
+        self.assertNotIn("tests/fixtures", out)
+
+    def test_unknown_path_exits_two(self):
+        self.assertEqual(self.lint("services/core/nope")[0], 2)
+
+    def test_strings_and_comments_do_not_trigger(self):
+        write(self.root, "services/core/internal/infra/store/quiet.go",
+              'package store\n\n// SELECT * is banned; func (s Store) is too\nconst note = "var xs []T"\n')
+        code, out, _ = self.lint("services/core/internal/infra/store/quiet.go")
+        self.assertEqual((code, out.strip()), (0, ""))
+
+
+NO_PARALLEL = 'package x\n\nimport "testing"\n\nfunc TestNoPar(t *testing.T) {}\n'
+BARE_ERROR = (
+    'package x\n\nimport "testing"\n\n'
+    "func TestBare(t *testing.T) {\n\tt.Parallel()\n\tassert.Error(t, run())\n}\n"
+)
+GIT_ENV = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t",
+               GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t")
+
+
+PRODUCT_LINT = (
+    "import os, sys\n"
+    "bad = [p for p in sys.argv[1:] if os.path.exists(os.path.join(p, 'forbidden.txt'))]\n"
+    "print('\\n'.join(p + ':1: product rule broken' for p in bad) or 'lint ok args=' + ','.join(sys.argv[1:]))\n"
+    "sys.exit(1 if bad else 0)\n"
+)
+GOOD = "services/core/internal/good/processor"
+EMPTY_PKG = "services/core/internal/notests/model"
+
+
+class TestProductChecks(Fixture):
+    """The extra checks that a product lists in .harness/check.json."""
+
+    def setUp(self):
+        write(self.root, "tools/lint.py", PRODUCT_LINT)
+        self.addCleanup(self.drop, ".harness/check.json")
+
+    def drop(self, rel):
+        path = os.path.join(self.root, rel)
+        if os.path.exists(path):
+            os.remove(path)
+
+    def config(self, *checks):
+        write(self.root, ".harness/check.json", json.dumps({"checks": list(checks)}))
+
+    def lint(self, **extra):
+        return {"name": "product-lint", "run": ["python3", "tools/lint.py", "{path}"], "paths": ["services/"], **extra}
+
+    @unittest.skipUnless(HAVE_GO, "go not installed")
+    def test_a_passing_check_is_listed_in_the_verdict(self):
+        self.config(self.lint())
+        code, out, err = self.run_script("check", EMPTY_PKG)
+        self.assertEqual(code, 0, out + err)
+        self.assertRegex(out, r"PASS  \S+  \[.*product-lint.*\]")
+
+    @unittest.skipUnless(HAVE_GO, "go not installed")
+    def test_a_failing_check_fails_the_package_and_prints_its_lines(self):
+        self.config(self.lint())
+        write(self.root, EMPTY_PKG + "/forbidden.txt", "x")
+        self.addCleanup(self.drop, EMPTY_PKG + "/forbidden.txt")
+        code, out, _ = self.run_script("check", EMPTY_PKG)
+        self.assertEqual(code, 1)
+        self.assertIn("product-lint:FAIL", out)
+        self.assertIn(EMPTY_PKG + ":1: product rule broken", out)
+
+    @unittest.skipUnless(HAVE_GO, "go not installed")
+    def test_a_path_outside_the_prefixes_does_not_run_the_check(self):
+        self.config(self.lint(paths=["webapp/"]))
+        code, out, _ = self.run_script("check", EMPTY_PKG)
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("product-lint", out)
+
+    @unittest.skipUnless(HAVE_GO, "go not installed")
+    def test_red_does_not_run_product_checks(self):
+        self.config(self.lint())
+        code, out, _ = self.run_script("check", "--red", "--tests", "TestBroken", "services/core/internal/broken/processor")
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("product-lint", out)
+
+    def test_a_bad_config_exits_two_and_names_the_file(self):
+        for checks in ([{"name": "x"}], [self.lint(paths=[])], [{"run": ["true"], "paths": ["services/"]}]):
+            self.config(*checks)
+            code, _, err = self.run_script("check", GOOD)
+            self.assertEqual(code, 2, checks)
+            self.assertIn(".harness/check.json", err)
+
+
+class TestPatternLintChanged(Fixture):
+    """--changed: S-2, E-3, TS-2 and TS-11 are errors in files changed on the branch, warnings elsewhere.
+
+    The fixture root is a git repo with no origin/main, so only working-tree changes count
+    unless a case passes --base."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        write(cls.root, "services/core/internal/old/x_test.go", NO_PARALLEL)
+        write(cls.root, "services/core/internal/oldbare/x_test.go", BARE_ERROR)
+        for cmd in (["init", "-q", "-b", "main"], ["add", "-A"], ["commit", "-q", "-m", "init"], ["branch", "base"]):
+            subprocess.run(["git", *cmd], cwd=cls.root, env=GIT_ENV, check=True, capture_output=True)
+
+    def git(self, *args):
+        subprocess.run(["git", *args], cwd=self.root, env=GIT_ENV, check=True, capture_output=True)
+
+    def scratch(self, rel, text):
+        write(self.root, rel, text)
+        self.addCleanup(shutil.rmtree, os.path.join(self.root, os.path.dirname(rel)), True)
+
+    def test_promoted_rule_is_an_error_in_a_changed_file_and_a_warning_in_an_unchanged_file(self):
+        self.scratch("services/core/internal/fresh/x_test.go", NO_PARALLEL)
+        code, out, _ = self.run_script("pattern-lint", "--changed",
+                                       "services/core/internal/fresh", "services/core/internal/old")
+        self.assertEqual(code, 1, out)
+        self.assertRegex(out, r"(?m)^TS-2 services/core/internal/fresh/x_test\.go:5 ")
+        self.assertRegex(out, r"(?m)^warn TS-2 services/core/internal/old/x_test\.go:5 ")
+
+    def test_without_changed_the_promoted_rules_stay_warnings(self):
+        self.scratch("services/core/internal/fresh2/x_test.go", NO_PARALLEL)
+        code, out, _ = self.run_script("pattern-lint", "services/core/internal/fresh2")
+        self.assertEqual(code, 0, out)
+        self.assertIn("warn TS-2 ", out)
+
+    def test_waiver_suppresses_a_promoted_finding(self):
+        self.scratch("services/core/internal/waived/x_test.go",
+                     'package x\n\nimport "testing"\n\n'
+                     "// pattern-lint:ignore TS-2 mutates package state\nfunc TestNoPar(t *testing.T) {}\n")
+        code, out, _ = self.run_script("pattern-lint", "--changed", "services/core/internal/waived")
+        self.assertEqual((code, out.strip()), (0, ""))
+
+    def test_base_ref_counts_committed_files_as_changed(self):
+        self.git("checkout", "-q", "-b", "feature")
+        self.addCleanup(self.git, "checkout", "-q", "main")
+        write(self.root, "services/core/internal/committed/x_test.go", NO_PARALLEL)
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "add")
+        code, out, _ = self.run_script("pattern-lint", "--changed", "services/core/internal/committed")
+        self.assertEqual(code, 0, "no origin/main: a committed file is not a working-tree change\n" + out)
+        code, out, _ = self.run_script("pattern-lint", "--changed", "--base", "base", "services/core/internal/committed")
+        self.assertEqual(code, 1, out)
+        self.assertRegex(out, r"(?m)^TS-2 services/core/internal/committed/x_test\.go:5 ")
+
+    def test_git_failure_keeps_warnings_and_prints_one_note(self):
+        self.scratch("services/core/internal/fresh3/x_test.go", NO_PARALLEL)
+        code, out, err = self.run_script("pattern-lint", "--changed", "--base", "no-such-ref",
+                                         "services/core/internal/fresh3")
+        self.assertEqual(code, 0, out)
+        self.assertIn("warn TS-2 ", out)
+        self.assertEqual(err.count("pattern-lint: note:"), 1, err)
+
+    def test_ts11_flags_a_bare_error_assert(self):
+        code, out, _ = self.run_script("pattern-lint", "services/core/internal/oldbare")
+        self.assertEqual(code, 0, out)
+        self.assertRegex(out, r"(?m)^warn TS-11 services/core/internal/oldbare/x_test\.go:7 TestBare ")
+        self.scratch("services/core/internal/freshbare/x_test.go", BARE_ERROR)
+        code, out, _ = self.run_script("pattern-lint", "--changed", "services/core/internal/freshbare")
+        self.assertEqual(code, 1, out)
+        self.assertRegex(out, r"(?m)^TS-11 services/core/internal/freshbare/x_test\.go:7 ")
+
+    def test_ts11_is_quiet_when_the_function_checks_the_exact_error(self):
+        self.scratch("services/core/internal/exact/x_test.go",
+                     'package x\n\nimport "testing"\n\n'
+                     "func TestExact(t *testing.T) {\n\tt.Parallel()\n\trequire.Error(t, run())\n"
+                     "\trequire.ErrorIs(t, run(), ErrNotFound)\n}\n\n"
+                     "func TestOther(t *testing.T) {\n\tt.Parallel()\n\tassert.ErrorContains(t, run(), \"x\")\n}\n")
+        code, out, _ = self.run_script("pattern-lint", "--changed", "services/core/internal/exact")
+        self.assertEqual((code, out.strip()), (0, ""))
+
+    def test_list_marks_the_promoted_rules(self):
+        _, out, _ = self.run_script("pattern-lint", "--list")
+        promoted = {l.split()[4] for l in out.splitlines() if "error with --changed" in l}
+        self.assertEqual(promoted, {"S-2", "E-3", "TS-2", "TS-11"})
+
+
+class TestPatternLintRepoMigrations(unittest.TestCase):
+    """The S-2 rule reads the repo's own migrations; an empty set would silence it without a failure."""
+
+    def check_layout(self, repo):
+        lint = load("pattern_lint_mod", os.path.join(HERE, "pattern-lint"))
+        store = os.path.join(repo, "services", "core", "internal", "infra", "store", "account_billing.go")
+        migrations = lint.migrations_for(store)
+        self.assertEqual(migrations, os.path.join(repo, "database", "migrations"))
+        self.assertTrue(lint.soft_delete_tables(migrations), "no soft-delete tables found in " + migrations)
+
+    def test_store_file_finds_the_repo_root_migrations(self):
+        repo = os.path.realpath(tempfile.mkdtemp(prefix="lint-migrations-"))
+        self.addCleanup(shutil.rmtree, repo, True)
+        write(repo, "database/migrations/V0001__init.sql", FILES["database/migrations/V0001__init.sql"])
+        write(repo, "services/core/internal/infra/store/account_billing.go", "package store\n")
+        self.check_layout(repo)
+
+    @unittest.skipUnless(os.path.isdir(os.path.join(os.path.dirname(HERE), "database", "migrations")),
+                         "SKIP: this repo has no database/migrations (product-only)")
+    def test_this_repos_migrations_have_soft_delete_tables(self):
+        self.check_layout(os.path.dirname(HERE))
+
+
+@unittest.skipUnless(HAVE_GO, "go is not installed; check's backend steps are skipped")
+class TestCheckBackend(Fixture):
+    def check(self, *args, env=None):
+        return self.run_script("check", *args, env=env)
+
+    def test_good_package_passes(self):
+        code, out, _ = self.check("services/core/internal/good/processor")
+        self.assertEqual(code, 0, out)
+        # The package has tests, so go test compiles it; there is no separate go build.
+        self.assertRegex(out, r"^PASS  services/core/internal/good/processor  \[gofmt vet test pattern-lint")
+
+    def test_build_failure_shows_the_failing_line_only(self):
+        code, out, _ = self.check("services/core/internal/bad/processor")
+        self.assertEqual(code, 1)
+        self.assertIn("FAIL  services/core/internal/bad/processor", out)
+        self.assertIn("undefined: undefinedThing", out)
+        self.assertEqual(out.count("FAIL  "), 1)
+
+    def test_gofmt_formats_the_package_then_passes(self):
+        # The edit hook no longer formats, so check does it for the builder instead of failing.
+        code, out, _ = self.check("services/core/internal/ugly/processor")
+        self.assertEqual(code, 0, out)
+        self.assertIn("gofmt(fixed 1)", out)
+        with open(os.path.join(self.root, "services/core/internal/ugly/processor/p.go")) as fh:
+            self.assertEqual(fh.read(), "package processor\n\nfunc Add() int { return 1 }\n")
+
+    def test_no_write_reports_gofmt_and_changes_no_file(self):
+        rel = "services/core/internal/ugly2/processor"
+        code, out, _ = self.check("--no-write", rel)
+        self.assertEqual(code, 1, out)
+        self.assertIn("needs gofmt", out)
+        with open(os.path.join(self.root, rel, "p.go")) as fh:
+            self.assertEqual(fh.read(), "package processor\n\nfunc   Add() int {return 1}\n")
+
+    def test_pattern_lint_checks_the_package_not_its_subpackages(self):
+        code, out, _ = self.check("services/core/internal/parent/processor")
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("sub/", out)
+
+    def test_pattern_lint_failure_fails_the_package(self):
+        code, out, _ = self.check("services/core/internal/infra/store")
+        self.assertEqual(code, 1)
+        self.assertIn("[pattern-lint] S-1 ", out)
+        self.assertNotIn("warn ", out)
+
+    def test_named_tests_pass(self):
+        code, out, _ = self.check("--tests", "TestAdd", "services/core/internal/good/processor")
+        self.assertEqual(code, 0, out)
+        self.assertIn("tests(1)", out)
+
+    def test_missing_named_test_fails(self):
+        code, out, _ = self.check("--tests", "TestAdd,TestNotThere", "services/core/internal/good/processor")
+        self.assertEqual(code, 1)
+        self.assertIn("named test does not exist: TestNotThere", out)
+
+    def test_skipped_named_test_fails(self):
+        code, out, _ = self.check("--tests", "TestSkipped", "services/core/internal/good/processor")
+        self.assertEqual(code, 1)
+        self.assertIn("named test did not pass: TestSkipped (skipped)", out)
+
+    def test_subtest_name_with_spaces_matches_gos_underscores(self):
+        code, out, _ = self.check("--tests", "TestTable/web search turn bills searches",
+                                  "services/core/internal/good/processor")
+        self.assertEqual(code, 0, out)
+        self.assertIn("tests(1)", out)
+
+    def test_nested_subtest_path_and_regexp_characters(self):
+        code, out, _ = self.check("--tests", "TestTable/outer/inner one,TestTable/a+b (x),TestAdd",
+                                  "services/core/internal/good/processor")
+        self.assertEqual(code, 0, out)
+        self.assertIn("tests(3)", out)
+
+    def test_missing_subtest_fails_with_the_go_name(self):
+        code, out, _ = self.check("--tests", "TestTable/no such sub", "services/core/internal/good/processor")
+        self.assertEqual(code, 1)
+        self.assertIn("named test did not pass: TestTable/no such sub (no test named TestTable/no_such_sub ran)", out)
+
+    def test_platform_package_builds_in_its_own_module(self):
+        code, out, _ = self.check("platform/kafka")
+        self.assertEqual(code, 0, out)
+        # No _test.go files: build and vet only, no go test.
+        self.assertRegex(out, r"^PASS  platform/kafka  \[gofmt build vet pattern-lint")
+
+    def test_directory_without_go_files_is_skipped_and_exit_two(self):
+        code, out, _ = self.check("database/migrations")
+        self.assertEqual(code, 2)
+        self.assertIn("SKIP  database/migrations", out)
+
+    def test_store_named_tests_need_the_stack(self):
+        # Port 1 never answers, so this proves the "database not reachable" line
+        # without Docker. The real database path runs only on a live test stack.
+        env = {"AGENTWORKS_TEST_DB_PORT": "1", "AGENTWORKS_TEST_PROJECT": "check-selftest"}
+        write(self.root, "scripts/test-stack-env", "#!/bin/sh\necho 'export DB_PORT=1'\n")
+        os.chmod(os.path.join(self.root, "scripts", "test-stack-env"), 0o755)
+        code, out, _ = self.check("--tests", "TestX", "services/core/internal/infra/store", env=env)
+        self.assertEqual(code, 1)
+        self.assertIn("test database not reachable", out)
+        print("  note: store tests against a live database are skipped here (no Docker in the selftest)", file=sys.stderr)
+
+    def test_internal_store_dir_also_needs_the_stack(self):
+        # meter and connectors keep their store in internal/store, not internal/infra/store.
+        write(self.root, "services/core/internal/store/s.go", "package store\n\nfunc S() int { return 1 }\n")
+        write(self.root, "services/core/internal/store/s_test.go",
+              "package store\n\nimport \"testing\"\n\nfunc TestX(t *testing.T) { _ = S() }\n")
+        env = {"AGENTWORKS_TEST_DB_PORT": "1", "AGENTWORKS_TEST_PROJECT": "check-selftest"}
+        write(self.root, "scripts/test-stack-env", "#!/bin/sh\necho 'export DB_PORT=1'\n")
+        os.chmod(os.path.join(self.root, "scripts", "test-stack-env"), 0o755)
+        code, out, _ = self.check("--tests", "TestX", "services/core/internal/store", env=env)
+        self.assertEqual(code, 1, out)
+        self.assertIn("test database not reachable", out)
+
+
+    def stamps(self, state):
+        d = os.path.join(state, "checks")
+        return sorted(os.listdir(d)) if os.path.isdir(d) else []
+
+    def test_pass_writes_a_stamp_that_follows_the_contents_and_tests(self):
+        state = tempfile.mkdtemp(prefix="check-state-")
+        self.addCleanup(shutil.rmtree, state, True)
+        env = {"HARNESS_STATE_DIR": state}
+        pkg = "services/core/internal/good/processor"
+        self.assertEqual(self.check(pkg, env=env)[0], 0)
+        first = self.stamps(state)
+        self.assertEqual(len(first), 1)
+        self.assertEqual(self.check(pkg, env=env)[0], 0)  # check itself still runs
+        self.assertEqual(self.stamps(state), first)
+        self.assertEqual(self.check("--tests", "TestAdd", pkg, env=env)[0], 0)
+        self.assertEqual(len(self.stamps(state)), 2)
+        extra = os.path.join(self.root, pkg, "extra.go")
+        write(self.root, pkg + "/extra.go", "package processor\n\nvar Extra = 1\n")
+        self.addCleanup(os.remove, extra)
+        self.assertEqual(self.check(pkg, env=env)[0], 0)
+        self.assertEqual(len(self.stamps(state)), 3)
+
+    def test_stamp_ignores_editor_litter_and_subpackages(self):
+        stamp = load("check_stamp_mod", os.path.join(self.root, "scripts", "lib", "check_stamp.py"))
+        pkg = "services/core/internal/parent/processor"
+        before = stamp.stamp_file(self.root, pkg, [])
+        litter = [pkg + "/.DS_Store", pkg + "/.p.go.swp", pkg + "/p.go~", pkg + "/sub/s.go"]
+        for rel in litter[:3]:
+            write(self.root, rel, "x")
+            self.addCleanup(os.remove, os.path.join(self.root, rel))
+        original = read(self.root, litter[3])
+        write(self.root, litter[3], original + "// edited\n")
+        self.addCleanup(write, self.root, litter[3], original)
+        self.assertEqual(stamp.stamp_file(self.root, pkg, []), before)
+        write(self.root, pkg + "/testdata/in.txt", "x")
+        self.addCleanup(shutil.rmtree, os.path.join(self.root, pkg, "testdata"), True)
+        self.assertNotEqual(stamp.stamp_file(self.root, pkg, []), before, "testdata feeds go test")
+
+    def test_a_file_edited_during_the_check_gets_no_stamp(self):
+        # check hashes before it runs; a stamp written for the old contents must not match the new.
+        stamp = load("check_stamp_mod", os.path.join(self.root, "scripts", "lib", "check_stamp.py"))
+        state = tempfile.mkdtemp(prefix="check-state-")
+        self.addCleanup(shutil.rmtree, state, True)
+        pkg = "services/core/internal/parent/processor"
+        os.environ["HARNESS_STATE_DIR"] = state
+        self.addCleanup(os.environ.pop, "HARNESS_STATE_DIR")
+        path, err = stamp.try_stamp_file(self.root, pkg, [])
+        self.assertIsNone(err)
+        original = read(self.root, pkg + "/p.go")
+        write(self.root, pkg + "/p.go", original + "\nvar Late = 1\n")
+        self.addCleanup(write, self.root, pkg + "/p.go", original)
+        self.assertIsNone(stamp.try_write_stamp_at(path, pkg))
+        self.assertFalse(stamp.has_stamp(self.root, pkg, []))
+
+    def test_several_packages_report_in_argument_order(self):
+        pkgs = ["services/core/internal/ugly/processor", "services/core/internal/good/processor",
+                "platform/kafka", "services/core/internal/bad/processor"]
+        code, out, _ = self.check(*pkgs)
+        self.assertEqual(code, 1)
+        verdicts = [l.split()[1] for l in out.splitlines() if l.startswith(("PASS ", "FAIL "))]
+        self.assertEqual(verdicts, pkgs)
+
+    def test_hung_test_fails_within_the_unit_timeout(self):
+        start = time.monotonic()
+        code, out, _ = self.check("services/core/internal/hang/processor", env={"CHECK_UNIT_TIMEOUT": "2s"})
+        self.assertEqual(code, 1, out)
+        self.assertLess(time.monotonic() - start, 60)
+        self.assertIn(" test:FAIL ", out)
+        self.assertIn("test timed out after 2s", out)
+
+    def test_failing_package_skips_the_named_pass(self):
+        code, out, _ = self.check("--tests", "TestFine", "services/core/internal/broken/processor")
+        self.assertEqual(code, 1)
+        self.assertIn("[test] ", out)
+        self.assertIn("two is not 2", out)
+        self.assertNotIn("tests:FAIL", out)
+        self.assertNotIn("noise from a passing test", out, "the -v output of passing tests is noise")
+
+    def test_named_test_skipped_under_short_runs_once_without_it(self):
+        code, out, _ = self.check("--tests", "TestLong,TestAdd", "services/core/internal/good/processor")
+        self.assertEqual(code, 0, out)
+        self.assertIn("tests(2)", out)
+
+    def test_subtest_of_a_parent_skipped_under_short_runs_without_it(self):
+        code, out, _ = self.check("--tests", "TestLongTable/sub one", "services/core/internal/good/processor")
+        self.assertEqual(code, 0, out)
+        self.assertIn("tests(1)", out)
+
+    def test_package_without_tests_builds_and_vets_only(self):
+        code, out, _ = self.check("services/core/internal/notests/model")
+        self.assertEqual(code, 0, out)
+        line = next(l for l in out.splitlines() if l.startswith("PASS  services/core/internal/notests/model"))
+        self.assertIn("build", line)
+        self.assertIn("vet", line)
+        self.assertNotRegex(line, r"\btest\b")
+
+    def test_red_passes_when_every_named_test_fails(self):
+        code, out, _ = self.check("--red", "--tests", "TestBroken", "services/core/internal/broken/processor")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out.splitlines()[0], "RED  services/core/internal/broken/processor  [red(1)]")
+
+    def test_red_fails_when_the_tests_do_not_compile(self):
+        code, out, _ = self.check("--red", "--tests", "TestNotYet", "services/core/internal/redbuild/processor")
+        self.assertEqual(code, 1, out)
+        self.assertIn("FAIL  services/core/internal/redbuild/processor  [red:FAIL]", out)
+        self.assertIn("the tests do not compile; a red test must fail on an assertion or ErrNotImplemented", out)
+        self.assertIn("undefined: NotYet", out)
+
+    def test_red_fails_when_a_named_test_passes_or_does_not_run(self):
+        code, out, _ = self.check("--red", "--tests", "TestBroken,TestFine,TestNope",
+                                  "services/core/internal/broken/processor")
+        self.assertEqual(code, 1, out)
+        self.assertIn("named test passed; a red test must fail: TestFine", out)
+        self.assertIn("named test did not run: TestNope", out)
+        self.assertFalse([l for l in out.splitlines() if "[red]" in l and "TestBroken" in l], out)
+
+    def test_red_writes_a_red_stamp_not_a_pass_stamp_and_needs_tests(self):
+        state = tempfile.mkdtemp(prefix="check-state-")
+        self.addCleanup(shutil.rmtree, state, True)
+        env = {"HARNESS_STATE_DIR": state}
+        pkg = "services/core/internal/broken/processor"
+        self.assertEqual(self.check("--red", "--tests", "TestBroken", pkg, env=env)[0], 0)
+        sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "lib"))
+        import check_stamp
+        os.environ["HARNESS_STATE_DIR"] = state
+        self.addCleanup(os.environ.pop, "HARNESS_STATE_DIR", None)
+        self.assertEqual(len(self.stamps(state)), 1)
+        self.assertTrue(check_stamp.has_stamp(self.root, pkg, check_stamp.red_tests(["TestBroken"])))
+        self.assertFalse(check_stamp.has_stamp(self.root, pkg, ["TestBroken"]), "a red stamp is not a pass stamp")
+        code, _, err = self.check("--red", "services/core/internal/broken/processor")
+        self.assertEqual(code, 2)
+        self.assertIn("--red needs --tests", err)
+
+    def test_multi_package_card_checks_each_name_where_it_is_declared(self):
+        state = tempfile.mkdtemp(prefix="check-state-")
+        self.addCleanup(shutil.rmtree, state, True)
+        env = {"HARNESS_STATE_DIR": state}
+        pkgs = ["services/core/internal/good/processor", "services/core/internal/other/processor"]
+        code, out, _ = self.check("--tests", "TestAdd,TestOther", *pkgs, env=env)
+        self.assertEqual(code, 0, out)
+        self.assertIn("PASS  services/core/internal/good/processor  [gofmt vet test tests(1)", out)
+        self.assertIn("PASS  services/core/internal/other/processor  [gofmt vet test tests(1)", out)
+        stamp = load("check_stamp_mod", os.path.join(self.root, "scripts", "lib", "check_stamp.py"))
+        os.environ["HARNESS_STATE_DIR"] = state
+        self.addCleanup(os.environ.pop, "HARNESS_STATE_DIR")
+        for pkg in pkgs:
+            self.assertTrue(stamp.has_stamp(self.root, pkg, ["TestAdd", "TestOther"]), pkg)
+
+    def test_multi_package_name_declared_nowhere_fails_and_stamps_nothing(self):
+        state = tempfile.mkdtemp(prefix="check-state-")
+        self.addCleanup(shutil.rmtree, state, True)
+        code, out, _ = self.check("--tests", "TestAdd,TestGhost", "services/core/internal/good/processor",
+                                  "services/core/internal/other/processor", env={"HARNESS_STATE_DIR": state})
+        self.assertEqual(code, 1, out)
+        self.assertIn("named test does not exist in any checked package: TestGhost", out)
+        self.assertEqual(self.stamps(state), [])
+
+    def test_failure_writes_no_stamp(self):
+        state = tempfile.mkdtemp(prefix="check-state-")
+        self.addCleanup(shutil.rmtree, state, True)
+        self.assertEqual(self.check("services/core/internal/bad/processor", env={"HARNESS_STATE_DIR": state})[0], 1)
+        self.assertEqual(self.stamps(state), [])
+
+    def stack_script(self, port):
+        """A fake test-stack-env on port; returns the file that gets one line per call."""
+        calls = os.path.join(self.root, "scripts", ".stack-calls")
+        if os.path.exists(calls):
+            os.remove(calls)
+        write(self.root, "scripts/test-stack-env",
+              "#!/bin/sh\necho x >> '%s'\necho 'export DB_PORT=%d'\n" % (calls, port))
+        os.chmod(os.path.join(self.root, "scripts", "test-stack-env"), 0o755)
+        return calls
+
+    def test_integration_tests_run_with_prebuilt_stubs(self):
+        with socket.socket() as srv:
+            srv.bind(("127.0.0.1", 0))
+            srv.listen(5)
+            self.stack_script(srv.getsockname()[1])
+            env = {"DB_HOST": "127.0.0.1", "HARNESS_STATE_DIR": tempfile.mkdtemp(prefix="check-state-")}
+            self.addCleanup(shutil.rmtree, env["HARNESS_STATE_DIR"], True)
+            code, out, _ = self.check("--tests", "TestUsesPrebuiltStubs", "services/core/tests/dom", env=env)
+        self.assertEqual(code, 0, out)
+        self.assertIn("[gofmt build vet tests(1) pattern-lint", out)
+
+    def test_test_only_integration_dir_runs_its_tests_against_the_stack(self):
+        # TestUsesPrebuiltStubs fails without TESTENV_STUB_DIR, so a pass proves the run had the stack env and stubs.
+        with socket.socket() as srv:
+            srv.bind(("127.0.0.1", 0))
+            srv.listen(5)
+            self.stack_script(srv.getsockname()[1])
+            code, out, _ = self.check("services/core/tests/dom", env={"DB_HOST": "127.0.0.1"})
+        self.assertEqual(code, 0, out)
+        self.assertIn("PASS  services/core/tests/dom  [gofmt build vet test pattern-lint", out)
+
+    def test_test_dir_builds_with_its_own_build_tag(self):
+        with socket.socket() as srv:
+            srv.bind(("127.0.0.1", 0))
+            srv.listen(5)
+            self.stack_script(srv.getsockname()[1])
+            code, out, _ = self.check("services/core/tests/system", env={"DB_HOST": "127.0.0.1"})
+        self.assertEqual(code, 0, out)
+        self.assertIn("PASS  services/core/tests/system  [gofmt build vet test pattern-lint", out)
+
+    def test_another_services_tests_run_as_integration_with_its_own_env(self):
+        # TestReadsItsOwnEnv has no build tag, so -short would run it without the stack env and fail;
+        # a pass proves the integration run and the module's own env file.
+        with socket.socket() as srv:
+            srv.bind(("127.0.0.1", 0))
+            srv.listen(5)
+            self.stack_script(srv.getsockname()[1])
+            code, out, _ = self.check("services/edge/tests/live", env={"DB_HOST": "127.0.0.1"})
+        self.assertEqual(code, 0, out)
+        self.assertIn("PASS  services/edge/tests/live  [gofmt build vet test pattern-lint", out)
+
+    def test_two_services_in_one_run_share_one_stack_setup(self):
+        # test-stack-env probes docker and may clone a BUILDER_ID database: once per run, not per service.
+        with socket.socket() as srv:
+            srv.bind(("127.0.0.1", 0))
+            srv.listen(5)
+            calls = self.stack_script(srv.getsockname()[1])
+            code, out, _ = self.check("services/core/tests/dom", "services/edge/tests/live",
+                                      env={"DB_HOST": "127.0.0.1"})
+        self.assertEqual(code, 0, out)
+        self.assertIn("PASS  services/core/tests/dom", out)
+        self.assertIn("PASS  services/edge/tests/live", out)
+        self.assertEqual(read(self.root, os.path.relpath(calls, self.root)).count("x"), 1)
+
+    def test_a_service_that_is_not_declared_stops_the_check(self):
+        write(self.root, "services/extra/go.mod", "module extra\n\ngo 1.21\n")
+        write(self.root, "services/extra/x/x.go", "package x\n")
+        self.addCleanup(shutil.rmtree, os.path.join(self.root, "services", "extra"), True)
+        code, out, _ = self.check("services/extra/x")
+        self.assertEqual(code, 1, out)
+        self.assertIn("services/extra has a go.mod, but vars.go_services in .harness/config.json does not list it", out)
+        code, _, err = self.run_script("pattern-lint", "services/core/internal/good/processor/p.go")
+        self.assertEqual(code, 2)
+        self.assertIn("add extra to it", err)
+
+    def test_integration_tests_with_the_stack_down_say_to_start_it(self):
+        self.stack_script(1)
+        code, out, _ = self.check("--tests", "TestUsesPrebuiltStubs", "services/core/tests/dom",
+                                  env={"DB_HOST": "127.0.0.1"})
+        self.assertEqual(code, 1)
+        self.assertIn("make test-up", out)
+
+
+class TestServicesLayout(unittest.TestCase):
+    """scripts/lib/services.py: the declared services must match the services/*/go.mod directories."""
+
+    def setUp(self):
+        self.repo = os.path.realpath(tempfile.mkdtemp(prefix="services-layout-"))
+        self.addCleanup(shutil.rmtree, self.repo, True)
+        self.lib = load("services_lib", os.path.join(HERE, "lib", "services.py"))
+
+    def layout(self, declared, mods):
+        if declared is not None:
+            write(self.repo, ".harness/config.json", '{"vars": {"go_services": "%s"}}' % declared)
+        for name in mods:
+            write(self.repo, "services/%s/go.mod" % name, "module %s\n" % name)
+        return self.lib.problems(self.repo)
+
+    def test_matching_declaration_has_no_problems(self):
+        self.assertEqual(self.layout("core edge", ["core", "edge"]), [])
+        self.assertEqual([s.name for s in self.lib.services(self.repo)], ["core", "edge"])
+
+    def test_no_services_and_no_config_is_fine(self):
+        self.assertEqual(self.layout(None, []), [])
+
+    def test_go_mod_without_a_declaration_names_the_value_to_set(self):
+        self.assertEqual(self.layout(None, ["core", "edge"]),
+                         ['.harness/config.json declares no Go services; set vars.go_services to "core edge"'])
+
+    def test_declared_service_without_a_go_mod(self):
+        (msg,) = self.layout("core edge", ["core"])
+        self.assertIn("lists edge, but services/edge/go.mod does not exist", msg)
+
+    def test_undeclared_service_raises_from_services(self):
+        self.layout("core", ["core", "edge"])
+        with self.assertRaises(self.lib.LayoutError) as ctx:
+            self.lib.services(self.repo)
+        self.assertIn("services/edge has a go.mod", str(ctx.exception))
+
+    def test_tests_paths(self):
+        self.layout("core", ["core"])
+        self.assertTrue(self.lib.in_tests(self.repo, "services/core/tests"))
+        self.assertFalse(self.lib.under_tests(self.repo, "services/core/tests"))
+        self.assertTrue(self.lib.under_tests(self.repo, "services/core/tests/dom"))
+        self.assertFalse(self.lib.in_tests(self.repo, "services/core/testsuite"))
+        self.assertIsNone(self.lib.service_of(self.repo, "platform/kafka"))
+
+
+BIOME = os.path.join(os.path.dirname(HERE), "webapp", "node_modules", ".bin", "biome")
+
+
+@unittest.skipUnless(os.path.exists(BIOME), "webapp dependencies not installed; the Biome config case is skipped")
+class TestBiomeConfigInAgentWorktree(unittest.TestCase):
+    """Agent checkouts live under .claude/worktrees/; the webapp's ignore list must not match that ancestor."""
+
+    def test_lints_the_webapp_under_claude_worktrees_and_still_ignores_its_own_claude_dir(self):
+        tmp = os.path.realpath(tempfile.mkdtemp(prefix="biome-cfg-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        web = os.path.join(tmp, ".claude", "worktrees", "w", "webapp")
+        write(tmp, ".claude/worktrees/w/webapp/src/a.ts", "export const a = 1;\n")
+        write(tmp, ".claude/worktrees/w/webapp/.claude/x.ts", "const   bad=1\n")
+        shutil.copy(os.path.join(os.path.dirname(HERE), "webapp", "biome.json"), web)
+        p = subprocess.run([BIOME, "check", "--vcs-enabled=false", "."], cwd=web,
+                           capture_output=True, text=True, timeout=120)
+        out = p.stdout + p.stderr
+        self.assertEqual(p.returncode, 0, out)
+        self.assertIn("Checked 2 files", out)  # src/a.ts and biome.json; .claude/x.ts stays ignored
+
+
+class TestCheckPaths(unittest.TestCase):
+    def setUp(self):
+        self.root = os.path.realpath(tempfile.mkdtemp(prefix="check-paths-"))
+        self.chk = load("check_mod", os.path.join(HERE, "check"))
+        self.chk.ROOT = self.root
+        env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t")
+        write(self.root, "services/core/internal/a/a.go", "package a\n")
+        write(self.root, "webapp/src/features/f1/x.tsx", "export {}\n")
+        for cmd in (["init", "-q"], ["add", "-A"], ["commit", "-q", "-m", "init"]):
+            subprocess.run(["git", *cmd], cwd=self.root, env=env, check=True, capture_output=True)
+
+    def tearDown(self):
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    def test_no_changes_means_no_paths(self):
+        self.assertEqual(self.chk.changed_paths(), [])
+
+    def test_changed_and_untracked_files_map_to_packages_and_feature_folders(self):
+        write(self.root, "services/core/internal/a/a.go", "package a\n\nvar X = 1\n")
+        write(self.root, "services/core/internal/b/b.go", "package b\n")
+        write(self.root, "webapp/src/features/f1/y.ts", "export {}\n")
+        write(self.root, "webapp/src/features/f2/deep/z.ts", "export {}\n")
+        write(self.root, "docs/readme.md", "x\n")
+        self.assertEqual(self.chk.changed_paths(), [
+            "services/core/internal/a", "services/core/internal/b",
+            "webapp/src/features/f1", "webapp/src/features/f2"])
+
+    def test_run_pattern_filters_a_level_only_when_every_name_reaches_it(self):
+        names = [self.chk.go_test_name(n) for n in ("TestB/a+b (x)", "TestA/web search")]
+        self.assertEqual(names, ["TestB/a+b_(x)", "TestA/web_search"])
+        self.assertEqual(self.chk.run_pattern(names), r"^(TestA|TestB)$/^(a\+b_\(x\)|web_search)$")
+        self.assertEqual(self.chk.run_pattern(["TestA/x/y", "TestB"]), "^(TestA|TestB)$")
+
+    def test_relative_path_is_normalised_to_repo_root(self):
+        self.assertEqual(self.chk.normalize("services/core/internal/a/"), "services/core/internal/a")
+
+    def test_changed_e2e_specs_and_handlers_are_included(self):
+        write(self.root, "webapp/e2e/widgets.spec.ts", "export {}\n")
+        write(self.root, "webapp/e2e/sub/detail.spec.ts", "export {}\n")
+        write(self.root, "webapp/e2e/handlers/widgets.ts", "export {}\n")
+        write(self.root, "webapp/e2e/notes.md", "ignore\n")
+        self.assertEqual(self.chk.changed_paths(), [
+            "webapp/e2e/handlers/widgets.ts",
+            "webapp/e2e/sub/detail.spec.ts",
+            "webapp/e2e/widgets.spec.ts",
+        ])
+
+
+@unittest.skipUnless(shutil.which("npx"), "npx is not installed; frontend check tests are skipped")
+class TestCheckFrontend(Fixture):
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        bins = {
+            "biome": (
+                "#!/bin/sh\n"
+                '[ -n "${FAKE_BIOME_LOG:-}" ] && echo "$@" >> "$FAKE_BIOME_LOG"\n'
+                '[ -n "${FAKE_BIOME_OUT:-}" ] && printf "%b" "$FAKE_BIOME_OUT"\n'
+                'exit "${FAKE_BIOME_EXIT:-0}"\n'
+            ),
+            "stylelint": (
+                "#!/bin/sh\n"
+                'exit "${FAKE_STYLELINT_EXIT:-0}"\n'
+            ),
+            "tsc": (
+                "#!/bin/sh\n"
+                '[ -n "${FAKE_TSC_LOG:-}" ] && echo "$@" >> "$FAKE_TSC_LOG"\n'
+                '[ -n "${FAKE_TSC_OUT:-}" ] && printf "%b" "$FAKE_TSC_OUT"\n'
+                'exit "${FAKE_TSC_EXIT:-0}"\n'
+            ),
+            "playwright": (
+                "#!/bin/sh\n"
+                '[ -n "${FAKE_PW_LOG:-}" ] && echo "$@" >> "$FAKE_PW_LOG"\n'
+                'has_list=0\n'
+                'spec_arg=""\n'
+                'for arg in "$@"; do\n'
+                '  [ "$arg" = "--list" ] && has_list=1\n'
+                '  case "$arg" in *.spec.ts) spec_arg="${arg##*/}" ;; esac\n'
+                'done\n'
+                'if [ "$has_list" -ne 1 ]; then echo "playwright called without --list" >&2; exit 99; fi\n'
+                'if [ -n "${FAKE_PW_BY_SPEC:-}" ] && [ -n "$spec_arg" ]; then\n'
+                '  printf "%b" "${FAKE_PW_OUT:-}" | grep -F "$spec_arg" || true\n'
+                'elif [ -n "${FAKE_PW_OUT:-}" ]; then\n'
+                '  printf "%b" "$FAKE_PW_OUT"\n'
+                'fi\n'
+                'exit "${FAKE_PW_EXIT:-0}"\n'
+            ),
+        }
+        for name, body in bins.items():
+            rel = f"webapp/node_modules/.bin/{name}"
+            write(cls.root, rel, body)
+            os.chmod(os.path.join(cls.root, rel), 0o755)
+        write(cls.root, "webapp/src/features/widgets/Widget.tsx", "export const Widget = () => null;\n")
+        write(cls.root, "webapp/e2e/widgets.spec.ts", "import { test } from '@playwright/test';\n")
+        write(cls.root, "webapp/e2e/a.spec.ts", "import { test } from '@playwright/test';\n")
+        write(cls.root, "webapp/e2e/b.spec.ts", "import { test } from '@playwright/test';\n")
+
+    def check(self, *args, env=None):
+        return self.run_script("check", *args, env=env)
+
+    def test_red_e2e_spec_with_matching_test_passes_and_writes_red_stamp(self):
+        state = tempfile.mkdtemp(prefix="check-fe-state-")
+        self.addCleanup(shutil.rmtree, state, True)
+        env = {
+            "HARNESS_STATE_DIR": state,
+            "FAKE_PW_OUT": "[chromium] > widgets.spec.ts:5:3 > Widgets > shows empty state\\n",
+        }
+        code, out, err = self.check("--red", "--tests", "shows empty state", "webapp/e2e/widgets.spec.ts", env=env)
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("RED  webapp/e2e/widgets.spec.ts", out)
+        stamp = load("check_stamp_fe", os.path.join(self.root, "scripts", "lib", "check_stamp.py"))
+        os.environ["HARNESS_STATE_DIR"] = state
+        self.addCleanup(os.environ.pop, "HARNESS_STATE_DIR", None)
+        self.assertTrue(stamp.has_stamp(self.root, "webapp/e2e/widgets.spec.ts", stamp.red_tests(["shows empty state"])))
+        self.assertFalse(stamp.has_stamp(self.root, "webapp/e2e/widgets.spec.ts", ["shows empty state"]))
+
+    def test_red_e2e_spec_with_missing_test_fails(self):
+        env = {
+            "FAKE_PW_OUT": "[chromium] > widgets.spec.ts:5:3 > Widgets > shows empty state\\n",
+        }
+        code, out, err = self.check("--red", "--tests", "missing test", "webapp/e2e/widgets.spec.ts", env=env)
+        self.assertEqual(code, 1, out + err)
+        self.assertIn("missing test", out)
+
+    def test_red_e2e_spec_without_tests_requires_at_least_one_listed_test(self):
+        state = tempfile.mkdtemp(prefix="check-fe-state-")
+        self.addCleanup(shutil.rmtree, state, True)
+        env = {
+            "HARNESS_STATE_DIR": state,
+            "FAKE_PW_OUT": "[chromium] > widgets.spec.ts:5:3 > Widgets > shows empty state\\n",
+        }
+        code, out, err = self.check("--red", "webapp/e2e/widgets.spec.ts", env=env)
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("RED  webapp/e2e/widgets.spec.ts", out)
+        stamp = load("check_stamp_fe2", os.path.join(self.root, "scripts", "lib", "check_stamp.py"))
+        os.environ["HARNESS_STATE_DIR"] = state
+        self.addCleanup(os.environ.pop, "HARNESS_STATE_DIR", None)
+        self.assertTrue(stamp.has_stamp(self.root, "webapp/e2e/widgets.spec.ts", stamp.red_tests([])))
+
+        empty_env = {"HARNESS_STATE_DIR": state, "FAKE_PW_OUT": "Total: 0 tests in 0 files\\n"}
+        code, out, err = self.check("--red", "webapp/e2e/widgets.spec.ts", env=empty_env)
+        self.assertEqual(code, 1, out + err)
+
+    def test_red_e2e_spec_passes_only_requested_spec_to_playwright(self):
+        log = os.path.join(tempfile.mkdtemp(prefix="check-pw-log-"), "pw.log")
+        self.addCleanup(shutil.rmtree, os.path.dirname(log), True)
+        env = {
+            "FAKE_PW_LOG": log,
+            "FAKE_PW_OUT": "[chromium] > a.spec.ts:3:1 > A > renders\\n",
+        }
+        code, out, err = self.check("--red", "webapp/e2e/a.spec.ts", env=env)
+        self.assertEqual(code, 0, out + err)
+        with open(log, encoding="utf-8") as fh:
+            logged = fh.read().strip()
+        self.assertEqual(logged, "test e2e/a.spec.ts --list")
+        self.assertNotIn("b.spec.ts", logged)
+
+    def test_non_red_e2e_spec_runs_biome_tsc_and_playwright_list_only(self):
+        logdir = tempfile.mkdtemp(prefix="check-fe-logs-")
+        self.addCleanup(shutil.rmtree, logdir, True)
+        biome_log = os.path.join(logdir, "biome.log")
+        tsc_log = os.path.join(logdir, "tsc.log")
+        pw_log = os.path.join(logdir, "pw.log")
+        env = {
+            "FAKE_BIOME_LOG": biome_log,
+            "FAKE_TSC_LOG": tsc_log,
+            "FAKE_PW_LOG": pw_log,
+            "FAKE_PW_OUT": "[chromium] > widgets.spec.ts:5:3 > Widgets > shows empty state\\n",
+        }
+        code, out, err = self.check("webapp/e2e/widgets.spec.ts", env=env)
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("PASS  webapp/e2e/widgets.spec.ts", out)
+        self.assertTrue(os.path.exists(biome_log))
+        self.assertTrue(os.path.exists(tsc_log))
+        with open(pw_log, encoding="utf-8") as fh:
+            pw_calls = fh.read().splitlines()
+        self.assertTrue(pw_calls)
+        self.assertTrue(all("--list" in line for line in pw_calls), pw_calls)
+
+        # tsc error in e2e/ must be matched by TSC_LINE and fail the check
+        tsc_err_env = {
+            **env,
+            "FAKE_TSC_OUT": "e2e/widgets.spec.ts(10,5): error TS2304: Cannot find name 'foo'.\\n",
+            "FAKE_TSC_EXIT": "2",
+        }
+        code, out, err = self.check("webapp/e2e/widgets.spec.ts", env=tsc_err_env)
+        self.assertEqual(code, 1, out + err)
+        self.assertIn("[tsc] e2e/widgets.spec.ts(10,5): error TS2304", out)
+
+    def test_multi_spec_lane_splits_named_tests_across_two_specs(self):
+        state = tempfile.mkdtemp(prefix="check-fe-multi-")
+        self.addCleanup(shutil.rmtree, state, True)
+        env = {
+            "HARNESS_STATE_DIR": state,
+            "FAKE_PW_BY_SPEC": "1",
+            "FAKE_PW_OUT": (
+                "[chromium] > a.spec.ts:3:1 > A > alpha test\\n"
+                "[chromium] > b.spec.ts:3:1 > B > beta test\\n"
+            ),
+        }
+        code, out, err = self.check("--red", "--tests", "alpha test,beta test",
+                                    "webapp/e2e/a.spec.ts", "webapp/e2e/b.spec.ts", env=env)
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("RED  webapp/e2e/a.spec.ts", out)
+        self.assertIn("RED  webapp/e2e/b.spec.ts", out)
+
+    def test_red_tests_without_spec_target_fails_and_withholds_red_stamp(self):
+        state = tempfile.mkdtemp(prefix="check-fe-nospec-")
+        self.addCleanup(shutil.rmtree, state, True)
+        env = {"HARNESS_STATE_DIR": state}
+        code, out, err = self.check("--red", "--tests", "MyTest", "webapp/src/features/widgets", env=env)
+        self.assertEqual(code, 1, out + err)
+        self.assertIn("FAIL  --tests  [list:FAIL]", out)
+        self.assertIn("MyTest", out)
+        stamp = load("check_stamp_fe_nospec", os.path.join(self.root, "scripts", "lib", "check_stamp.py"))
+        os.environ["HARNESS_STATE_DIR"] = state
+        self.addCleanup(os.environ.pop, "HARNESS_STATE_DIR", None)
+        self.assertFalse(stamp.has_stamp(self.root, "webapp/src/features/widgets", stamp.red_tests(["MyTest"])))
+
+    def test_missing_explicit_spec_file_fails_red_check(self):
+        state = tempfile.mkdtemp(prefix="check-fe-missing-")
+        self.addCleanup(shutil.rmtree, state, True)
+        code, out, err = self.check("--red", "webapp/src/features/widgets", "webapp/e2e/does-not-exist.spec.ts",
+                                    env={"HARNESS_STATE_DIR": state})
+        self.assertEqual(code, 1, out + err)
+        self.assertIn("FAIL  webapp/e2e/does-not-exist.spec.ts", out)
+        self.assertIn("spec path not found", out)
+
+    def test_playwright_list_without_project_prefix_passes(self):
+        state = tempfile.mkdtemp(prefix="check-fe-noproj-")
+        self.addCleanup(shutil.rmtree, state, True)
+        env = {
+            "HARNESS_STATE_DIR": state,
+            "FAKE_PW_OUT": "Listing tests:\n  widgets.spec.ts:5:3 › Widgets › shows empty state\nTotal: 1 test in 1 file\n",
+        }
+        code, out, err = self.check("--red", "--tests", "shows empty state", "webapp/e2e/widgets.spec.ts", env=env)
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("RED  webapp/e2e/widgets.spec.ts", out)
+
+    def test_spec_ts_under_webapp_src_is_not_passed_to_playwright(self):
+        state = tempfile.mkdtemp(prefix="check-fe-srcspec-")
+        self.addCleanup(shutil.rmtree, state, True)
+        unit_spec = os.path.join(self.root, "webapp", "src", "features", "widgets", "helper.spec.ts")
+        with open(unit_spec, "w") as fh:
+            fh.write("export const ok = true;\n")
+        self.addCleanup(lambda: os.path.exists(unit_spec) and os.unlink(unit_spec))
+        pw_log = os.path.join(state, "pw.log")
+        code, out, err = self.check("webapp/src/features/widgets", env={"HARNESS_STATE_DIR": state, "FAKE_PW_LOG": pw_log})
+        self.assertEqual(code, 0, out + err)
+        self.assertFalse(os.path.exists(pw_log), "playwright should not be invoked for webapp/src/*.spec.ts")
+
+
+if __name__ == "__main__":
+    unittest.main()

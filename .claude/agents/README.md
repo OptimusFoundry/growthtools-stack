@@ -1,33 +1,65 @@
-# Agent Dispatch Guide
+# Agent dispatch guide
 
-Quick reference for the orchestrator. Before dispatching parallel agents, read this to know which model to assign and which agents can be batched.
+This guide is a reference for the orchestrator. Before you dispatch parallel agents, read it. It gives the model for each agent and the agents that you can batch.
 
-**Layout — the factory floor.** Agents are grouped into *departments*: `product/` is the PRD skill (not an agent); **`engineering/`** holds the `feature-manager`, the plan/spec cell, shared tools (`code-explorer`, codemod, `pre-commit`), and `backend/`+`frontend/`+`ios/` build cells; **`qa/`** holds every review + audit agent; **`ops/`** holds prod debugging. Discovery is recursive and **dispatch is by `name`**, so folders are organizational only. See the floor plan below.
+**Layout: the factory floor.** This repo puts agents into *departments*. The departments are these folders:
 
-The floor plan below is organized by department — **backend**, **frontend**, **ios** — plus the shared engineering orchestration (`feature-manager`/`plan-writer`/`plan-critic`), `qa`, and `ops`. All three departments now share one shape: an architect/critic gate on the plan, then a department supervisor (`backend-supervisor`/`frontend-supervisor`/`ios-supervisor`, all `Agent`-tool-bearing) dispatches workers, runs its own build + test gate, and commits — `ios-supervisor` is the direct iOS-track counterpart to the other two, dispatched directly on the plan since there is no `feature-manager` integration for iOS yet (see "Known limitations for this repo's shape" below). The one structural difference left: iOS has an extra hard gate backend/frontend don't — the **foundation barrier** (new design-system surface must be reviewed and snapshot-locked before any dependent screen is built). All three route through `pr-supervisor` → `code-reviewer` for an optional pre-PR sweep. See [iOS Roster (native track)](#ios-roster-native-track) below for the full agent table.
+- `product/` holds the product requirements document (PRD) skill. It is a skill, not an agent.
+- **`engineering/`** holds the plan and spec cell, the shared tools (`code-explorer` and codemod), and the `backend/`, `frontend/` and `ios/` build cells.
+- **`qa/`** holds every review agent and every audit agent.
+- **`ops/`** holds production debugging.
+
+Claude Code finds agents in all subfolders, and **dispatch uses the `name`**. The folders only organize the files. The floor plan in [Factory floor plan](#factory-floor-plan) shows the departments.
+
+The floor plan shows the three build departments (**backend**, **frontend** and **ios**), the shared engineering orchestration, `qa` and `ops`. In the shared orchestration, main runs `plan-writer` and `plan-critic` through the `feature-flow` skill. All three build departments have one shape. First an architect and a critic gate the plan. Then a department supervisor dispatches workers, runs its own build and test gate, and commits. The supervisors are `backend-supervisor`, `frontend-supervisor` and `ios-supervisor`, and each one holds the `Agent` tool.
+
+`ios-supervisor` is the iOS counterpart to the other two supervisors. You dispatch it directly on the plan, because iOS has no `feature-flow` integration yet. For more information, see [Known limitations for this repo's shape](#known-limitations-for-this-repos-shape).
+
+One structural difference stays: iOS has a hard gate that backend and frontend do not have. This gate is the **foundation barrier**. Before you build a screen that depends on new design-system surface, the surface must pass review and snapshot lock. All three departments can use `pr-supervisor`, which dispatches `code-reviewer`, for an optional sweep before a pull request (PR). For the full agent table, see [iOS roster (native track)](#ios-roster-native-track).
+
+## Harness B: cards, builders and recipes
+
+One ticket is one **card**. A card holds these parts:
+
+- A Shape.
+- Its Packages: 1 to 4 Go package directories with tight coupling, or one webapp feature folder.
+- A Files write set.
+- Mirror code.
+- The contract pieces that it uses.
+- A Tests table with fixed names.
+- An Acceptance table, `| AC | outcome | proven by |`, with one row for each acceptance criterion (AC) reference. A Tests-table test or a `manual:` check proves each row.
+
+Every backend card except `migration` also names a test mirror (`path_test.go#TestFunc`). It lists the fixtures, helpers and mocks in the Tests `helpers` column (`| name | setup | helpers | call | expect |`). The full example card is in `.claude/skills/feature-flow/references/plan-card-format.md`. The ledger records the searches for each card (`scripts/harness/card-report`). The record shows the cards that did not have enough information.
+
+Planning runs research first. `plan-scout` runs map the areas, and `plan-researcher` runs write one research file for each domain and boundary. `plan-writer` then draws the flow map on Opus and splits it into epics, slices and tickets. `plan-card-writer` runs write the cards from the research files. `plan-critic` then spot-checks the cards of one slice against the plan head. It does not do a dry run of the cards.
+
+`backend-builder` and `frontend-builder` replace the 16 former worker agents and `pre-commit`. Each builder loads one section of `backend-build-recipes` or `frontend-build-recipes` for the Shape of the card. The `feature-flow` skill, which main runs, replaces `feature-manager`. The layer targets in `routing.yml` point at the builders.
 
 ## Factory floor plan
+
+This diagram shows the departments and the dispatch edges:
 
 ```mermaid
 flowchart TB
   SKILL["shared-writing-prds skill (product)"] -->|PRD| FM
   ISKILL["ios-writing-prds skill (product)"] -->|PRD| IPW
 
-  subgraph ENG["engineering — shared orchestration"]
-    EPIC["epic-supervisor (program mgr)"] -->|N in worktrees| FM["feature-manager (mgr)"]
-    FM --> PW["plan-writer"] --> PRR["plan-researcher x3"]
-    FM --> PC["plan-critic"]
+  subgraph ENG["engineering: shared orchestration"]
+    EPIC["epic-supervisor (program mgr)"] -->|N in worktrees| FM["main runs feature-flow"]
+    FM --> PS["plan-scout, one for each area (sonnet)"] --> PRR["plan-researcher, one for each domain and boundary (sonnet)"]
+    PRR --> PW["plan-writer (opus), flow map and split"] --> PCW["plan-card-writer, up to 4 lean cards each (sonnet)"]
+    FM --> PC["plan-critic (sonnet), 2m --view critic spot-check"]
     CE(["code-explorer (shared)"])
     CMS["codemod-supervisor"] --> CMW["codemod-worker"]
   end
 
   subgraph BACKEND["backend"]
-    BS["backend-supervisor"] --> BW["backend workers"]
+    BS["backend-supervisor (thin)"] --> BW["backend-test-writer, then backend-builder, one lane each (scripts/lanes)"]
   end
   FM --> BS
 
   subgraph FRONTEND["frontend"]
-    FS["frontend-supervisor"] --> FW["frontend workers"]
+    FS["frontend-supervisor (thin)"] --> FW["frontend-test-writer, then frontend-builder, one lane each (scripts/lanes)"]
   end
   FM --> FS
 
@@ -63,247 +95,267 @@ flowchart TB
   QA ==>|ship| FINISH["finish-branch"]
 ```
 
-## Model Tiers & Batching
+## Model tiers and batching
 
-Three tiers: **haiku** for mechanical, gate-checked work (`backend-migration-gen`, `backend-store-crud`, `backend-api-endpoint`, `backend-error-handler`, `codemod-worker`, `prod-db-query`, `prod-logs`, `pre-commit`, and the iOS scaffolders in the "Mechanical scaffolders" table below); **sonnet** for everything needing comprehension or judgment; **opus** for `security-auditor`, `plan-writer` (on large features), and `ios-plan-writer`. Model tier doesn't decide batching — **task isolation does**.
+The repo uses three model tiers:
 
-**History + why haiku is safe now:** these workers ran on haiku once before and were demoted after quality failures (missed logic, introduced bugs) — an *ambiguity* failure, not a capability one. The re-promotion rests on four mechanisms the harness now has: per-function behavior contracts in plans, failing tests written BEFORE implementation (the executable contract), canonical-file excerpts pasted into every haiku dispatch, and a supervisor escalation ladder (one retry → sonnet re-dispatch). Supervisors track escalation rates per worker type — that number, not vibes, decides promotions/demotions.
+- **Haiku** for mechanical work that a gate checks: `codemod-worker`, `prod-db-query`, `prod-logs`, and the iOS scaffolders in the "Mechanical scaffolders" table.
+- **Sonnet** for all work that needs comprehension or judgment.
+- **Opus** for `security-auditor`, `plan-writer` and `ios-plan-writer`.
+
+Harness B pins full model IDs on the agents that it owns. `plan-writer` uses `claude-opus-5-5`. `plan-scout`, `plan-researcher`, `plan-card-writer`, `plan-critic`, the builders, the supervisors and `audit-checker` use `claude-sonnet-5-5`. `plan-critic` only dispatches two `audit-checker`s and merges their findings.
+
+Sonnet turns take about 1.7 s, and Opus turns take about 4.9 s. Thus Sonnet makes `plan-critic` faster with the same checks. The model tier does not decide the batching: **task isolation decides it**.
+
+**The builders run on sonnet, not haiku.** The haiku store, endpoint, migration and error workers do not exist now. Their instructions moved into `backend-build-recipes`, and one sonnet `backend-builder` does a whole card. This harness gets its gains from structure, not from the model tier.
+
+The structure has three parts: cards that fix every choice, a builder that runs its own `scripts/check`, and a supervisor that only dispatches. Supervisors count builders by outcome (done, `CARD GAP`, `FAILED`) for each Shape. The count shows the Shapes that need more detail in their cards.
 
 ### Effort tiers
 
-A second, independent knob alongside model tier: `effort: low|medium|high|xhigh|max` in an agent's
-own frontmatter pins that subagent's reasoning effort regardless of the session default (see
-[the sub-agents frontmatter reference](https://code.claude.com/docs/en/sub-agents.md#supported-frontmatter-fields)).
-This repo dispatches subagents with the plain `Agent` tool, which has no per-call effort override —
-same reason `model:` is a static frontmatter field here rather than a `Workflow`-tool argument, so
-`effort:` follows the same shape: set once on the agent definition, not passed at dispatch time.
+Effort is a second knob, independent of the model tier. The `effort: low|medium|high|xhigh|max` key in the frontmatter of an agent pins the reasoning effort of that subagent. The session default does not change it. For the key, see [the sub-agents frontmatter reference](https://code.claude.com/docs/en/sub-agents.md#supported-frontmatter-fields).
 
-Three tiers, mirroring the model-tier framing — mechanical work needs less deliberation, judgment
-work benefits from more:
+This repo dispatches subagents with the plain `Agent` tool, which has no effort override for each call. For the same reason, `model:` is a static frontmatter field here, not an argument of the `Workflow` tool. Thus `effort:` has the same shape: you set it one time on the agent definition, not at dispatch time.
 
-| Tier | Agents | Why |
-|------|--------|-----|
-| `effort: low` | `backend-migration-gen`, `backend-store-crud`, `backend-api-endpoint`, `backend-error-handler`, `codemod-worker`, `prod-db-query`, `prod-logs`, `pre-commit`, and the iOS haiku scaffolders (`ios-model-scaffold`, `ios-networking-endpoint`, `ios-design-system`, `ios-screen-builder`, `ios-test-writer`, `ios-snapshot-test-writer`, `ios-uitest-writer`) | Same haiku-tier workers above — mechanical, gate-checked by tests/build/lint (or the coordinator's build/gate) afterward. Deliberation is a cost with no payoff on a narrow, checked task |
-| *(no field)* | Everything else — supervisors, builders, code-editors, orchestrators, `ios-code-reviewer` | Inherits the session's default effort. Not every sonnet-tier agent has been swept yet; this is a first slice, not a full-roster pass |
-| `effort: high` | `plan-critic`, `backend-debug-helper`, `security-auditor`, `frontend-theme-designer`, `plan-writer`, and their iOS counterparts `ios-plan-critic`, `ios-plan-writer`, `ios-mockups-screen-builder` | Judgment/adversarial-review work — the entire job is to find what a first pass missed (a plan gap, a root cause, a vulnerability, a contrast/generic-ness or slop-tell failure, a large multi-domain contract) |
+The three effort tiers follow the model tiers. Mechanical work needs less deliberation, and judgment work gets better results from more deliberation:
 
-Same caveat as `model:`/`tools:`/`skills:`: roster frontmatter is read at session start, so an
-`effort:` addition or change is live only for sessions started after it lands.
+| Tier | Agents | Reason |
+|------|--------|--------|
+| `effort: low` | `codemod-worker`, `prod-db-query`, `prod-logs`, and the iOS haiku scaffolders (`ios-model-scaffold`, `ios-networking-endpoint`, `ios-design-system`, `ios-screen-builder`, `ios-test-writer`, `ios-snapshot-test-writer`, `ios-uitest-writer`) | These agents are the haiku-tier workers. Their work is mechanical. Tests, the build, lint or the build gate of the coordinator check it later. Deliberation costs tokens and gives nothing on a narrow task that a gate checks. |
+| *(no field)* | All other agents: supervisors, builders, code editors, orchestrators and `ios-code-reviewer` | These agents get the default effort of the session. This tier is a first slice. A sweep of all sonnet-tier agents is not complete. |
+| `effort: high` | `plan-researcher`, `plan-critic`, `backend-debug-helper`, `security-auditor`, `frontend-theme-designer`, `plan-writer`, and their iOS counterparts `ios-plan-critic`, `ios-plan-writer` and `ios-mockups-screen-builder` | These agents do judgment work or adversarial review. Their whole job is to find what a first pass missed. Examples are a plan gap, a root cause, a vulnerability, a contrast or generic-design failure, and a large contract across many domains. |
 
-### Batchable workers — fire in parallel freely
-These agents read a doc then execute a scoped task, each touching isolated files. Safe to fire in parallel, however many.
+The same caveat applies as for `model:`, `tools:` and `skills:`. Claude Code reads the roster frontmatter at session start. Thus a new or changed `effort:` value applies only to sessions that start after the change.
+
+### Batchable workers: dispatch in parallel freely
+
+Each of these agents reads a doc and then does a task with a limited scope. Each one changes only its own files. You can dispatch as many as you need in parallel:
 
 | Agent | Reads | Task |
 |-------|-------|------|
-| `backend-api-endpoint` | `docs/HANDLERS.md`, `docs/ERROR-HANDLING.md` | Add endpoint to existing feature |
-| `backend-error-handler` | `docs/ERROR-HANDLING.md` | Add error type + handleError mapping |
-| `backend-feature-scaffold` | `docs/ARCHITECTURE.md`, `docs/HANDLERS.md`, `docs/ERROR-HANDLING.md`, `docs/STORE.md` | Scaffold complete handler/processor/store for new feature |
-| `backend-store-crud` | `docs/STORE.md` | Add CRUD methods to store layer |
-| `backend-migration-gen` | `docs/STORE.md` | Generate Flyway SQL migration |
-| `backend-unit-test-writer` | `docs/TESTING.md` | Write processor + handler unit tests (gomock) |
-| `backend-store-test-writer` | `docs/TESTING.md` | Write store-layer tests against real Postgres |
-| `backend-integration-test-writer` | `docs/TESTING.md` | Write real-HTTP integration tests |
-| `backend-kafka-integration` | `docs/KAFKA_SETUP.md`, `docs/ARCHITECTURE.md` | Add Kafka producer + consumer/worker |
-| `backend-test-scaffold` | `docs/TESTING.md` | Determine and generate tests at all levels |
-| `frontend-style-checker` | quiet token docs (`quiet:DESIGN.md`, `dist/quiet.css`) + `webapp/docs/` supplement | Validate SCSS against quiet's `--q-*` tokens |
-| `frontend-test-fixer` | `webapp/docs/REACT19-PATTERNS.md`, `webapp/docs/TESTING-PATTERNS.md` | Fix failing frontend tests |
-| `frontend-theme-designer` | `quiet:DESIGN.md#product-themes`, the template's [migration plan](https://github.com/OptimusFoundry/saas-template/blob/main/docs/design-system-migration.md) §3.2 | Create or refine a quiet product theme — a `[data-theme]` light and dark pair in `@layer q.themes`, registered with `defineThemes` — contrast computed (APCA + WCAG AA), checked against an anti-generic checklist. growth-tools ships quiet's built-in `foundry` / `foundry-dark` (no product theme) as of 2026-10-08. One instance per theme pair, safe to batch. For a sweep across many themes, stage the dispatch deliberately instead of one flat parallel batch (no cross-exposure between sibling revisions, independent critique lenses) — see the agent's own "Scaling to many themes" |
-| `prod-db-query` | — | Run read-only SQL against prod RDS via SSM port-forward (dispatched by prod-debug) |
-| `prod-logs` | — | Filter CloudWatch log events from `api-logs` (dispatched by prod-debug) |
-| `pre-commit` | — | Run CI checks, auto-fix build/lint issues |
-| `plan-researcher` | layer docs (`STORE.md`/`HANDLERS.md`/`COMPONENT-PATTERNS.md`…) | Resolve one layer's contract (db/api/fe) for a plan — dispatched by `plan-writer`, three in parallel |
-| `review-checker` | the checklist passed in its task | Review one file against a checklist — dispatched by a code reviewer, one per changed file |
-| `audit-checker` | the criteria passed in its task | Evaluate one scope (file/rule/dimension) against criteria — dispatched by the auditors/critics |
-| `frontend-a11y-checker` | `webapp/docs/A11Y-PATTERNS.md` | Static a11y audit of one page — dispatched by `frontend-a11y-auditor` |
-| `codemod-worker` | the transform rule in its task | Apply one mechanical transform to an assigned file set — dispatched by `codemod-supervisor` |
-| `code-explorer` | a question / scope | Read-only exploration → structured findings (symbols, call chains, wiring, blast radius); shared — dispatched by feature-manager/plan-writer/prod-debug/codemod-supervisor |
+| `backend-test-writer` | the lane and `backend-build-recipes`, with the testing and error rule skills preloaded | Write the stubs and the failing tests of one backend lane, the cards of a slice that share a package. It checks the tests against the audit checklist and proves them with `scripts/check --red`. It writes no function body. |
+| `backend-builder` | the lane and `backend-build-recipes`, with the rule skills preloaded | Build one backend lane: make the tests of the test writer pass, card by card, with `scripts/check`. It does every Shape: migration, store, processor, handler, worker, client, wiring, edit-existing, integration-tests. Later it fixes the review findings of its own lane from the review ledger. `scripts/lanes` starts a lane as soon as the lanes that it depends on are ready. |
+| `frontend-test-writer` | the lane and `frontend-build-recipes`, with `frontend-e2e-rules` and `frontend-design-rules` preloaded | Write the TypeScript stubs, MSW scenarios and Playwright specs of one frontend lane, the cards of a slice that share a feature folder or an `e2e` card. It checks the specs against `audit-checklist.md` and proves them with `scripts/check --red` (Biome, `tsc`, `playwright test --list`, no browser). It writes no real UI or hook body. |
+| `frontend-builder` | the lane and `frontend-build-recipes`, with `quiet-app` and the rule skills preloaded | Build one frontend lane (one feature folder): contract, page, component, hook, e2e, fe-wiring, edit-existing. Makes the specs and stubs of `frontend-test-writer` work with `scripts/check`, and later fixes review findings from the lane ledger. `scripts/lanes` starts a lane as soon as the lanes that it depends on are ready. |
+| `frontend-style-checker` | the quiet token docs (`quiet:DESIGN.md`, `dist/quiet.css`) and the `webapp/docs/` supplement | Validate SCSS against the `--q-*` tokens of quiet. |
+| `frontend-theme-designer` | `quiet:DESIGN.md#product-themes`, `docs/design-system-migration.md` §3.2 | Make or refine a quiet product theme. A theme is a `[data-theme]` light and dark pair in `@layer q.themes` that `defineThemes` registers. The agent computes contrast with two standards. They are the Accessible Perceptual Contrast Algorithm (APCA) and Web Content Accessibility Guidelines (WCAG) AA. It checks the theme against an anti-generic checklist. Use one instance for each theme pair. You can batch these instances. For many themes, stage the dispatch, not one flat parallel batch. Then sibling revisions do not see each other, and each critique has its own lens. For details, read "Scaling to many themes" in the agent file. |
+| `prod-db-query` | none | Run read-only SQL against the production Relational Database Service (RDS) through an AWS Systems Manager (SSM) port-forward. `prod-debug` dispatches it. |
+| `prod-logs` | none | Filter CloudWatch log events from the `prod_log_group` of the product. `prod-debug` dispatches it. |
+| `plan-scout` | the Repo Fact Sheet and the `AGENTS.md` of its area | Scout one area for one input document, and write one scout file. The file lists the subdomains touched, the boundaries, the research questions and the questions for the user. Main dispatches one for each area in one batch. |
+| `plan-researcher` | layer docs (`STORE.md`, `HANDLERS.md`, `COMPONENT-PATTERNS.md` and others) | Research one subdomain, one component, one boundary or the blast radius, and write one research file. Main dispatches them in waves after the scout wave, from the wide view to the detail. |
+| `plan-card-writer` | the research files, the flow map and the split | **Write at most 4 lean cards** into a plan fragment, from the research files and not from the code. Main dispatches one for each batch of the split. |
+| `review-checker` | the checklist in its task | Review one file against a checklist. A code reviewer dispatches one for each changed file. |
+| `audit-checker` | the criteria in its task | Evaluate one scope (a file, a rule or a dimension) against criteria. The auditors and critics dispatch it. |
+| `frontend-a11y-checker` | `webapp/docs/A11Y-PATTERNS.md` | Do a static accessibility audit of one page. `frontend-a11y-auditor` dispatches it. |
+| `codemod-worker` | the transform rule in its task | Apply one mechanical transform to an assigned set of files. `codemod-supervisor` dispatches it. |
+| `code-explorer` | a question or a scope | Explore the code read-only and return structured findings: symbols, call chains, wiring and blast radius. It is shared. Main (`feature-flow`), `plan-writer`, `prod-debug` and `codemod-supervisor` dispatch it. |
 
-### Orchestrators & judgment — run individually
-These agents coordinate other agents or need broad codebase understanding, so parallel runs waste context and may conflict. Run one at a time.
+### Orchestrators and judgment agents: run one at a time
+
+These agents coordinate other agents or need a broad understanding of the codebase. Parallel runs waste context and can conflict, so run one at a time:
 
 | Agent | Task |
 |-------|------|
-| `feature-manager` | Engineering manager: PRD → tech spec (`plan-writer` + `plan-critic`) → build (`backend-supervisor` then `frontend-supervisor`). Owns one feature end-to-end |
-| `backend-supervisor` | Execute a backend plan end-to-end, tests-first: scaffold stubs → failing tests from contracts → implement to green (haiku tier + escalation) → gates → pre-commit → commit |
-| `frontend-supervisor` | Execute a frontend plan end-to-end, tests-first: MSW handlers + specs from contracts → implement against them → build + lint + lint:scss once → commit (Playwright is the user's manual step); for a UI change the measured check is the `quiet-app` skill's "Before you finish": `npx quiet-audit <url> --width 1280,390 --theme foundry,foundry-dark` per migrated route |
-| `plan-writer` | Orchestrate a **code-free** tech plan from a PRD path: decide the shared contract + ticket skeleton, fan out `plan-researcher` ×3 to write sections in parallel, `scripts/plan-assemble` (creates the tickets in Aijira) + `scripts/plan-lint`, record the plan path on the epic (sonnet; opus only for size L) |
-| `code-reviewer` | Full-stack code review across Go backend and React frontend |
-| `backend-code-reviewer` | Go backend pattern validation |
-| `frontend-code-reviewer` | React 19 / TypeScript review of components on quiet (rule skills + `quiet:docs/guidelines/checklist.md`; the `quiet-app` skill for layout findings) |
-| `backend-debug-helper` | Trace execution paths, identify root causes |
-| `prod-debug` | Investigate production errors and anomalous DB values (SSM + CloudWatch) |
-| `backend-go-specialist` | Idiomatic Go guidance, architectural patterns |
-| `pr-prep` | Full pre-PR checklist across backend + frontend |
-| `frontend-page-builder` | Scaffold new routes, pages, tabs, and forms on quiet (preloads the `quiet-app` skill + quiet guidelines) |
-| `frontend-component-builder` | Build React 19 components on quiet (preloads the `quiet-app` skill + quiet guidelines) |
-| `frontend-e2e-test-writer` | Write exhaustive Playwright E2E tests |
-| `plan-critic` | Adversarially review a tech plan before build → GO/NEEDS-WORK (2 grouped checkers; 1 revision round max — residual findings ride as known-risks) |
-| `test-auditor` | Audit test quality + coverage (`audit-checker`s over batches of ~3 test files) |
-| `consistency-auditor` | Sweep house-rule violations repo-wide (one `audit-checker` per rule-GROUP, 3 total) |
-| `frontend-a11y-auditor` | Accessibility audit across pages (per-page `frontend-a11y-checker`s + optional browser) |
-| `codemod-supervisor` | Repo-wide mechanical change: discover → transform (script or `codemod-worker`s) → verify |
-| `pr-supervisor` | Pre-PR gate: fan out `code-reviewer` + auditors → GO/NO-GO |
-| `epic-supervisor` | Pattern B program manager: run N `feature-manager`s in parallel worktrees (one per feature) |
+| `backend-supervisor` | Thin (sonnet). It runs `scripts/lanes step` and does what each printed line says. Contract lanes go first, then `scripts/contract-probe` and a contracts commit. For each other lane, a `backend-test-writer` writes the failing tests and a `backend-builder` makes them pass. `test-auditor` and `code-reviewer` audit each built lane into a review ledger while other lanes build, and the builder of the lane fixes the critical rows. `scripts/lanes` resumes a failed agent one time. It runs `scripts/gate --changed --integ` one time, then commits with `Ticket:` trailers on the epic branch. `scripts/lanes stamp` then records the lane audits as the review of the slice commit, if each file of the commit is as the auditors left it. It runs `scripts/ship` only when the dispatch says `ship: yes`. `scripts/ship` exits when the test jobs of main finish. |
+| `frontend-supervisor` | Thin (sonnet). It runs `scripts/lanes step --name frontend-<SLICE>` and does what each printed line says. Contract lanes go first, then `scripts/contract-probe --web-only` and a contracts commit. For each other lane, a `frontend-test-writer` writes stubs and Playwright specs and a `frontend-builder` builds the UI and hooks. `test-auditor` and `frontend-code-reviewer` audit each built lane into a review ledger while other lanes build, and the builder (or `frontend-test-writer` for an `e2e` lane) fixes critical rows. It runs `scripts/gate frontend` one time (static checks plus changed Playwright specs), commits with `Ticket:` trailers on the epic branch, and records clean lane audits with `scripts/lanes stamp`. Full `npm run test:e2e` and `quiet-audit` remain manual steps for the user. |
+| `plan-writer` | (opus) Turn the research files of a PRD or a Change Brief into a plan. Stage `map`: it draws the whole flow in `flow.md` and settles the contract conflicts between the research files. Then it writes `split.md` with the epics, slices and tickets in dependency order. Stage `finish`: it reconciles the cards and runs `scripts/plan-finish`, which runs `scripts/plan-dag`, `scripts/plan-lint --fragments`, `scripts/plan-assemble` and `scripts/plan-lint`. It asks the user through main when a design question is open. |
+| `code-reviewer` | Review code across the full stack, the Go backend and the React frontend. |
+| `backend-code-reviewer` | Validate Go backend patterns. |
+| `frontend-code-reviewer` | Review React 19 and TypeScript components on quiet. It uses the rule skills and `quiet:docs/guidelines/checklist.md`, and the `quiet-app` skill for layout findings. |
+| `backend-debug-helper` | Trace execution paths and find root causes. |
+| `prod-debug` | Investigate production errors and incorrect database values, with SSM and CloudWatch. |
+| `backend-go-specialist` | Give guidance on idiomatic Go and architectural patterns. |
+| `plan-critic` | (sonnet) Spot-check one slice in 2 minutes, with `scripts/tickets show --epic <KEY> --view critic`. It checks that the 12 or fewer lean cards match the plan head and the ACs. It does not repeat the checks of `plan-flow-check`, `plan-dag` or `plan-lint`. It returns GO or NEEDS-WORK. |
+| `test-auditor` | Audit test quality and coverage, with `audit-checker`s over batches of about 3 test files. |
+| `ac-verifier` | (sonnet) Check a built epic in Phase 4, without the plan. It maps each AC of the PRD or brief to a test, runs the test with `scripts/check`, and records the proof with `scripts/tickets prove`. It returns `VERIFIED` or `GAPS`. |
+| `consistency-auditor` | Find violations of house rules across the repo, with one `audit-checker` for each rule group and 3 in total. |
+| `frontend-a11y-auditor` | Audit accessibility across pages, with one `frontend-a11y-checker` for each page and an optional browser. |
+| `codemod-supervisor` | Make a mechanical change across the repo. It discovers the sites, transforms them (with a script or `codemod-worker`s) and verifies the result. |
+| `pr-supervisor` | Gate a branch before a PR: fan out `code-reviewer` and the auditors, and return GO or NO-GO. |
+| `epic-supervisor` | Manage a Pattern B program: run the `feature-flow` phases for N features in lockstep, with one worktree for each feature. |
 
-### opus — use sparingly
-Deep expertise tasks. Run one at a time.
+### Opus agents: use them sparingly
+
+These tasks need deep expertise. Run one at a time:
 
 | Agent | Task |
 |-------|------|
-| `security-auditor` | OWASP security audit |
+| `security-auditor` | Do a security audit against the Open Worldwide Application Security Project (OWASP) guidance. |
 
 ---
 
-## iOS Roster (native track)
+## iOS roster (native track)
 
-The iOS agents (`.claude/agents/engineering/ios/`) support the **native-iOS track** (`ios/`, `mockups/`).
-`ios-supervisor` carries the `Agent` tool and dispatches the scaffolders itself — the same shape as
-`backend-supervisor`/`frontend-supervisor`, just not (yet) called by `feature-manager` (see "Known
-limitations for this repo's shape" below). See the root `CLAUDE.md` "Native app workflow" section for
-the full pipeline (worktree → **Capture** `ios-writing-prds` → **Architect** `ios-plan-writer` →
-**Critic** `ios-plan-critic` → **Execute** `ios-supervisor`: Phase 0 foundation barrier → stubs → red
-tests → green → screens → UI tests → gate → finish-branch).
+The iOS agents (`.claude/agents/engineering/ios/`) support the **native-iOS track** (`ios/`, `mockups/`). `ios-supervisor` holds the `Agent` tool and dispatches the scaffolders itself. This shape is the same as for `backend-supervisor` and `frontend-supervisor`, but the `feature-flow` skill does not call `ios-supervisor` yet. For more information, see [Known limitations for this repo's shape](#known-limitations-for-this-repos-shape).
 
-The grouping below is preserved as-is from the source template rather than folded into the "Batchable workers" / "Orchestrators & judgment" split above — it carries real meaning about model tier and parallelization that doesn't map cleanly onto the backend/frontend taxonomy (iOS batches by *phase* and *file disjointness*, not by a haiku-promotion history).
+The path-scoped iOS workflow rule, `.claude/rules/ios-workflow.md`, gives the full pipeline. The pipeline steps are the worktree, **Capture** (`ios-writing-prds`), **Architect** (`ios-plan-writer`), **Critic** (`ios-plan-critic`) and **Run** (`ios-supervisor`). The Run step has these phases in order: Phase 0 foundation barrier, stubs, red tests, green, screens, UI tests, gate and finish-branch.
 
-### Judgment / orchestration (run individually)
+The iOS agents are not in the batchable and orchestrator groups of the backend and frontend. iOS batches by *phase* and by *disjoint files*, and those groups do not fit that method.
+
+### Judgment and orchestration agents for iOS
+
+Run each of these agents individually:
 
 | Agent | Model | Task |
 |-------|-------|------|
-| `ios-plan-writer` | opus | Architect a **contract-level** plan from the docs — interfaces, signatures, tokens/components by name, the named mockup, a11y ids, acceptance criteria, tickets created in Aijira under the feature's epic, the phase ordering. Not code bodies. Dispatches `ios-code-explorer` to resolve existing wiring/call chains before committing to a contract. |
-| `ios-plan-critic` | sonnet | Adversarially review an `ios-plan-writer` plan before dispatch → GO/NEEDS-WORK (coverage & contract + edges & placement checklists; up to 2 revision rounds, matching the backend `plan-critic` — residual advisory findings ride as known-risks). M/L plans only; XS/S fast-mode plans skip it. Dispatches `ios-code-explorer` to verify a plan's claims against the actual code rather than trusting the plan's prose. |
-| `ios-supervisor` | sonnet | Executes the plan end-to-end — dispatches the scaffolders below in phase order (Phase 0 foundation barrier → stubs → red tests → green → screens → UI tests), runs the build + `ios-test-coverage-check` gate, commits. The iOS-track counterpart to `backend-supervisor`/`frontend-supervisor`. |
-| `ios-code-explorer` | sonnet | Read-only Swift exploration → structured findings (symbols, call chains, chrome/component wiring, blast radius) via SwiftLSP. The `ios/` counterpart to the shared `code-explorer` — use this instead of the generic `Explore` agent or `code-explorer` for any `ios/AITravel/` investigation; it carries the sourcekit-lsp warm-index caveat the shared one doesn't need. Dispatched by `ios-plan-writer`/`ios-plan-critic`/`ios-code-reviewer`/`ios-supervisor`, or directly for ad-hoc research. |
+| `ios-plan-writer` | opus | Write a **contract-level** plan from the docs. The plan holds interfaces, signatures, tokens and components by name, the named mockup, accessibility IDs, acceptance criteria and the phase order. It also makes the tickets in Aijira under the epic of the feature. The plan holds no code bodies. Before it commits to a contract, it dispatches `ios-code-explorer` to resolve the current wiring and call chains. |
+| `ios-plan-critic` | sonnet | Before dispatch, review an `ios-plan-writer` plan adversarially and return GO or NEEDS-WORK. It uses two checklists: coverage and contract, and edges and placement. It does up to 2 revision rounds, the same as the backend `plan-critic`, and remaining advisory findings go forward as known risks. It reviews only medium (M) and large (L) plans. Extra-small (XS) and small (S) fast-mode plans skip it. It dispatches `ios-code-explorer` to check the claims of a plan against the code. |
+| `ios-supervisor` | sonnet | Run the plan from start to end. It dispatches the scaffolders in phase order: Phase 0 foundation barrier, stubs, red tests, green, screens and UI tests. Then it runs the build and the `ios-test-coverage-check` gate, and it commits. It is the iOS counterpart to `backend-supervisor` and `frontend-supervisor`. |
+| `ios-code-explorer` | sonnet | Explore Swift code read-only with SwiftLSP, and return structured findings: symbols, call chains, chrome and component wiring, and blast radius. It is the `ios/` counterpart to the shared `code-explorer`. For an investigation of `ios/AITravel/`, use it, not the generic `Explore` agent or `code-explorer`. It knows the sourcekit-lsp warm-index caveat. `ios-plan-writer`, `ios-plan-critic`, `ios-code-reviewer` and `ios-supervisor` dispatch it. You can also dispatch it directly for research. |
 
-Feature capture ahead of `ios-plan-writer` is the `ios-writing-prds` **skill**, not an agent (the iOS-track counterpart to `shared-writing-prds`) — it writes the PRD and creates the epic in Aijira (key in the PRD header), on the same board as the backend epics.
+The capture step before `ios-plan-writer` is the `ios-writing-prds` **skill**, not an agent. It is the iOS counterpart to `shared-writing-prds`. It writes the PRD and makes the epic in Aijira, with the key in the PRD header. The epic goes on the same board as the backend epics.
 
-### Mechanical scaffolders (haiku) — batch freely on DISJOINT files
+### Mechanical scaffolders (haiku): batch freely on disjoint files
 
-The gates catch what slips, so the whole scaffolder tier — including the two that make visual calls —
-runs on haiku; the design judgment lives in the plan + `v2/mockups/`, not in the model.
+The gates catch errors, so the whole scaffolder tier runs on haiku. This tier includes the two scaffolders that make visual decisions. The design judgment is in the plan and in `mockups/`, not in the model.
+
+The scaffolders and their outputs are these:
 
 | Agent | Model | Reads | Produces |
 |-------|-------|-------|----------|
-| `ios-model-scaffold` | haiku | `ios/docs/engineering/02-models.md` | a model (reference or leaf value) + its `*DTO` + `toDomain()/toDTO()` + `SampleData+<Domain>` seed |
-| `ios-networking-endpoint` | haiku | `ios/docs/engineering/04-networking.md` | one `Requests/<Verb><Name>Request.swift` (`mockResponse(from: seed)`) — no edits to the generic shells |
-| `ios-design-system` | haiku | `ios/docs/engineering/05-design-system.md` + root `CLAUDE.md` | a **semantic** token / modifier / component (incl. chrome pieces like `TopBar`/`FloatingTabBar`/`CTABar`), ported from `v2/mockups/` + `foundations.css` |
-| `ios-screen-builder` | haiku | `ios/docs/engineering/06-screens.md` + root `CLAUDE.md` | a screen: `…View` (real `TopBar`/tab-bar/`CTABar` components + private `@ViewBuilder` sections — no shared scaffold wrapper) + `…Presenter` + `Route` + catalog + seeded `#Preview` + a11y ids; **names its mockup** |
-| `ios-test-writer` | haiku | `ios/docs/engineering/07-testing.md` §3–5 | functional tests (model methods, commands incl. rollback, DTO round-trip, presenter, codec) |
-| `ios-snapshot-test-writer` | haiku | `ios/docs/engineering/07-testing.md` §6 | render-snapshot tests (the lock) |
-| `ios-uitest-writer` | haiku | `ios/docs/engineering/07-testing.md` §7 | XCUITest flows vs `MockScenario` (launch-env injection, a11y audit) |
+| `ios-model-scaffold` | haiku | `ios/docs/engineering/02-models.md` | A model (reference or leaf value), its `*DTO`, `toDomain()/toDTO()` and a `SampleData+<Domain>` seed |
+| `ios-networking-endpoint` | haiku | `ios/docs/engineering/04-networking.md` | One `Requests/<Verb><Name>Request.swift` (`mockResponse(from: seed)`), with no edits to the generic shells |
+| `ios-design-system` | haiku | `ios/docs/engineering/05-design-system.md` and the root `CLAUDE.md` | A **semantic** token, modifier or component, ported from `v2/mockups/` and `foundations.css`. Components include chrome pieces such as `TopBar`, `FloatingTabBar` and `CTABar`. |
+| `ios-screen-builder` | haiku | `ios/docs/engineering/06-screens.md` and the root `CLAUDE.md` | A screen: a `…View`, a `…Presenter`, a `Route`, a catalog entry, a seeded `#Preview` and accessibility IDs. The view uses real `TopBar`, tab-bar and `CTABar` components and private `@ViewBuilder` sections, with no shared scaffold wrapper. The scaffolder **names its mockup**. |
+| `ios-test-writer` | haiku | `ios/docs/engineering/07-testing.md` §3–5 | Functional tests: model methods, commands with rollback, DTO round trip, presenter and codec |
+| `ios-snapshot-test-writer` | haiku | `ios/docs/engineering/07-testing.md` §6 | Render-snapshot tests (the lock) |
+| `ios-uitest-writer` | haiku | `ios/docs/engineering/07-testing.md` §7 | XCUITest flows against `MockScenario`, with launch-environment injection and an accessibility audit |
 
-### Reviewer / gate (validates, doesn't fix)
+### Reviewer and gate for iOS
+
+This agent validates but does not fix:
 
 | Agent | Model | Validates |
 |-------|-------|-----------|
-| `ios-code-reviewer` | sonnet | the **only** iOS review gate — a change vs the **engineering** docs (MainActor-default concurrency, `AppStore.shared` as the sole instance via `private init`, semantic-tokens-only, provider-swappability, logic-out-of-views, four-layer coverage) **and**, for a screen, port fidelity to its named mockup + the visual non-negotiables. No separate design or fidelity reviewer. Dispatches `ios-code-explorer` for reference-integrity sweeps (§9) when a symbol's shape changed. |
+| `ios-code-reviewer` | sonnet | It is the **only** iOS review gate. It checks a change against the **engineering** docs. It checks MainActor-default concurrency, and one `@Observable` `AppStore` at the App root with no `.shared` singleton. It also checks semantic tokens only, provider swappability, logic out of views, and four-layer coverage. For a screen, it **also** checks port fidelity to the named mockup and the visual non-negotiables. No separate design or fidelity reviewer exists. If the shape of a symbol changed, it dispatches `ios-code-explorer` for reference-integrity sweeps (§9). |
 
-### Non-iOS
+### Non-iOS agent on the iOS track
+
+This agent works on the mockups, not on Swift:
 
 | Agent | Model | Task |
 |-------|-------|------|
-| `ios-mockups-screen-builder` | sonnet | AUTHOR/AUDIT the HTML/CSS `mockups/` (the visual SSOT; `foundations.css` is the token source the Swift primitives are hand-authored 1:1 from and parity-tested against). Edited directly, not through the Swift pipeline. |
+| `ios-mockups-screen-builder` | sonnet | Author or audit the HTML and CSS in `mockups/`, the visual single source of truth. `foundations.css` is the token source. The Swift primitives are a 1:1 hand port of it, with parity tests against it. You edit the mockups directly, not through the Swift pipeline. |
 
-**The iOS gates → who owns each**
+### iOS gates and their owners
+
+Each iOS gate has one owner:
 
 | Gate | Owner | When |
 |------|-------|------|
-| **Foundation barrier** | `ios-code-reviewer` reviews the new design-system surface + its render snapshots are green | end of Phase 0, only when the wave touched `DesignSystem/`, before any dependent screen |
-| **Composition primitives** | `ios-screen-builder` composes them; `ios-code-reviewer` checks no hand-rolled chrome/layout | every screen |
-| **Port fidelity** | `ios-code-reviewer` (screen vs its named mockup) → then `ios-snapshot-test-writer` locks it | every screen |
-| **Coverage** | `ios-code-reviewer` + the `ios-test-coverage-check` skill | the commit gate ("green build ≠ done") |
+| **Foundation barrier** | `ios-code-reviewer` reviews the new design-system surface, and its render snapshots must be green | At the end of Phase 0, only when the wave touched `DesignSystem/`, before any dependent screen |
+| **Composition primitives** | `ios-screen-builder` composes them. `ios-code-reviewer` checks that the screen has no hand-rolled chrome or layout. | Every screen |
+| **Port fidelity** | `ios-code-reviewer` compares the screen with its named mockup. Then `ios-snapshot-test-writer` locks it. | Every screen |
+| **Coverage** | `ios-code-reviewer` and the `ios-test-coverage-check` skill | The commit gate ("green build ≠ done") |
 
-**Parallelization & shared-file serialization:**
-- Batch the haiku scaffolders on DISJOINT files — models, endpoints, tokens/components, and screen files are new files, so they don't collide on `.pbxproj`.
-- Serialize edits to shared files: a new stored `AppStore` property (`AppStore.swift`), a brand-new catalog section (`ScreenCatalogView.swift`), and any `.pbxproj` change (new SPM dep / target / bundled resource). The plan (from `ios-plan-writer`) flags these; dispatch them one at a time.
+**Parallelization and serialization of shared files.** Obey these two rules:
 
-**Exploring Swift before acting:** dispatch `ios-code-explorer` (not the generic `Explore` agent or the
-shared `code-explorer`) for any read-only "find/trace/map ios/AITravel/" question — it knows the
-sourcekit-lsp warm-index caveat below and falls back to grep honestly instead of asserting a negative
-from a cold index.
+- Batch the haiku scaffolders on disjoint files. Models, endpoints, tokens, components and screens are new files, so they do not collide on `.pbxproj`.
+- Serialize edits to shared files, and dispatch them one at a time. The shared files are a new stored `AppStore` property (`AppStore.swift`), a new catalog section (`ScreenCatalogView.swift`), and each `.pbxproj` change. A `.pbxproj` change is a new Swift Package Manager (SPM) dependency, target or bundled resource. The plan from `ios-plan-writer` identifies these edits.
 
-**Navigating Swift — SwiftLSP first:** use the `LSP` tool for Swift symbols (`documentSymbol` to enter a file, then `goToDefinition` / `findReferences` / `hover`), not `Grep`/`Read`. The `ios-worktree` command warms a per-worktree sourcekit-lsp index. If `findReferences` / cross-file `goToDefinition` come back empty but `hover` works, that's a stale index — rebuild (`xcodebuild … build`) rather than working around it with grep.
+**Explore Swift before you act.** For a read-only question that finds, traces or maps `ios/` code, dispatch `ios-code-explorer`. Do not use the generic `Explore` agent or the shared `code-explorer`. `ios-code-explorer` knows the sourcekit-lsp warm-index caveat in the next paragraph. With a cold index, it falls back to grep and says so. It does not claim that a symbol is absent.
+
+**Navigate Swift with SwiftLSP first.** For `documentSymbol` and same-file `hover`, use the `LSP` tool. For cross-file `goToDefinition`, `findReferences` and `hover`, run `.claude/scripts/ios/swift-lsp-query.py`, not `Grep` or `Read`. For the script, read the `ios-worktree` command.
+
+The `ios-worktree` command warms a sourcekit-lsp index for each worktree. If `findReferences` or cross-file `goToDefinition` return nothing but `hover` works, the index is stale. Then rebuild (`xcodebuild … build`). Do not work around the stale index with grep.
 
 ---
 
-## Available Tools & Plugins
+## Available tools and plugins
 
-Use these throughout — don't rely solely on Read/Grep/Bash.
+Use these tools in all work, not only Read, Grep and Bash:
 
 | Tool | When to use |
 |------|-------------|
-| **Superpowers skills** (`Skill` tool) | Check for an applicable skill before starting any task — there usually is one. Key skills: `subagent-driven-development`, `writing-plans`, `using-git-worktrees`, `finishing-a-development-branch` |
-| **LSP** (`LSP` tool) | Go, TypeScript, and Swift code navigation — go-to-definition, find-references, hover types. Prefer over grep when tracing types or call chains. **Foreground-only for subagents:** a subagent dispatched with `run_in_background: true` (the `Agent` tool's default) loses `LSP` access entirely in this Claude Code version, even when `LSP` is in its granted `tools:` list — a backgrounded child that needs LSP silently falls back to grep/read instead of erroring. Any dispatcher of an LSP-holding agent (see the roster tables above for which ones hold it) must pass `run_in_background: false`; see "Parallelisation Rules" below for how this composes with batching |
-| **Browser automation** (`mcp__claude-in-chrome__*`) | Verify frontend changes in a real browser. Use after `frontend-supervisor` completes to confirm UI behaviour |
-| **Playwright MCP** (`mcp__plugin_playwright_*`) | Programmatic browser control for E2E verification |
-| **ToolSearch** | Discover available tools before doing something manually — run `ToolSearch` first if unsure what's available |
+| **Superpowers skills** (`Skill` tool) | Before you start a task, look for a skill that applies. Usually one applies. Key skills: `subagent-driven-development`, `writing-plans`, `using-git-worktrees`, `finishing-a-development-branch`. |
+| **LSP** (`LSP` tool) | Navigate Go, TypeScript and Swift code: go-to-definition, find-references and hover types. To trace types or call chains, use it before grep. A background subagent keeps `LSP` (with Bash, Edit, Write, Skill, ToolSearch, Monitor, TaskStop and SendMessage) from Claude Code v2.1.280. This machine runs 2.1.310. Dispatchers still pass `run_in_background: false` to collect every report. For more information, read [Parallelization rules](#parallelization-rules). Over 90 days, about one third of Go LSP calls failed with "no package metadata". The cause was a session outside the worktree of the file, or a file that was new. Run build sessions from inside the worktree. |
+| **Worktree code navigation** (`mcp__lsp__*`) | Navigate Go and TypeScript code in a git worktree that is not the start folder of the session, where `LSP` fails. The tools are `lsp_definition`, `lsp_references`, `lsp_hover`, `lsp_document_symbols` and `lsp_workspace_symbols`. Give each tool an absolute path. Each agent with `LSP` in its `tools:` list has them, except the iOS agents. |
+| **Browser automation** (`mcp__claude-in-chrome__*`) | Verify frontend changes in a real browser. After `frontend-supervisor` completes, use it to confirm the UI behavior. |
+| **Playwright MCP** (`mcp__plugin_playwright_*`) | Control a browser from code for end-to-end verification. |
+| **ToolSearch** | In the main session only, find or load deferred tools. No subagent lists it. A subagent uses the tools in its `tools:` list directly. |
 
 ---
 
-## Parallelisation Rules
+## Frontmatter conventions
 
-1. **Batchable workers are safe to batch** — they read docs then write isolated files, so they don't conflict. Fire as many as needed in one `Agent` tool call batch. Batching is gated by file isolation, not model tier.
-2. **Orchestrators & judgment agents run individually** — they explore the codebase broadly; parallel runs waste context and may conflict.
-3. **opus (`security-auditor`) runs alone** — expensive; only one at a time.
-4. **Mixed work**: dispatch all batchable workers first in one batch, then run orchestrator/judgment agents sequentially.
-5. **Foreground dispatch is mandatory for any agent that holds the `LSP` tool — this is not optional, and it does not conflict with batching.** A backgrounded subagent (`run_in_background: true`, the `Agent` tool's default) loses `LSP` access entirely in this Claude Code version, even when `LSP` is in its granted `tools:` list. "Batch" and "foreground" are independent axes: sending several `Agent` calls in one message is what makes them run in parallel; `run_in_background: false` on each of those calls is what makes the parent turn block and collect every result before continuing, instead of scattering unresolved children it can't track. Every supervisor/critic/reviewer that dispatches an LSP-holding agent (`code-explorer`, `ios-code-explorer`, `audit-checker`, `review-checker`, `plan-researcher`, `codemod-worker`, any `backend-*`/`frontend-*`/`ios-*` build-cell worker, the `*-code-reviewer`s, `frontend-a11y-checker`) carries a "Dispatch discipline" section spelling this out — treat a dispatcher of an LSP agent that lacks one as a bug to fix, not a style gap.
+`scripts/harness/agents-frontmatter-check` runs in CI and enforces the first two conventions. The other conventions are house style. The conventions are these:
+
+- **Use only documented fields.** Claude Code ignores an unknown key without a warning, so a misspelled `max_turns` has no effect. The `KNOWN` set of the checker copies the [subagent frontmatter reference](https://code.claude.com/docs/en/sub-agents).
+- **An agent with Bash but without Write or Edit carries the `bash-write-guard` hook.** Supervisors, critics, reviewers and auditors hold `Bash` for gates, git and read-only probes. They must not write repo files through the shell. Each one has a frontmatter `hooks: PreToolUse` block that runs `.claude/hooks/guards/bash-write-guard.py`.
+
+  The guard denies redirection, `tee`, `sed -i`, `patch` and inline python, node or ruby writes into the repo. TMPDIR and the scratchpad stay writable. Frontmatter hooks run only after the user accepts the workspace-trust dialog for the folder. `.claude/settings.json` runs the same guard for every session and agent. Thus agents that hold Write and Edit use those tools, not the shell.
+- **Builders are the one exception with Bash and Write.** `backend-test-writer`, `backend-builder`, `frontend-test-writer` and `frontend-builder` hold `Bash`, `Write` and `Edit`, so they carry no `bash-write-guard`. Three frontmatter hooks set their limits:
+  - `builder-bash-guard.py` allows only `scripts/card-start`, `scripts/check`, `scripts/pattern-lint`, `scripts/next-migration`, `scripts/plan-section`, `scripts/tickets show`, `go generate`, read-only git and read-only search. Read-only search is `grep`, `rg`, `ls`, `wc`, and `find` without `-exec` or `-delete`.
+  - `write-scope-guard.py --scope card` denies a write outside the card. It allows any file directly in a card package, and the whole subtree of a `webapp/` package. It also allows `testdata/` in a card package, the `## Files` and `## Extra files` of the card, and a listed migration with a new version number. A `migrations` package allows only its listed migrations.
+  - `card-done-check.py` runs `scripts/check` on every package of the card at stop. It blocks the stop if a check is red.
+- **The planning workers write only planning files.** `plan-scout`, `plan-researcher` and `plan-card-writer` hold `Write`, so each one writes its own file in parallel and `plan-writer` does not type it again. A second frontmatter hook, `write-scope-guard.py --scope fragments`, denies each write outside `docs/plans/.fragments/` and `docs/plans/.research/`.
+- **Leaf checkers have limits and a small context.** `audit-checker`, `review-checker` and `frontend-a11y-checker` get their whole brief from the dispatch prompt. Thus they set `omitClaudeMd: true`, which keeps the root instructions out of their context. They also set `maxTurns: 60`, so a checker that runs too long returns partial output and does not use up the budget of the parent.
+- **Builders and `code-explorer` also skip the root instructions.** They also set `omitClaudeMd: true`. The root `CLAUDE.md`, `AGENTS.md` and the memory index hold about 30k characters of dispatch and session rules that these agents never use. Each builder writes those files to the cache again, because its card key and git status come before them. Package `CLAUDE.md` files and path-scoped rules still load when the agent reads files there. Each builder preloads its build-recipes skill and reads one `references/shapes/<shape>.md` file for its card.
+- **Agents that skip the root instructions carry the writing rule in their own file.** `AGENTS.md` § Writing (ASD-STE100 Issue 9) does not get to an `omitClaudeMd: true` agent. Each of those agents has a one-line summary of the rule in its own file. If you add `omitClaudeMd: true` to an agent, add that line.
+- **`Agent(type, …)` lists record intent, and Claude Code does not enforce them.** In a subagent definition, Claude Code ignores the type list. The list restricts only an agent that runs as the main thread with `claude --agent`. `agent-routing-guard` blocks a dispatch that is not on a route.
+- **Depth.** The chain from `epic-supervisor` to a supervisor to a builder is three levels. `settings.base.json` sets the limit to 5 levels below main. Thus the reviewers of a supervisor that ships also fit.
+- **Keep `Grep` and `Glob` out of `tools:`, because neither tool exists in this Claude Code build.** Agents search with `grep`, `rg` and `find` through Bash. An agent that holds Bash but not Write or Edit carries the `bash-write-guard` hook. `review-checker` holds only `Read` and `LSP`, because its dispatch prompt names the one file that it reviews.
+- **Use the `color` of the department.** Backend is blue, frontend is cyan, iOS is orange, plan and shared engineering are green, QA is purple, and ops is red.
+- **Keep `isolation: worktree` out of frontmatter.** `epic-supervisor` passes it for each dispatch. In the frontmatter of a feature-level agent, it makes single-feature runs branch from the default branch. Those runs then lose the uncommitted PRD in the worktree of the caller.
+- **Keep the frontmatter valid strict YAML.** Quote a `description` that contains `: `. Nested fields such as `hooks:` need a real parse.
+
+---
+
+## Parallelization rules
+
+Obey these rules when you dispatch agents:
+
+1. **Batch the batchable workers.** They read docs and then write their own files, so they do not conflict. Dispatch as many as you need in one batch of `Agent` tool calls. File isolation decides the batching, not the model tier.
+2. **Run orchestrators and judgment agents one at a time.** They explore the codebase broadly. Parallel runs waste context and can conflict.
+3. **Run opus (`security-auditor`) alone.** It is expensive, so run only one at a time.
+4. **For mixed work, dispatch all batchable workers first in one batch.** Then run the orchestrator and judgment agents one after another.
+5. **Dispatch subagents in the foreground (`run_in_background: false`).** This rule does not conflict with batching. A background subagent keeps `LSP` (from Claude Code v2.1.280), so the reason is not tool access. In the foreground, the parent turn waits and collects every result before it continues.
+
+   It does not leave children that it cannot track. "Batch" and "foreground" are independent: several `Agent` calls in one message run in parallel. Every supervisor, critic and reviewer that dispatches agents has a "Dispatch discipline" section about this rule. If a dispatcher has no such section, fix it as a bug.
 
 ## Known limitations for this repo's shape
 
-- **(Resolved 2026-07-26) `webapp/` landed via PR #9** ("pull webapp/ frontend track from
-  saas-template") — `feature-manager`/`epic-supervisor` dispatching `frontend-supervisor` is now fully
-  usable for full-stack (backend+frontend) features. See root `CLAUDE.md`'s "Frontend Workflow". Use
-  `plan-writer` → `plan-critic` → `backend-supervisor` directly only for backend-only work (root
-  `CLAUDE.md`'s "Backend Workflow"), and the same pattern with `frontend-supervisor` for frontend-only
-  work.
-- **`ios-supervisor` has no `feature-manager` integration.** Unlike `backend-supervisor`/
-  `frontend-supervisor`, nothing dispatches `ios-supervisor` as part of a full-stack feature —
-  `ios-plan-writer` and `ios-plan-critic` gate the plan, then `ios-supervisor` is dispatched directly.
-  A feature spanning both backend and iOS registers as **two separate epics** (see `ios-writing-prds`),
-  not one `feature-manager`-orchestrated feature.
-- **`ios-supervisor` runs `.claude/scripts/ios-gate-check.sh` as a hard gate, not an optional check.**
-  `verify-writes` catches a scaffolder that silently wrote to the main checkout instead of its worktree;
-  `parse-test-log` catches the `XCTSkip` trailing-banner false-failure. Both were added 2026-07-26 after
-  a transcript audit found the two patterns recurring across sessions — see
-  `docs/superpowers/plans/2026-07-26-ios-pipeline-reliability.md`.
+The repo has these known limitations:
 
-## Docs Reference
+- **Executor choice.** The `feature-flow` skill and `epic-supervisor` dispatch both supervisors for full-stack features. For backend-only work, use `plan-writer`, then `plan-critic`, then `backend-supervisor`. For frontend-only work, use the same pattern with `frontend-supervisor`.
+- **`ios-supervisor` has no `feature-flow` integration.** Unlike `backend-supervisor` and `frontend-supervisor`, no flow dispatches `ios-supervisor` as part of a full-stack feature. `ios-plan-writer` and `ios-plan-critic` gate the plan, and then you dispatch `ios-supervisor` directly. A feature that spans backend and iOS has **two separate epics** (see `ios-writing-prds`), not one `feature-flow` feature.
+- **`ios-supervisor` runs `.claude/scripts/ios/ios-gate-check.sh` as a hard gate, not as an optional check.** `verify-writes` finds a scaffolder that wrote to the main checkout and not to its worktree. `parse-test-log` finds the false failure from the trailing banner of `XCTSkip`.
 
-Backend worker agents read from `base-server/docs/`:
+## Docs reference
+
+Backend builders read these docs in `services/core/docs/`:
 
 | Doc | Contents |
 |-----|----------|
-| `ARCHITECTURE.md` | Directory structure, naming, imports, DI, context |
+| `ARCHITECTURE.md` | Directory structure, naming, imports, dependency injection, context |
 | `ERROR-HANDLING.md` | Two-tier pattern, apierrors functions, handleError |
 | `STORE.md` | sqlx patterns, nil-slice rule, soft deletes, migrations |
-| `TESTING.md` | Three test levels, table-driven rules, running tests |
-| `CONFIGURATION.md` | Env vars, build commands, Docker, security |
-| `HANDLERS.md` | Request/response structs, handler/processor templates, routing |
-| `KAFKA_SETUP.md` | Producer, consumer/worker, bootstrap integration |
+| `TESTING.md` | Three test levels, table-driven rules, test runs |
+| `CONFIGURATION.md` | Environment variables, build commands, Docker, security |
+| `HANDLERS.md` | Request and response structs, handler and processor templates, routing |
+| `KAFKA.md` | Consumer table, producer profiles, producer and worker conventions, how to add a consumer |
+| `KAFKA_SETUP.md` | Topics, environment variables, groups, local development, cutover |
 
-Frontend agents read quiet's docs in `webapp/vendor/quiet/` (DESIGN.md, docs/guidelines/), quiet's `quiet-app` skill (the `quiet` plugin in `.claude/skills/quiet/`, placed by quiet sync) and the template supplement in `webapp/docs/`. quiet's docs are cited as `quiet:<package-root path>#<anchor>` (e.g. `quiet:docs/guidelines/spacing.md#job-tokens`) and exist only after `npm install` in `webapp/`.
+Frontend agents read three sources. The first is the quiet docs in `webapp/vendor/quiet/` (`DESIGN.md` and `docs/guidelines/`). The second is the `quiet-app` skill of quiet, which is the `quiet` plugin in `.claude/skills/quiet/` that quiet sync puts there. The third is the template supplement in `webapp/docs/`. A citation of a quiet doc has the form `quiet:<package-root path>#<anchor>`, for example `quiet:docs/guidelines/spacing.md#job-tokens`. These docs exist only after `npm install` in `webapp/`.
 
-**`webapp/docs/`:**
+The `webapp/docs/` folder holds these docs:
 
 | Doc | Contents |
 |-----|----------|
 | `ARCHITECTURE.md` | Feature module structure, routes, hooks, API layer, contexts |
 | `COMPONENT-PATTERNS.md` | React 19 patterns, SCSS template, Storybook template |
-| `REACT19-PATTERNS.md` | New APIs, deprecated patterns, testing patterns |
-| `PATTERNS.md` | Page composition: shell, heading, section, empty state rhythm |
-| `PAGE-TEMPLATES.md` | Copy-paste scaffolds for 4 page shapes |
-| `TEMPLATE-PATTERNS.md` | Template-only patterns quiet doesn't cover: app shell, AsyncList, gating, useNotify, AppIcon, RouterLink |
-| `TESTING-PATTERNS.md` | Vitest, RTL, Playwright, MSW patterns |
+| `REACT19-PATTERNS.md` | New APIs, deprecated patterns, test patterns |
+| `PATTERNS.md` | Page composition: shell, heading, section, rhythm of the empty state |
+| `PAGE-TEMPLATES.md` | Scaffolds to copy for 4 page shapes |
+| `TESTING-PATTERNS.md` | Playwright and Mock Service Worker (MSW) patterns, with no Vitest runner |
 
-iOS agents (see [iOS Roster](#ios-roster-native-track) above) read from `ios/docs/engineering/` (how
-it's **built**) and, for "how it **looks**", root `CLAUDE.md`'s "five non-negotiable rules" plus the
-named fidelity target in `v2/mockups/`. There is no separate numbered design-docs corpus for iOS — the
-old J-rule-numbered one (Tokyo/v1) was retired once the Swift app finished migrating to v2 content; see
-root `CLAUDE.md`'s "Design-system layout".
+iOS agents read `ios/docs/engineering/` for how the app is **built**. For how it **looks**, they read `ios/design-docs/`, the named fidelity target in `mockups/`, and the [iOS roster](#ios-roster-native-track). In `ios/design-docs/`, the visual non-negotiables are in `00-overview.md` and the J-rules are in `06-judgment.md`.
+
+The iOS doc sources are these:
 
 | Doc | Contents |
 |-----|----------|
-| `ios/docs/engineering/00-overview.md` → `09-ui-e2e-testing.md` | Architecture, models, store, networking, design-system port, screens, the four-layer testing pyramid |
-| The `ios-*-rules` skills (`ios-architecture-rules`, `ios-models-networking-rules`, `ios-design-system-rules`, `ios-screens-rules`, `ios-testing-rules`) | Compact, rule-ID-backed checklists over the same doc tree — see the "iOS Roster" table above |
+| `ios/docs/engineering/00-overview.md` to `09-ui-e2e-testing.md` | Architecture, models, store, networking, the design-system port, screens, the four-layer test pyramid |
+| The `ios-*-rules` skills (`ios-architecture-rules`, `ios-models-networking-rules`, `ios-design-system-rules`, `ios-screens-rules`, `ios-testing-rules`) | Short checklists with rule IDs over the same doc tree. For the agents that use them, see the [iOS roster](#ios-roster-native-track). |
 
-Violations require a written entry in `docs/decisions.md` (append-only — new entries supersede, never edit).
+A violation needs a written entry in `ios/decisions.md`. The file is append-only: a new entry supersedes an old one, and nobody edits an old entry, so the file keeps the full history.

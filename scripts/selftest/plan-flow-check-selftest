@@ -1,0 +1,286 @@
+#!/usr/bin/env python3
+"""Selftest for scripts/plan-flow-check: runs it against a fixture research folder.
+
+Covers the scout merge, a matched and a mismatched data crossing, a file that is not done, a flow
+map with a bad edge end, split coverage of nodes, edges and ACs, the batch limit, the flow version
+check, --emit-head and --emit-cards-json. Exit 0 when every case passes. Stdlib only.
+"""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+CHECK = Path(__file__).resolve().parent.parent / "plan-flow-check"
+
+SCOUT = """# Scout: core
+Status: done
+
+## Summary
+Core owns the run lifecycle.
+
+## Domains touched
+| Domain | Folder | Why the work touches it | Size |
+|---|---|---|---|
+| core | services/core | the loop moves out | L |
+
+## Boundaries
+| ID | From | To | Data name | Crosses today | Location |
+|---|---|---|---|---|---|
+| B1 | core | runtime | run.claimed | no | new |
+
+## Research questions
+| ID | Question | Domain or boundary | Start at |
+|---|---|---|---|
+| Q1 | Which packages read the store? | core | services/core/internal/loop |
+
+## Questions for the user
+| ID | Question | Why the code cannot answer it | Blocks |
+|---|---|---|---|
+| U1 | Can work in flight fail? | no rule | Q1 |
+
+## Not touched
+- edge: no route changes
+"""
+
+DOMAIN_CORE = """# Domain: core
+Status: done
+
+## Summary
+Core gives runs to the worker.
+
+## Changes
+| ID | Change | Kind | Packages | Depends on |
+|---|---|---|---|---|
+| C1 | Add claim endpoint | new | services/core/internal/runtimebridge | none |
+
+## Data in
+| ID | Data name | Fields and types | From | Needed by |
+|---|---|---|---|---|
+| IN1 | run.step.saved | run_id uuid, step int | runtime | C1 |
+
+## Data out
+| ID | Data name | Fields and types | To | Produced by |
+|---|---|---|---|---|
+| OUT1 | run.claimed | run_id uuid, claim_token string | runtime | C1 |
+
+## Questions for the user
+| ID | Question | Options in the code | Blocks |
+|---|---|---|---|
+| none | | | |
+"""
+
+DOMAIN_RUNTIME = """# Domain: runtime
+Status: done
+
+## Summary
+The worker claims runs.
+
+## Changes
+| ID | Change | Kind | Packages | Depends on |
+|---|---|---|---|---|
+| C1 | Add the worker | new | services/runtime/internal/worker | core:C1 |
+
+## Data in
+| ID | Data name | Fields and types | From | Needed by |
+|---|---|---|---|---|
+| IN1 | run.claimed | run_id uuid, claim_token string, expires_at timestamp | core | C1 |
+
+## Data out
+| ID | Data name | Fields and types | To | Produced by |
+|---|---|---|---|---|
+| OUT1 | run.step.saved | run_id uuid, step int | core | C1 |
+| OUT2 | run.heartbeat | run_id uuid | core | C1 |
+"""
+
+FLOW = """# Flow map: worker
+Version: 1
+
+## Whole flow
+```mermaid
+flowchart LR
+  N1 -- E1 --> N2
+```
+
+## Nodes
+| ID | Component | Domain | State | Source |
+|---|---|---|---|---|
+| N1 | run lifecycle | core | changed | domain-core.md#Changes C1 |
+| N2 | worker | runtime | new | domain-runtime.md#Changes C1 |
+| N3 | database | database | existing | none |
+
+## Edges
+| ID | From | To | Data name | Fields and types | Source |
+|---|---|---|---|---|---|
+| E1 | N1 | N2 | run.claimed | run_id uuid | domain-core.md OUT1 |
+| E2 | N2 | N1 | run.step.saved | run_id uuid, step int | domain-runtime.md OUT1 |
+
+## Acceptance map
+| AC | Nodes and edges |
+|---|---|
+| AC1 | N2, E1 |
+| AC2 | E2 |
+"""
+
+SPLIT = """# Split: worker
+Flow map version: 1
+
+## Epics
+| Epic | Key | Goal | Depends on | Ships |
+|---|---|---|---|---|
+| E-A | AGW-1 | The worker runs | none | one pull request |
+
+## Tickets
+| ID | Epic | Slice | Layer | Title | Shape | Packages | Builds | Depends-on | AC refs | Sources | Batch |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| B1 | E-A | S1 | api | Add claim endpoint | handler | services/core/internal/runtimebridge | N1, E1 | none | AC1 | domain-core.md#Changes | 1 |
+| B2 | E-A | S2 | worker | Add the worker | worker | services/runtime/internal/worker | N2, E2 | B1 | AC1, AC2 | domain-runtime.md#Changes | 1 |
+"""
+
+FAILS = []
+
+
+def run(root: Path, *args: str) -> tuple[int, str]:
+    proc = subprocess.run([sys.executable, str(CHECK), "plan", "--root", str(root), *args],
+                          capture_output=True, text=True)
+    return proc.returncode, proc.stdout + proc.stderr
+
+
+def case(name: str, ok: bool, detail: str = "") -> None:
+    print(("ok   " if ok else "FAIL ") + name)
+    if not ok:
+        FAILS.append(name)
+        if detail:
+            print(detail)
+
+
+def write(folder: Path, files: dict[str, str]) -> None:
+    for name, text in files.items():
+        (folder / name).write_text(text, encoding="utf-8")
+
+
+def main() -> int:
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        folder = root / "docs" / "plans" / ".research" / "plan"
+        code, out = run(root)
+        case("a missing research folder exits 2", code == 2, out)
+        folder.mkdir(parents=True)
+
+        write(folder, {"scout-core.md": SCOUT})
+        code, out = run(root, "--stage", "scout")
+        case("scout stage merges domains, boundaries and questions",
+             code == 0 and "- core: L" in out and "core to runtime: run.claimed" in out
+             and "scout-core.md Q1" in out and "scout-core.md U1" in out, out)
+
+        write(folder, {"scout-core.md": SCOUT.replace("Status: done", "Status: in-progress")})
+        code, out = run(root, "--stage", "scout")
+        case("a scout file that is not done is an error", code == 1 and "Status is `in-progress`" in out, out)
+        write(folder, {"scout-core.md": SCOUT})
+
+        write(folder, {"domain-core.md": DOMAIN_CORE, "domain-runtime.md": DOMAIN_RUNTIME})
+        code, out = run(root, "--stage", "research")
+        case("research stage reports a match as OK", "OK runtime to core: run.step.saved" in out, out)
+        case("research stage reports differing fields as a conflict, not an error",
+             code == 0 and "CONFLICT core to runtime: run.claimed: fields differ" in out
+             and "expires_at timestamp" in out, out)
+        case("research stage reports data with no receiver",
+             "run.heartbeat: domain-runtime.md OUT2 sends it" in out, out)
+
+        write(folder, {"domain-core-store.md": DOMAIN_CORE.replace("OUT1 | run.claimed", "OUT1 | run.leased")
+                       .replace("IN1 | run.step.saved", "IN1 | run.lease.renewed")})
+        code, out = run(root, "--stage", "research")
+        case("two files of one domain both count for that domain",
+             "core to runtime: run.leased: domain-core-store.md OUT1 sends it" in out
+             and "OK runtime to core: run.step.saved" in out, out)
+        (folder / "domain-core-store.md").unlink()
+
+        write(folder, {"domain-core.runs.md": DOMAIN_CORE.replace("# Domain: core", "# Domain: core/runs")
+                       .replace("OUT1 | run.claimed", "OUT1 | run.leased").replace("| runtime | C1 |\n\n## Questions", "| runtime/worker | C1 |\n\n## Questions")
+                       .replace("IN1 | run.step.saved", "IN1 | run.lease.renewed"),
+                       "domain-runtime.worker.md": DOMAIN_RUNTIME.replace("# Domain: runtime", "# Domain: runtime/worker")
+                       .replace("IN1 | run.claimed | run_id uuid, claim_token string, expires_at timestamp | core",
+                                "IN1 | run.leased | run_id uuid, claim_token string | core")
+                       .replace("OUT1 | run.step.saved", "OUT1 | run.step.kept").replace("OUT2 | run.heartbeat", "OUT2 | run.beat")})
+        code, out = run(root, "--stage", "research")
+        case("a subdomain file matches a file that names only the domain",
+             "OK core/runs to runtime/worker: run.leased" in out, out)
+        (folder / "domain-core.runs.md").unlink()
+        (folder / "domain-runtime.worker.md").unlink()
+
+        deeper = ("\n## Go deeper\n| ID | Part | Why | Start at |\n|---|---|---|---|\n"
+                  "| D1 | core/runs/claim | the claim query has four callers | services/core/internal/runs/claim.go |\n")
+        write(folder, {"domain-core.md": DOMAIN_CORE + deeper})
+        code, out = run(root, "--stage", "research")
+        case("a Go deeper row with no file is open", "Go deeper (1 open of 1)" in out and "- OPEN core/runs/claim" in out, out)
+        write(folder, {"domain-core.runs.claim.md": DOMAIN_CORE.replace("# Domain: core", "# Domain: core/runs/claim")
+                       .replace("OUT1 | run.claimed", "OUT1 | run.claim.row").replace("| runtime | C1 |\n\n## Questions", "| core | C1 |\n\n## Questions")
+                       .replace("IN1 | run.step.saved | run_id uuid, step int | runtime", "IN1 | run.claim.ask | run_id uuid | core")})
+        code, out = run(root, "--stage", "research")
+        case("a Go deeper row with a file is closed", "Go deeper (0 open of 1)" in out, out)
+        (folder / "domain-core.runs.claim.md").unlink()
+        write(folder, {"domain-core.md": DOMAIN_CORE})
+
+        write(folder, {"flow.md": FLOW})
+        (root / "brief.md").write_text("AC1 one\nAC2 two\nAC3 three\n", encoding="utf-8")
+        code, out = run(root, "--stage", "flow")
+        case("a good flow map passes", code == 0, out)
+        code, out = run(root, "--stage", "flow", "--doc", "brief.md")
+        case("an AC of the document that is not mapped is an error",
+             code == 1 and "AC3 of brief.md is not in the acceptance map" in out, out)
+        write(folder, {"flow.md": FLOW.replace("| E2 | N2 | N1 |", "| E2 | N2 | N9 |")})
+        code, out = run(root, "--stage", "flow")
+        case("an edge that ends at no node is an error", code == 1 and "edge E2 names `N9`" in out, out)
+        write(folder, {"flow.md": FLOW})
+
+        write(folder, {"split.md": SPLIT})
+        code, out = run(root, "--stage", "split")
+        case("a split that covers the flow map passes", code == 0, out)
+        write(folder, {"split.md": SPLIT.replace("| N2, E2 |", "| N2 |")})
+        code, out = run(root, "--stage", "split")
+        case("an edge with no ticket is an error", code == 1 and "no ticket builds edge E2" in out, out)
+        write(folder, {"split.md": SPLIT.replace("| AC1, AC2 |", "| AC1 |")})
+        code, out = run(root, "--stage", "split")
+        case("an AC with no ticket is an error", code == 1 and "no ticket cites AC2" in out, out)
+        write(folder, {"split.md": SPLIT.replace("Flow map version: 1", "Flow map version: 2")})
+        code, out = run(root, "--stage", "split")
+        case("a split for another flow version is an error", code == 1 and "flow.md is version 1" in out, out)
+        extra = "".join(f"| B{i} | E-A | S2 | api | T{i} | handler | services/core/x{i} | N1 | none | AC1 | domain-core.md | 1 |\n"
+                        for i in range(3, 7))
+        write(folder, {"split.md": SPLIT + extra})
+        code, out = run(root, "--stage", "split")
+        case("a batch of more than 4 tickets is an error", code == 1 and "batch 1 has 6 tickets" in out, out)
+        write(folder, {"split.md": SPLIT})
+
+        code, out = run(root, "--emit-head", "E-A")
+        case("--emit-head prints the skeleton and the slices",
+             code == 0 and "| Ticket | Epic | Layer | Depends-on | AC refs | Status |" in out
+             and "| B1 | AGW-1 | api | — | AC1 | Todo |" in out and "| B2 | AGW-1 | worker | B1 | AC1,AC2 | Todo |" in out
+             and "| S1 | <goal> | B1 |" in out and "| S2 | <goal> | B2 |" in out, out)
+        code, out = run(root, "--emit-head", "E-Z")
+        case("--emit-head for an unknown epic exits 2", code == 2, out)
+
+        code, out = run(root, "--file", "scout-core.md")
+        case("--file passes a scout file with every heading", code == 0, out)
+        code, out = run(root, "--file", "domain-core.md")
+        case("--file reports a missing heading of a domain file",
+             code == 1 and "no `## Storage` section" in out and "no `## Go deeper` section" in out, out)
+
+        code, out = run(root, "--emit-cards-json", "E-A")
+        cards = json.loads(out) if code == 0 else []
+        case("--emit-cards-json prints id, packages and depends_on",
+             [c["id"] for c in cards] == ["B1", "B2"] and cards[1]["depends_on"] == ["B1"]
+             and cards[0]["packages"] == ["services/core/internal/runtimebridge"], out)
+
+        code, out = run(root)
+        case("with no --stage every stage runs", code == 0 and "## Domains touched" in out and "## Split:" in out, out)
+
+    print(f"\n{'FAILED' if FAILS else 'passed'}: plan-flow-check-selftest")
+    return 1 if FAILS else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

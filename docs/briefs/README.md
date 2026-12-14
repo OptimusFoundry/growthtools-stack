@@ -17,7 +17,7 @@ change brief (docs/briefs/<slug>.md)
         → scripts/tickets create epic "<title>" --doc-path docs/briefs/<slug>.md  (prints the key)
         → plan-writer  →  docs/plans/<slug>.md
         → route by blast radius (CLAUDE.md Step 2)
-        → backend-supervisor / frontend-supervisor / feature-manager
+        → backend-supervisor / frontend-supervisor / the `feature-flow` skill
 ```
 
 Blast radius, not line count, picks the route. Work spanning two deployables is **M at minimum**,
@@ -32,7 +32,7 @@ silent failures live.
 **Epic:** <KEY>
 Date: YYYY-MM-DD
 Type: refactor | infra | migration | bugfix | re-architecture
-Services: base-server | webapp | render-service | …
+Services: services/core | database | webapp | capture-worker
 
 ## Problem
 What is wrong or missing today, and what it costs. One paragraph.

@@ -1,0 +1,168 @@
+#!/usr/bin/env python3
+"""Harness content must name only catalogue tools, sandbox path roots and no retired term.
+
+    scripts/harness/prompt-names-check [--content DIR] [--catalogue FILE]
+
+Reads every `*.md` under the content dir and the catalogue of offered tool names and path roots.
+A backticked span is checked against three rules in order and stops at the first that matches:
+a retired `reply`, a canonical dotted name whose offered form is a tool, and a token in a catalogue
+group that is not a tool. Absolute paths are checked outside fenced code, and "worktree path" on
+every line.
+
+Coverage limit: the tool rules check only lowercase spans that hold `_` or `.`. CamelCase names and
+names outside every catalogue group are not checked, because skills also reach coding CLIs, whose
+tool names differ.
+
+Exit 0 clean, 1 on findings, 2 on a usage error, an unreadable or incomplete catalogue, or a
+content dir with no `*.md` file. With no --content or --catalogue given, a default path that is
+not in this checkout (the bare harness repo has no services/) prints a `skipped:` line and exits 0.
+Stdlib only.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent.parent
+DEFAULT_CONTENT = ROOT / "services" / "core" / "internal" / "harness" / "content"
+DEFAULT_CATALOGUE = ROOT / "services" / "core" / "internal" / "toolsversion" / "testdata" / "catalogue.json"
+NAME = "prompt-names-check"
+
+SPAN = re.compile(r"`([^`\n]+)`")
+CANDIDATE = re.compile(r"^[a-z][a-z0-9]*[._][a-z0-9_]+$")
+# The `<` exclusion keeps a closing tag such as `</b>` out.
+ABS_PATH = re.compile(r"(?<![\w.:/~<])/([a-z][a-z0-9_-]*)")
+WORKTREE_PATH = re.compile(r"worktree path", re.IGNORECASE)
+FENCE = re.compile(r"^[ \t]*(`{3,}|~{3,})")
+FILE_SUFFIXES = (".md", ".yaml", ".yml", ".json", ".go")
+REQUIRED_TOOLS = ("tool_search", "Bash")
+
+# Input names and refusal codes the content names on purpose.
+NOT_TOOLS = {"draft_id", "memory_limit", "run_id"}
+
+
+class CatalogueError(Exception):
+    pass
+
+
+def load_catalogue(path: Path) -> tuple:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise CatalogueError("cannot read catalogue %s: %s" % (path, exc))
+    if not isinstance(data, dict):
+        raise CatalogueError("cannot read catalogue %s: not a JSON object" % path)
+    for key in ("tools", "paths"):
+        value = data.get(key)
+        if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+            raise CatalogueError("cannot read catalogue %s: `%s` is not a list of strings" % (path, key))
+    tools, paths = set(data["tools"]), set(data["paths"])
+    missing = ["`%s` is empty" % key for key in ("tools", "paths") if not data[key]]
+    if tools:
+        missing += ["`tools` lacks %s" % name for name in REQUIRED_TOOLS if name not in tools]
+    if missing:
+        raise CatalogueError("catalogue %s is incomplete: %s" % (path, "; ".join(missing)))
+    return tools, paths
+
+
+def is_file_like(span: str) -> bool:
+    return "/" in span or span.endswith(FILE_SUFFIXES)
+
+
+def span_finding(span: str, tools: set, groups: set):
+    if span == "reply":
+        return "`reply` is not a tool; the reply is the last message's text"
+    if not CANDIDATE.match(span) or is_file_like(span):
+        return None
+    offered = span.replace(".", "_")
+    if "." in span and offered in tools:
+        return "name `%s`, the offered name, not `%s`" % (offered, span)
+    first = re.split(r"[._]", span, maxsplit=1)[0]
+    if first in groups and offered not in tools and span not in NOT_TOOLS:
+        return "`%s` is not a tool in the catalogue" % span
+    return None
+
+
+def scan(text: str, tools: set, paths: set, groups: set) -> list:
+    """[(line number, message)] for one file."""
+    out, fence = [], ""
+    for lineno, line in enumerate(text.splitlines(), 1):
+        if WORKTREE_PATH.search(line):
+            out.append((lineno, 'say "a /workspace path", not "worktree path"'))
+        f = FENCE.match(line)
+        if f:
+            # A fence closes only on the same character, at least as long as the one that opened it.
+            if not fence:
+                fence = f.group(1)
+            elif f.group(1)[0] == fence[0] and len(f.group(1)) >= len(fence):
+                fence = ""
+            continue
+        fenced = bool(fence)
+        for span in SPAN.findall(line):
+            message = span_finding(span.strip(), tools, groups)
+            if message:
+                out.append((lineno, message))
+        if fenced:
+            continue
+        for match in ABS_PATH.finditer(line):
+            root = "/" + match.group(1)
+            if root not in paths:
+                out.append((lineno, "`%s` is not a sandbox path root" % root))
+    return out
+
+
+def display(path: Path) -> str:
+    try:
+        return str(path.resolve().relative_to(ROOT))
+    except ValueError:
+        return str(path)
+
+
+def main(argv: list) -> int:
+    parser = argparse.ArgumentParser(prog=NAME, description="Check the names harness content uses.")
+    parser.add_argument("--content", type=Path)
+    parser.add_argument("--catalogue", type=Path)
+    args = parser.parse_args(argv)
+    for name, default in (("content", DEFAULT_CONTENT), ("catalogue", DEFAULT_CATALOGUE)):
+        if getattr(args, name) is None:
+            if not default.exists():
+                print("%s: skipped: %s not present" % (NAME, display(default)))
+                return 0
+            setattr(args, name, default)
+
+    try:
+        tools, paths = load_catalogue(args.catalogue)
+    except CatalogueError as exc:
+        print("%s: %s" % (NAME, exc), file=sys.stderr)
+        return 2
+    groups = {name.split("_", 1)[0] for name in tools if "_" in name}
+
+    files = sorted(p for p in args.content.rglob("*.md") if p.is_file()) if args.content.is_dir() else []
+    if not files:
+        print("%s: no *.md files under %s" % (NAME, args.content), file=sys.stderr)
+        return 2
+
+    findings = []
+    for path in files:
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            print("%s: cannot read %s: %s" % (NAME, path, exc), file=sys.stderr)
+            return 2
+        shown = display(path)
+        findings += ["%s:%d: %s" % (shown, lineno, message) for lineno, message in scan(text, tools, paths, groups)]
+
+    if findings:
+        print("\n".join(findings))
+        print("%d finding(s)" % len(findings))
+        return 1
+    print("%s: ok (%d files)" % (NAME, len(files)))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -1,0 +1,493 @@
+#!/usr/bin/env python3
+"""Machine-check the backend rules that a regex can decide (.claude/skills/backend-*-rules).
+
+    scripts/pattern-lint [--changed [--base REF]] [PATH ...]  # a .go file or a directory; default each service's internal/
+    scripts/pattern-lint --list         # every check with its severity
+
+Output, one line per finding:  <RULE-ID> <file>:<line> <message>
+A warning starts with `warn `. Exit 1 if any error, else 0. Counts go to stderr.
+
+--changed makes the rules that --list marks "error with --changed" (S-2, E-3, TS-2,
+TS-11) errors in files changed on this branch. Other files keep them as warnings. A
+changed file is one committed since `git merge-base HEAD <base>`, or one modified or
+untracked in the working tree. The base is --base REF, else origin/main. If origin/main
+does not exist, only working-tree changes count. If git fails, no file counts as changed
+and one note goes to stderr. scripts/lib/affected.py decides the changed set.
+
+Errors are breaks the tokenizer can prove. Warnings are heuristics a reviewer
+decides: a missing soft-delete filter on a table the migrations say has
+deleted_at, a test without t.Parallel(), an update that checks neither
+RETURNING nor RowsAffected.
+
+To waive one finding, put `// pattern-lint:ignore <RULE-ID> <reason>` on the same
+line or the line above. Every service's tests/ directory is skipped, for the services that
+.harness/config.json declares (scripts/lib/services.py); scripts/ci/integration-test-lint
+owns them (TS-4, TS-10 there). If that declaration and the services/*/go.mod directories
+disagree, pattern-lint stops with exit 2 and names the fix. Go is read with a small tokenizer, not go/ast, so
+this needs only Python 3.9 and finishes in seconds.
+"""
+
+from __future__ import annotations
+
+import bisect
+import os
+import re
+import sys
+from typing import NamedTuple
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "scripts", "lib"))
+import affected  # noqa: E402
+import gitutil  # noqa: E402
+import services  # noqa: E402
+
+def in_service_tests(path: str) -> bool:
+    """path is a service's tests/ directory or below it; integration-test-lint owns those."""
+    path = os.path.abspath(path)
+    return path.startswith(ROOT + os.sep) and services.in_tests(ROOT, os.path.relpath(path, ROOT))
+
+# (rule, severity, what it catches)
+CHECKS = [
+    ("S-1", "error", "SELECT * / RETURNING * in SQL"),
+    ("S-1", "warn", "SQL literal inside a function body instead of a package-level const"),
+    ("S-2", "warn", "query on a soft-delete table without deleted_at IS NULL, or without account_id"),
+    ("S-3", "error", "var xs []T passed to Select as the list result"),
+    ("S-4", "warn", "Delete method that never checks RowsAffected"),
+    ("S-5", "warn", "Update method with neither RETURNING/ErrNoRows nor RowsAffected"),
+    ("S-6", "error", "value receiver on a Store method"),
+    ("S-6", "warn", "SQL built with fmt.Sprintf or string concatenation"),
+    ("A-1", "error", "processor imports gin"),
+    ("A-1", "warn", "handler imports the store package"),
+    ("A-4", "error", "Go file name is not snake_case"),
+    ("E-2", "warn", "package-level error var not named Err.../err..."),
+    ("E-3", "warn", "raw c.JSON with an error status in a handler"),
+    ("A-9", "warn", "processor/handler interface without a go:generate mockgen directive"),
+    ("TS-2", "warn", "top-level Test function without t.Parallel()"),
+    ("TS-4", "error", "placeholder sub-test name such as case1"),
+    ("TS-5", "error", "store test uses SetupTestStore but never checks testing.Short()"),
+    ("TS-10", "warn", "fixture bound to a one-letter name"),
+    ("TS-11", "warn", "Test function with a bare assert.Error/require.Error and no ErrorIs/ErrorAs/ErrorContains/EqualError"),
+]
+
+# Warnings that --changed reports as errors in files changed on the branch.
+PROMOTED = {"S-2", "E-3", "TS-2", "TS-11"}
+
+# Violations that predate this lint. Listed by (file, function) so a new one in the same file still fails.
+LEGACY_S3: set[tuple[str, str]] = {
+    ("account.go", "GetAccountsByOwnerUserID"),
+    ("account.go", "GetTeamMembersByAccountID"),
+    ("api_key.go", "GetAPIKeysByAccount"),
+    ("api_key.go", "GetAuditLogsByAccount"),
+    ("api_key.go", "GetAuditLogsByResource"),
+    ("price.go", "ListPrices"),
+    ("tier.go", "GetPlanFeaturesWithLimitsByPriceID"),
+    ("webhook.go", "GetWebhooksByAccount"),
+    ("webhook.go", "GetWebhooksByCampaign"),
+    ("webhook.go", "GetWebhookDeliveriesByWebhook"),
+}
+
+SQL_START = re.compile(r"^\s*(SELECT|INSERT|UPDATE|DELETE|WITH)\b", re.I)
+SKIP_DIRS = {"vendor", "node_modules", ".git", "testdata", "storetest"}
+
+
+class Finding(NamedTuple):
+    rule: str
+    path: str
+    line: int
+    msg: str
+    warn: bool
+
+
+class Source:
+    """A Go file split into a code view (comments and string bodies blanked) and its string literals."""
+
+    def __init__(self, path: str, text: str):
+        self.path = path
+        self.text = text
+        self.lines = text.split("\n")
+        self.strings: list[tuple[int, str]] = []  # (1-based start line, content)
+        self.code = self._tokenize(text)
+        self.newlines = [i for i, c in enumerate(self.code) if c == "\n"]
+        self.spans = self._func_spans()
+        self.span_lines = [(self.line_of(s), self.line_of(e)) for s, e, _ in self.spans]
+
+    def _tokenize(self, t: str) -> str:
+        out, i, n, line = [], 0, len(t), 1
+
+        def blank(s: str) -> str:
+            return "".join(c if c == "\n" else " " for c in s)
+
+        while i < n:
+            c = t[i]
+            if t.startswith("//", i):
+                j = t.find("\n", i)
+                j = n if j < 0 else j
+                out.append(blank(t[i:j]))
+                i = j
+            elif t.startswith("/*", i):
+                j = t.find("*/", i + 2)
+                j = n if j < 0 else j + 2
+                out.append(blank(t[i:j]))
+                line += t.count("\n", i, j)
+                i = j
+            elif c == "`":
+                j = t.find("`", i + 1)
+                j = n - 1 if j < 0 else j
+                self.strings.append((line, t[i + 1:j]))
+                out.append("`" + blank(t[i + 1:j]) + "`")
+                line += t.count("\n", i, j + 1)
+                i = j + 1
+            elif c == '"':
+                j = i + 1
+                while j < n and t[j] != '"' and t[j] != "\n":
+                    j += 2 if t[j] == "\\" else 1
+                self.strings.append((line, t[i + 1:j]))
+                out.append('"' + " " * (j - i - 1) + '"')
+                i = j + 1
+            elif c == "'":
+                j = i + 1
+                while j < n and t[j] != "'" and t[j] != "\n":
+                    j += 2 if t[j] == "\\" else 1
+                out.append("'" + " " * (j - i - 1) + "'")
+                i = j + 1
+            else:
+                if c == "\n":
+                    line += 1
+                out.append(c)
+                i += 1
+        return "".join(out)
+
+    def line_of(self, offset: int) -> int:
+        return bisect.bisect_left(self.newlines, offset) + 1
+
+    def _func_spans(self) -> list[tuple[int, int, str]]:
+        """(start offset of `func`, end offset of body, header text) for each top-level func."""
+        spans = []
+        code = self.code
+        for m in re.finditer(r"^func\b", code, re.M):
+            i, depth = m.end(), 0
+            body = -1
+            while i < len(code):
+                c = code[i]
+                if c == "(":
+                    depth += 1
+                elif c == ")":
+                    depth -= 1
+                elif c == "{" and depth == 0:
+                    word = re.search(r"(\w+)\s*$", code[max(0, i - 12):i])
+                    if word and word.group(1) in ("interface", "struct"):
+                        i = self._match(i)
+                        if i < 0:
+                            break
+                    else:
+                        body = i
+                        break
+                elif c == "\n" and depth == 0 and code[i - 1:i] != "," and not code[m.start():i].rstrip().endswith(("(", ",")) and code[i + 1:i + 2] in ("\n", ""):
+                    break
+                i += 1
+            if body < 0:
+                continue
+            end = self._match(body)
+            if end < 0:
+                continue
+            spans.append((m.start(), end, code[m.start():body]))
+        return spans
+
+    def _match(self, open_at: int) -> int:
+        depth = 0
+        for i in range(open_at, len(self.code)):
+            c = self.code[i]
+            if c == "{":
+                depth += 1
+            elif c == "}":
+                depth -= 1
+                if depth == 0:
+                    return i
+        return -1
+
+    def in_func(self, line: int) -> bool:
+        return any(s <= line <= e for s, e in self.span_lines)
+
+    def ignored(self, rule: str, line: int) -> bool:
+        for ln in (line, line - 1):
+            if 1 <= ln <= len(self.lines) and re.search(r"pattern-lint:ignore\s+" + re.escape(rule) + r"\b", self.lines[ln - 1]):
+                return True
+        return False
+
+
+_soft_cache: dict[str, set[str]] = {}
+
+
+def soft_delete_tables(migrations: str) -> set[str]:
+    """Tables the migrations give a deleted_at column; immutable tables are waived by S-7."""
+    if migrations in _soft_cache:
+        return _soft_cache[migrations]
+    tables: set[str] = set()
+    if os.path.isdir(migrations):
+        for name in sorted(os.listdir(migrations)):
+            if not name.endswith(".sql"):
+                continue
+            with open(os.path.join(migrations, name), encoding="utf-8", errors="replace") as f:
+                sql = re.sub(r"--[^\n]*", "", f.read())
+            for m in re.finditer(r"CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:public\.)?(\w+)\s*\((.*?)\n\)\s*;", sql, re.I | re.S):
+                if re.search(r"\bdeleted_at\b", m.group(2), re.I):
+                    tables.add(m.group(1).lower())
+            for m in re.finditer(r"ALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:public\.)?(\w+)\s+(.*?);", sql, re.I | re.S):
+                if re.search(r"ADD\s+COLUMN\s+(?:IF\s+NOT\s+EXISTS\s+)?deleted_at\b", m.group(2), re.I):
+                    tables.add(m.group(1).lower())
+    _soft_cache[migrations] = tables
+    return tables
+
+
+def migrations_for(path: str) -> str:
+    """The repo root's database/migrations: the nearest one above the file, else ROOT's."""
+    d = os.path.dirname(os.path.abspath(path))
+    while d != os.path.dirname(d):
+        candidate = os.path.join(d, "database", "migrations")
+        if os.path.isdir(candidate):
+            return candidate
+        d = os.path.dirname(d)
+    return os.path.join(ROOT, "database", "migrations")
+
+
+def primary_table(sql: str) -> str | None:
+    flat = re.sub(r"\s+", " ", sql).strip()
+    m = re.match(r"UPDATE (?:ONLY )?(\w+)", flat, re.I) or re.match(r"DELETE FROM (?:ONLY )?(\w+)", flat, re.I)
+    if m:
+        return m.group(1).lower()
+    if re.match(r"SELECT\b", flat, re.I):
+        f = re.search(r"\bFROM\s+(\w+)", flat, re.I)
+        if f and "(" not in flat[:f.start()]:
+            return f.group(1).lower()
+    return None
+
+
+def kind_of(path: str) -> set[str]:
+    p = path.replace(os.sep, "/")
+    kinds = set()
+    if "/internal/infra/store/" in p or p.endswith("/internal/infra/store"):
+        kinds.add("store")
+    if "/handler/" in p:
+        kinds.add("handler")
+    if "/processor/" in p:
+        kinds.add("processor")
+    return kinds
+
+
+def lint_file(path: str, display: str) -> list[Finding]:
+    with open(path, encoding="utf-8", errors="replace") as f:
+        text = f.read()
+    if re.search(r"^// Code generated .* DO NOT EDIT", text, re.M):
+        return []
+    src = Source(path, text)
+    kinds = kind_of(path)
+    is_test = path.endswith("_test.go")
+    found: list[Finding] = []
+
+    def add(rule: str, line: int, msg: str, warn: bool = False) -> None:
+        if not src.ignored(rule, line):
+            found.append(Finding(rule, display, line, msg, warn))
+
+    base = os.path.basename(path)
+    if not re.fullmatch(r"[a-z0-9_]+\.go", base) and not base.endswith((".gen.go", ".pb.go")):
+        add("A-4", 1, f"file name {base} is not snake_case; rename it to lowercase words joined by underscores")
+
+    if "processor" in kinds and not is_test and re.search(r'"github\.com/gin-gonic/gin"', text):
+        add("A-1", text[:text.index("gin-gonic/gin")].count("\n") + 1,
+            "processor imports gin; HTTP types belong in the handler, so pass plain values to the processor")
+    if "handler" in kinds and not is_test:
+        m = re.search(r'"[^"\n]*/internal/infra/store"', text)
+        if m:
+            add("A-1", text[:m.start()].count("\n") + 1,
+                "handler imports the store package; call a processor interface instead", True)
+
+    if "store" in kinds and not is_test:
+        lint_store(src, add)
+    if is_test:
+        lint_tests(src, add, "store" in kinds)
+    if not is_test:
+        lint_general(src, add, kinds)
+    return found
+
+
+def lint_store(src: Source, add) -> None:
+    code = src.code
+    for m in re.finditer(r"^func\s*\(\s*(?:\w+\s+)?Store\s*\)\s*(\w+)", code, re.M):
+        add("S-6", src.line_of(m.start()),
+            f"method {m.group(1)} has a value receiver; use (s *Store) so every method shares one receiver type")
+
+    soft = soft_delete_tables(migrations_for(src.path))
+    for line, content in src.strings:
+        if not SQL_START.match(content):
+            continue
+        for m in re.finditer(r"\bSELECT\s+(?:DISTINCT\s+)?(?:\w+\.)?\*|\bRETURNING\s+(?:\w+\.)?\*", content, re.I):
+            add("S-1", line + content.count("\n", 0, m.start()), "SQL uses `*`; list the columns explicitly")
+        if src.in_func(line):
+            add("S-1", line, "SQL literal inside a function body; hoist it to a package-level const", True)
+        verb = SQL_START.match(content).group(1).upper()
+        table = primary_table(content)
+        if verb in ("SELECT", "UPDATE", "DELETE") and table in soft:
+            if not re.search(r"\bdeleted_at\s+IS\s+NULL\b", content, re.I):
+                add("S-2", line, f"query on {table} has no `deleted_at IS NULL`", True)
+            if not re.search(r"\baccount_id\b", content, re.I):
+                add("S-2", line, f"query on {table} has no account_id filter; confirm the id is globally scoped", True)
+
+    for m in re.finditer(r'fmt\.Sprintf\(\s*"', src.code):
+        at = src.line_of(m.start())
+        lit = next((c for ln, c in src.strings if ln == at), "")
+        if SQL_START.match(lit):
+            add("S-6", at, "SQL built with fmt.Sprintf; use $n parameters for values", True)
+
+    for start, end, header in src.spans:
+        body = src.code[start:end]
+        first = src.line_of(start)
+        fn = re.search(r"(\w+)\s*\(", header.split(")", 1)[1] if header.startswith("func (") else header[4:])
+        fname = fn.group(1) if fn else ""
+        for v in re.finditer(r"^\s*var\s+(\w+)\s+\[\]", body, re.M):
+            name = re.escape(v.group(1))
+            use = re.search(r"\.Select(?:Context)?\([^;\n]*&" + name + r"\b", body)
+            if use and re.search(r"\breturn\s+" + name + r"\s*,\s*nil\b", body):
+                legacy = (os.path.basename(src.path), fname) in LEGACY_S3
+                add("S-3", first + body.count("\n", 0, v.start()) + 1,
+                    f"{fname}: `var {v.group(1)} []T` passed to Select and returned; use {v.group(1)} := make([]T, 0) so empty results encode as []"
+                    + (" (known legacy, fix when you touch it)" if legacy else ""), legacy)
+        meth = re.match(r"func\s*\(\s*\w+\s+\*?Store\s*\)\s*(\w+)", header)
+        if not meth:
+            continue
+        name = meth.group(1)
+        if name.startswith("Delete") and "RowsAffected" not in body and "RETURNING" not in body.upper():
+            add("S-4", first, f"{name} never checks RowsAffected; return ErrNotFound when 0 rows changed", True)
+        if name.startswith("Update") and "RowsAffected" not in body and "ErrNoRows" not in body:
+            add("S-5", first, f"{name} uses neither RETURNING with sql.ErrNoRows nor RowsAffected; map a missing row to ErrNotFound", True)
+
+
+def lint_tests(src: Source, add, is_store: bool) -> None:
+    code = src.code
+    for m in re.finditer(r'(?:\bt\.Run\(|^\s*name:\s*)"((?:case|test|scenario)[ _-]?\d+)"', src.text, re.I | re.M):
+        add("TS-4", src.text.count("\n", 0, m.start()) + 1 + (1 if src.text[m.start()] == "\n" else 0),
+            f'sub-test name "{m.group(1)}" says nothing; describe the scenario')
+    for m in re.finditer(r"^\s*(?:f|w|e|g|h)\s*:?=\s*new\w*Fixture\(", code, re.M):
+        add("TS-10", src.line_of(m.start()) + (1 if code[m.start()] == "\n" else 0),
+            "fixture bound to a one-letter name; name it for what it is, ending in Fixture", True)
+    if is_store and "SetupTestStore(" in code and "testing.Short()" not in code and "func SetupTestStore" not in code:
+        add("TS-5", 1, "file calls SetupTestStore but never checks testing.Short(); skip with t.Skip in short mode")
+    has_main = "TestMain(" in code
+    for start, end, header in src.spans:
+        m = re.match(r"func\s+(Test\w+)\s*\(\s*\w+\s+\*testing\.T\s*\)", header)
+        if not m:
+            continue
+        body = code[start:end]
+        bare = re.search(r"\b(?:assert|require)\.Error\(", body)
+        if bare and not re.search(r"\b(?:ErrorIs|ErrorAs|ErrorContains|EqualError)\(", body):
+            add("TS-11", src.line_of(start + bare.start()),
+                f"{m.group(1)} asserts only that an error happened; use require.ErrorIs with the exact ErrXxx", True)
+        if has_main or not re.match(r"func\s+Test\w+\s*\(\s*t\s+\*testing\.T\s*\)", header):
+            continue
+        if "t.Parallel()" not in body and "t.Setenv(" not in body and "os.Setenv(" not in body:
+            add("TS-2", src.line_of(start), f"{m.group(1)} has no t.Parallel()", True)
+
+
+def lint_general(src: Source, add, kinds: set[str]) -> None:
+    code = src.code
+    for m in re.finditer(r"^(?:var\s+)?(\w+)\s*=\s*errors\.New\(", code, re.M):
+        if not re.match(r"[Ee]rr", m.group(1)):
+            add("E-2", src.line_of(m.start()), f"error var {m.group(1)} should be named ErrXxx", True)
+    for blk in re.finditer(r"^var\s*\((.*?)^\)", code, re.M | re.S):
+        for m in re.finditer(r"^\s+(\w+)\s*=\s*errors\.New\(", blk.group(1), re.M):
+            if not re.match(r"[Ee]rr", m.group(1)):
+                add("E-2", src.line_of(blk.start(1) + m.start()) + (1 if blk.group(1)[m.start()] == "\n" else 0),
+                    f"error var {m.group(1)} should be named ErrXxx", True)
+    if "handler" in kinds:
+        for m in re.finditer(r"\bc\.JSON\(\s*(?:http\.Status(?:BadRequest|Unauthorized|Forbidden|NotFound|Conflict|InternalServerError|ServiceUnavailable|UnprocessableEntity|TooManyRequests)|[45]\d\d)\b", code):
+            add("E-3", src.line_of(m.start()), "raw c.JSON with an error status; map the error with apierrors in handleError", True)
+    if kinds & {"handler", "processor"} and not re.search(r"go:generate\s+.*mockgen", src.text):
+        m = re.search(r"^type\s+(\w+)\s+interface\s*\{", code, re.M)
+        if m:
+            add("A-9", src.line_of(m.start()), f"interface {m.group(1)} has no go:generate mockgen directive in this file", True)
+
+
+def collect(paths: list[str]) -> list[str]:
+    files: list[str] = []
+    for p in paths:
+        p = os.path.abspath(p)
+        if os.path.isfile(p):
+            if p.endswith(".go"):
+                files.append(p)
+            continue
+        for d, dirs, names in os.walk(p):
+            dirs[:] = sorted(x for x in dirs if x not in SKIP_DIRS)
+            if in_service_tests(d):
+                dirs[:] = []
+                continue
+            files += [os.path.join(d, n) for n in sorted(names) if n.endswith(".go")]
+    return files
+
+
+def changed_files(base: str | None) -> set[str]:
+    """Real paths of the files changed on this branch; empty, with a note, when git cannot answer."""
+    top = gitutil.git_lines(ROOT, "rev-parse", "--show-toplevel")
+    files = affected.changed(ROOT, base)[1] if top else None
+    if files is None:
+        print(f"pattern-lint: note: git could not list the files changed since {base or 'origin/main'}; "
+              "--changed keeps every finding at its usual severity", file=sys.stderr)
+        return set()
+    return {os.path.realpath(os.path.join(top[0], f)) for f in files}
+
+
+def main(argv: list[str]) -> int:
+    if "--list" in argv:
+        for rule, sev, what in CHECKS:
+            label = "warn (error with --changed)" if sev == "warn" and rule in PROMOTED else sev
+            print(f"{label:27} {rule:5} {what}")
+        return 0
+    if any(a in ("-h", "--help") for a in argv):
+        print(__doc__)
+        return 0
+    argv = list(argv)
+    use_changed, base = "--changed" in argv, None
+    argv = [a for a in argv if a != "--changed"]
+    if "--base" in argv:
+        i = argv.index("--base")
+        if i + 1 >= len(argv):
+            print("pattern-lint: --base needs a git ref", file=sys.stderr)
+            return 2
+        base = argv[i + 1]
+        del argv[i:i + 2]
+    changed: set[str] = changed_files(base) if use_changed else set()
+    try:
+        declared = services.services(ROOT)
+    except services.LayoutError as err:
+        print("pattern-lint: the Go services in .harness/config.json do not match services/*/go.mod:", file=sys.stderr)
+        print("\n".join(f"    {line}" for line in err.problems), file=sys.stderr)
+        return 2
+    paths = argv or [p for svc in declared if os.path.isdir(p := os.path.join(ROOT, svc.root, "internal"))]
+    if not paths:
+        print("pattern-lint: no path given, and no declared service has an internal/ directory", file=sys.stderr)
+        return 2
+    missing = [p for p in paths if not os.path.exists(p)]
+    if missing:
+        print(f"pattern-lint: no such path: {', '.join(missing)}", file=sys.stderr)
+        return 2
+    findings: list[Finding] = []
+    for f in collect(paths):
+        if in_service_tests(f):
+            continue
+        rel = os.path.relpath(f, ROOT) if f.startswith(ROOT + os.sep) else f
+        try:
+            found = lint_file(f, rel)
+        except OSError as exc:
+            print(f"pattern-lint: cannot read {f}: {exc}", file=sys.stderr)
+            return 2
+        if os.path.realpath(f) in changed:
+            found = [x._replace(warn=False) if x.warn and x.rule in PROMOTED else x for x in found]
+        findings += found
+    findings.sort(key=lambda x: (x.warn, x.path, x.line))
+    for x in findings:
+        print(f"{'warn ' if x.warn else ''}{x.rule} {x.path}:{x.line} {x.msg}")
+    errors = sum(1 for x in findings if not x.warn)
+    print(f"pattern-lint: {errors} error(s), {len(findings) - errors} warning(s)", file=sys.stderr)
+    return 1 if errors else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -1,0 +1,1436 @@
+#!/usr/bin/env python3
+"""Self-test for `scripts/tickets` (the HTTP client) and `scripts/lib/ticket_corpus.py`.
+
+There is no test framework in this repo and no dependency may be added, so this is stdlib
+`unittest` driven by a hand-rolled runner: no arguments, exit 0 on pass, non-zero on failure,
+one summary line on stdout.
+
+It must pass on Python 3.15, the version the harness targets. Nothing in here may branch on
+`sys.version_info`.
+
+No test touches the network. The CLI runs as a subprocess against a stdlib `http.server` stub on
+127.0.0.1 that records every request and returns canned bodies; fixtures live in temp
+repositories and the live corpus is never read or written.
+"""
+
+from __future__ import annotations
+
+import http.server
+import importlib.machinery
+import importlib.util
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from datetime import datetime, timezone
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+_SCRIPTS = Path(__file__).resolve().parent.parent
+_loader = importlib.machinery.SourceFileLoader("ticket_corpus", str(_SCRIPTS / "lib" / "ticket_corpus.py"))
+_spec = importlib.util.spec_from_loader(_loader.name, _loader)
+mod = importlib.util.module_from_spec(_spec)
+# Registration before execution is load-bearing on 3.9: dataclasses resolve each annotation
+# through sys.modules[cls.__module__].
+sys.modules[_loader.name] = mod
+_loader.exec_module(mod)
+
+
+# ---------------------------------------------------------------------------------------
+# Rule-registry fixtures
+# ---------------------------------------------------------------------------------------
+
+AGENT_MD = """---
+name: fixture-worker
+description: Fixture worker.
+skills: [alpha-rules, beta-rules]
+---
+
+Body.
+"""
+
+ALPHA_SKILL = """---
+name: alpha-rules
+description: Fixture skill.
+---
+
+# Alpha rules
+
+- **S-1** Prefer the explicit form.
+  → 01-typography.md#scale
+- **S-2** Keep the ladder intact
+  and never add a rung.
+- **A-9** Close every resource you open.
+
+A fenced example of the bullet shape, which must not register:
+
+```text
+- **FENCED-1** inside a fence, therefore documentation.
+```
+"""
+
+POINTER_SKILL = """---
+name: pointer-rules
+description: Fixture skill for the pointer forms.
+---
+
+# Pointer rules
+
+- **P-1** Keep the pointer on the rule line. `→ 02-color.md#roles`.
+- **P-2** Keep the indented code-font pointer.
+  `→ 03-space.md#gaps`
+- **P-3** Keep the bare arrow at the line end. → `04-motion.md#easing`
+- **P-4** A rule without a pointer, even with an arrow → in prose.
+"""
+
+BETA_SKILL = """---
+name: beta-rules
+---
+
+# Beta rules
+
+- **S-1** Beta declares its own S-1, colliding on the bare ID.
+- **B-1** Beta rule one.
+"""
+
+# The digit-in-skill-name trap lives in the directory name; the family-label trap in `AAP-\\*`,
+# which must survive as `AAP-*` rather than being truncated to `AAP-`.
+A11Y_SKILL = """---
+name: frontend-a11y-rules
+---
+
+# A11y rules
+
+- **AAP-\\*** The AAP family label, addressed as a wildcard.
+- **AAP-1** Every icon-only control carries an accessible name.
+"""
+
+BULK_RULE_TEXT = (
+    "This rule body is deliberately long so that a few dozen of them overrun the 4096-byte "
+    "cap on the rules block and force the truncation path to elide the tail at a rule boundary."
+)
+BULK_RULE_COUNT = 40
+BULK_SKILL = "---\nname: bulk-rules\n---\n\n# Bulk rules\n\n" + "".join(
+    "- **R-{:02d}** {}\n".format(n, BULK_RULE_TEXT) for n in range(1, BULK_RULE_COUNT + 1)
+)
+BULK_IDS = ["bulk-rules:R-{:02d}".format(n) for n in range(1, BULK_RULE_COUNT + 1)]
+
+SKILL_FILES = {
+    ".claude/agents/engineering/fixture-worker.md": AGENT_MD,
+    ".claude/skills/alpha-rules/SKILL.md": ALPHA_SKILL,
+    ".claude/skills/beta-rules/SKILL.md": BETA_SKILL,
+    ".claude/skills/pointer-rules/SKILL.md": POINTER_SKILL,
+    ".claude/skills/frontend-a11y-rules/SKILL.md": A11Y_SKILL,
+    ".claude/skills/bulk-rules/SKILL.md": BULK_SKILL,
+}
+
+
+def build_files(root, files):
+    for rel, text in files.items():
+        path = root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+    return root
+
+
+class Corpus(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(tmp.cleanup)
+        cls.root = build_files(Path(tmp.name).resolve(), SKILL_FILES)
+        mod._RULE_REGISTRY_CACHE.clear()
+        cls.registry = mod.load_rule_registry(cls.root)
+
+
+# ---------------------------------------------------------------------------------------
+# Registry — how SKILL.md bullets become addressable keys.
+# ---------------------------------------------------------------------------------------
+
+
+class TestRuleRegistry(Corpus):
+    def test_keys_are_skill_qualified(self):
+        self.assertIn("alpha-rules:S-1", self.registry)
+        self.assertIn("beta-rules:B-1", self.registry)
+        rule = self.registry["alpha-rules:S-1"]
+        self.assertEqual(rule.skill, "alpha-rules")
+        self.assertEqual(rule.rule_id, "S-1")
+        self.assertEqual(rule.qualified, "alpha-rules" + mod.RULE_SEP + "S-1")
+
+    def test_colliding_bare_id_lives_in_two_skills(self):
+        owners = sorted(rule.skill for rule in self.registry.values() if rule.rule_id == "S-1")
+        self.assertEqual(owners, ["alpha-rules", "beta-rules"])
+
+    def test_family_label_keeps_its_star(self):
+        self.assertIn("frontend-a11y-rules:AAP-*", self.registry)
+        self.assertNotIn("frontend-a11y-rules:AAP-", self.registry)
+
+    def test_digits_in_the_skill_name_survive(self):
+        self.assertEqual(self.registry["frontend-a11y-rules:AAP-1"].skill, "frontend-a11y-rules")
+
+    def test_soft_wrap_folds_and_pointer_is_extracted(self):
+        self.assertEqual(
+            self.registry["alpha-rules:S-2"].text, "Keep the ladder intact and never add a rung."
+        )
+        self.assertEqual(self.registry["alpha-rules:S-1"].pointer, "01-typography.md#scale")
+
+    def test_pointer_forms_on_the_rule_line_and_in_code_font(self):
+        self.assertEqual(self.registry["pointer-rules:P-1"].pointer, "02-color.md#roles")
+        self.assertEqual(self.registry["pointer-rules:P-2"].pointer, "03-space.md#gaps")
+        self.assertEqual(self.registry["pointer-rules:P-3"].pointer, "04-motion.md#easing")
+        self.assertEqual(self.registry["pointer-rules:P-4"].pointer, "")
+        self.assertIn("`→ 02-color.md#roles`", self.registry["pointer-rules:P-1"].text)
+
+    def test_fenced_example_is_not_a_rule(self):
+        self.assertNotIn("alpha-rules:FENCED-1", self.registry)
+
+    def test_missing_skill_yields_no_rules_rather_than_raising(self):
+        self.assertEqual(mod.skill_rules("ghost-rules", self.root), {})
+
+
+class TestResolveRules(Corpus):
+    def test_qualified_id_resolves(self):
+        found, unknown = mod.resolve_rules(["alpha-rules:S-1"], self.registry)
+        self.assertEqual(unknown, ())
+        self.assertEqual([rule.qualified for rule in found], ["alpha-rules:S-1"])
+
+    def test_bare_id_fails_and_names_every_owner(self):
+        found, unknown = mod.resolve_rules(["S-1"], self.registry)
+        self.assertEqual(found, ())
+        self.assertIn("bare ID", unknown[0])
+        self.assertIn("alpha-rules", unknown[0])
+        self.assertIn("beta-rules", unknown[0])
+
+    def test_unknown_skill_reports_the_skill_not_the_rule(self):
+        _, unknown = mod.resolve_rules(["ghost-rules:S-1"], self.registry)
+        self.assertEqual(unknown, ("ghost-rules:S-1 — no skill named 'ghost-rules'",))
+
+    def test_wrong_id_in_a_real_skill_lists_what_it_does_declare(self):
+        _, unknown = mod.resolve_rules(["alpha-rules:S-99"], self.registry)
+        self.assertIn("'alpha-rules' declares: A-9, S-1, S-2", unknown[0])
+
+    def test_repeat_is_expanded_once_and_reported(self):
+        found, unknown = mod.resolve_rules(["alpha-rules:S-1", "alpha-rules:S-1"], self.registry)
+        self.assertEqual([rule.qualified for rule in found], ["alpha-rules:S-1"])
+        self.assertIn("declared more than once", unknown[0])
+
+    def test_declaration_order_is_preserved(self):
+        found, _ = mod.resolve_rules(["beta-rules:B-1", "alpha-rules:S-1"], self.registry)
+        self.assertEqual([rule.qualified for rule in found], ["beta-rules:B-1", "alpha-rules:S-1"])
+
+
+class TestRulesBlock(Corpus):
+    def test_namespaces_come_from_the_executor_and_the_oracle_line_is_present(self):
+        found, unknown = mod.resolve_rules(["alpha-rules:S-1"], self.registry)
+        namespaces = mod.executor_namespaces("fixture-worker", self.root)
+        self.assertEqual(namespaces, ("alpha-rules", "beta-rules"))
+        block = mod.render_rules_block(found, unknown, namespaces)
+        self.assertIn("alpha-rules:S-1  Prefer the explicit form.", block)
+        self.assertIn("namespaces: alpha-rules beta-rules", block)
+        self.assertIn(mod.ORACLE_LINE, block)
+
+    def test_skill_executor_reports_itself_as_the_namespace(self):
+        self.assertEqual(mod.executor_namespaces("skill:alpha-rules", self.root), ("alpha-rules",))
+
+    def test_nothing_declared_yields_the_sentinel(self):
+        self.assertEqual(mod.render_rules_block((), (), ()), mod.NO_RULES)
+
+    def test_over_cap_declaration_truncates_at_a_rule_boundary(self):
+        found, unknown = mod.resolve_rules(BULK_IDS, self.registry)
+        block = mod.render_rules_block(found, unknown, ())
+        kept = [line for line in block.splitlines() if line.startswith("bulk-rules:")]
+        self.assertGreater(len(kept), 0)
+        self.assertLess(len(kept), BULK_RULE_COUNT)
+        self.assertIn(
+            "... {} more rules elided — declare fewer".format(BULK_RULE_COUNT - len(kept)), block
+        )
+        for line in kept:
+            self.assertTrue(line.endswith(BULK_RULE_TEXT), line)
+        self.assertLessEqual(len(block.encode("utf-8")), mod.RULES_CAP + 64)
+
+
+class TestDeclarationParsing(unittest.TestCase):
+    def test_is_rule_decl_takes_tokens_not_a_plain_string(self):
+        self.assertTrue(mod.is_rule_decl(mod.split_rule_ids("alpha-rules:S-1, beta-rules:B-1")))
+        self.assertFalse(mod.is_rule_decl(mod.split_rule_ids("see the design docs")))
+        self.assertFalse(mod.is_rule_decl(()))
+
+    def test_legacy_prose_is_not_a_declaration(self):
+        self.assertEqual(
+            mod.parse_rule_decl("**Rules:** the store layer owns tenant isolation; see the docs."), ()
+        )
+
+    def test_prose_mixed_with_one_real_id_is_not_a_declaration(self):
+        self.assertEqual(
+            mod.parse_rule_decl("**Rules:** alpha-rules:S-1, plus whatever the reviewer says"), ()
+        )
+
+    def test_a_typo_is_still_a_declaration(self):
+        self.assertEqual(mod.parse_rule_decl("**Rules:** alpha-rules:S-99"), ("alpha-rules:S-99",))
+
+    def test_wildcard_and_backticked_ids_are_declarations(self):
+        self.assertEqual(
+            mod.parse_rule_decl("**Rules:** `frontend-a11y-rules:AAP-*`, alpha-rules:S-1"),
+            ("frontend-a11y-rules:AAP-*", "alpha-rules:S-1"),
+        )
+
+    def test_several_lines_concatenate_in_order(self):
+        text = "**Rules:** alpha-rules:S-2\n\nprose\n\n**Rules:** beta-rules:B-1\n"
+        self.assertEqual(mod.parse_rule_decl(text), ("alpha-rules:S-2", "beta-rules:B-1"))
+
+    def test_label_must_start_the_line(self):
+        self.assertEqual(mod.parse_rule_decl("see **Rules:** alpha-rules:S-1"), ())
+
+
+class TestPlanTablePipes(unittest.TestCase):
+    def parse(self, rows):
+        text = "# plan\n\n" + mod.TABLE_HEADER + "\n|---|---|---|---|---|---|\n" + rows
+        with tempfile.TemporaryDirectory() as tmp:
+            plan = build_files(Path(tmp), {"plan.md": text}) / "plan.md"
+            return mod.parse_plan_tables(plan, Path(tmp))
+
+    def test_escaped_pipe_is_a_literal_pipe_in_the_cell(self):
+        parsed, warns = self.parse(
+            "| P1 | CH-900 | fixture | — | A \\| B | todo |\n| P2 | CH-900 | fixture | P1 | AC2 | todo |\n"
+        )
+        self.assertEqual(warns, [])
+        self.assertEqual([r.local for r in parsed], ["P1", "P2"])
+        self.assertEqual(parsed[0].ac_refs, "A | B")
+        self.assertEqual(parsed[1].ac_refs, "AC2")
+
+    def test_wrong_cell_count_still_warns_with_path_and_line(self):
+        parsed, warns = self.parse(
+            "| P1 | CH-900 | fixture | — | AC1 | todo |\n| P2 | CH-900 | fixture | AC2 | todo |\n"
+            "| P3 | CH-900 | fixture | — | AC3 | todo |\n"
+        )
+        self.assertEqual([r.local for r in parsed], ["P1"])
+        self.assertEqual([(w.kind, w.source) for w in warns], [("malformed row", "plan.md:6")])
+
+
+class TestFences(unittest.TestCase):
+    def test_both_fence_kinds_hide_headings_and_close_only_on_their_own_marker(self):
+        lines = ["a", "~~~", "```", "# in", "~~~", "b", "````bash", "## in", "```", "````", "c"]
+        self.assertEqual(mod.fence_flags(lines),
+                         [False, True, True, True, True, False, True, True, True, True, False])
+
+    def test_tickets_list_ignores_a_heading_inside_a_fence(self):
+        text = "# P\n\n## Tickets\n\n1. ACM-4 — A\n```bash\n# comment\n```\n2. ACM-5 — B\n\n## After\n3. ACM-6 — C\n"
+        self.assertEqual([k for k, _t, _l in mod.plan_ticket_keys(text)], ["ACM-4", "ACM-5"])
+
+    def test_a_fenced_tickets_heading_is_not_the_section(self):
+        self.assertIsNone(mod.tickets_list_lines("# P\n~~~\n## Tickets\n1. ACM-4 — A\n~~~\n"))
+
+    def test_escaped_pipe_stays_in_the_first_column(self):
+        text = "| name | x |\n|---|---|\n| `TestA/a\\|b` | 1 |\n"
+        self.assertEqual(mod.table_first_column(text), ("name", ["`TestA/a|b`"]))
+
+
+class TestShapeGuards(unittest.TestCase):
+    def test_table_header_is_the_exact_six_column_string(self):
+        self.assertEqual(
+            mod.TABLE_HEADER, "| Ticket | Epic | Layer | Depends-on | AC refs | Status |"
+        )
+        self.assertEqual(len(mod.TABLE_HEADER.strip("|").split("|")), mod.TABLE_COLUMNS)
+
+    def test_rules_cap_and_sentinel_are_unchanged(self):
+        self.assertEqual(mod.RULES_CAP, 4096)
+        self.assertEqual(mod.NO_RULES, "(no rules declared)")
+        self.assertEqual(mod.RULE_SEP, ":")
+
+    def test_subset_yaml_nests_only_under_paths(self):
+        data = mod.parse_subset("paths:\n  owned:\n    platform/: backend\n  exempt:\n    - docs/\n", "routing.yml")
+        self.assertEqual(data["paths"], {"owned": {"platform/": "backend"}, "exempt": ["docs/"]})
+        with self.assertRaisesRegex(mod.SubsetError, "only under paths"):
+            mod.parse_subset("heads:\n  backend:\n    x: y\n", "routing.yml")
+
+    def test_layer_names_resolve_to_their_builder(self):
+        # The base is the harness half; routing.yml exists only in a product after harness-sync, and a
+        # product may override these heads.
+        text = (_SCRIPTS.parent / ".claude" / "agents" / "routing.base.yml").read_text()
+        routing = mod.parse_subset(text, "routing.base.yml")
+        for layer, want in [
+            ("fe", "frontend-builder"),
+            ("frontend", "frontend-builder"),
+            ("api", "backend-builder"),
+            ("be", "backend-builder"),
+            ("backend", "backend-builder"),
+        ]:
+            with self.subTest(layer=layer):
+                self.assertEqual(mod.resolve_executor(layer, routing), want)
+
+
+# ---------------------------------------------------------------------------------------
+# CLI against a local stub server
+# ---------------------------------------------------------------------------------------
+
+
+class Stub:
+    """Records every request; answers from `routes[(method, path)]` -> (status, body). Requests to an
+    `unlogged` (method, path) go to `preflight` instead of `requests`, so the CLI's product lookup
+    leaves whole-log assertions alone."""
+
+    def __init__(self):
+        self.requests = []
+        self.preflight = []
+        self.unlogged = set()
+        self.routes = {}
+        stub = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def _serve(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                raw = self.rfile.read(length) if length else b""
+                body = json.loads(raw.decode("utf-8")) if raw else None
+                path = self.path.split("?", 1)[0]
+                query = self.path.split("?", 1)[1] if "?" in self.path else ""
+                log = stub.preflight if (self.command, path) in stub.unlogged else stub.requests
+                log.append(
+                    {
+                        "method": self.command,
+                        "path": path,
+                        "query": query,
+                        "agent": self.headers.get("X-Aijira-Agent"),
+                        "agent_key": self.headers.get("X-Aijira-Agent-Key"),
+                        "session": self.headers.get("X-Aijira-Session"),
+                        "body": body,
+                    }
+                )
+                status, payload = stub.routes.get(
+                    (self.command, path), (404, {"error": "not found", "code": "NOT_FOUND"})
+                )
+                data = payload if isinstance(payload, bytes) else json.dumps(payload).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            do_GET = do_POST = do_PATCH = do_DELETE = _serve
+
+            def log_message(self, *args):
+                pass
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = "http://127.0.0.1:{}".format(self.server.server_address[1])
+        # shutdown() waits out one poll; the 0.5 s default cost seconds across the suite.
+        self.thread = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        self.thread.start()
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+def closed_port_url():
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    sock.close()
+    return "http://127.0.0.1:{}".format(port)
+
+
+def run_git(cwd, *args):
+    subprocess.run(["git", *args], cwd=str(cwd), check=True, capture_output=True)
+
+
+class Result:
+    def __init__(self, proc):
+        self.code = proc.returncode
+        self.out = proc.stdout
+        self.err = proc.stderr
+
+
+CLI_FILES = ("tickets", "lib/ticket_corpus.py", "lib/aijira_client.py")
+
+
+class CliCase(unittest.TestCase):
+    """Each test gets a copy of one class-level fixture repo: the CLI and its modules plus the
+    fixture skills, already `git init`ed. The CLI resolves rules from its own worktree, so it runs
+    from the copy."""
+
+    @classmethod
+    def setUpClass(cls):
+        tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(tmp.cleanup)
+        cls.template = Path(tmp.name).resolve() / "template"
+        cls.template.mkdir()
+        run_git(cls.template, "init", "-q")
+        build_files(cls.template, SKILL_FILES)
+        for rel in CLI_FILES:
+            (cls.template / "scripts" / rel).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy(_SCRIPTS / rel, cls.template / "scripts" / rel)
+
+    def setUp(self):
+        self.stub = Stub()
+        self.addCleanup(self.stub.close)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.repo = Path(tmp.name).resolve() / "widgets-checkout"
+        shutil.copytree(self.template, self.repo, symlinks=True)
+        mod._RULE_REGISTRY_CACHE.clear()
+        self.stub.unlogged.add(("GET", PRODUCTS))
+        self.route("GET", PRODUCTS, 200, [{"slug": "acme", "code": "ACM"}])
+
+    def run_cli(self, *args, env=None, url=None, cwd=None):
+        full = {k: v for k, v in os.environ.items() if not k.startswith("AIJIRA_")
+                and k not in ("CLAUDE_CODE_SESSION_ID", "ANTIGRAVITY_CONVERSATION_ID", "HARNESS_STATE_DIR")}
+        full["AIJIRA_URL"] = url or self.stub.url
+        full["AIJIRA_PRODUCT"] = "acme"
+        full["AIJIRA_AGENT"] = "test-agent"
+        full.update(env or {})
+        full = {k: v for k, v in full.items() if v is not None}
+        proc = subprocess.run(
+            [sys.executable, str(self.repo / "scripts" / "tickets"), *args],
+            cwd=str(cwd or self.repo),
+            env=full,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        return Result(proc)
+
+    def route(self, method, path, status, body):
+        self.stub.routes[(method, path)] = (status, body)
+
+
+PRODUCTS = "/api/public/products"
+EXPIRES = "2026-10-11T12:30:00Z"
+NEXT = "/api/agent/next"
+VIOLATION_ERROR = {"rule": "required-section", "section": "Acceptance", "message": "section is missing", "severity": "error"}
+VIOLATION_WARN = {"rule": "vague-title", "section": "title", "message": "title is vague", "severity": "warning"}
+COST_FLAGS = ["--agent-seconds", "90", "--input-tokens", "10", "--output-tokens", "20",
+              "--cache-read-tokens", "30", "--cache-write-tokens", "40", "--cost-usd", "0.0123"]
+COST_BODY = {"agent_seconds": 90, "input_tokens": 10, "output_tokens": 20, "cache_read_tokens": 30,
+             "cache_write_tokens": 40, "cost_usd": 0.0123}
+
+
+class TestProductAndAgent(CliCase):
+    def lookup(self, remote, owner="acme", name="widgets", status=200):
+        run_git(self.repo, "remote", "add", "origin", remote)
+        self.route("GET", "/api/public/repos/{}/{}".format(owner, name), status,
+                   {"product": "acme", "repo": owner + "/" + name, "default_branch": "main", "code": "ACM"}
+                   if status == 200 else {"error": "repo not registered", "code": "NOT_FOUND"})
+        self.route("GET", NEXT, 200, [])
+
+    def test_product_from_an_https_remote(self):
+        self.lookup("https://github.com/Acme/Widgets.git")
+        result = self.run_cli("next", env={"AIJIRA_PRODUCT": None})
+        self.assertEqual(result.code, 0, result.err)
+        self.assertEqual(self.stub.requests[0]["path"], "/api/public/repos/acme/widgets")
+        self.assertIsNone(self.stub.requests[0]["agent"])
+        self.assertEqual(self.stub.requests[1]["path"], NEXT)
+
+    def test_product_from_an_ssh_remote(self):
+        self.lookup("git@github.com:Acme/Widgets.git")
+        result = self.run_cli("next", env={"AIJIRA_PRODUCT": None})
+        self.assertEqual(result.code, 0, result.err)
+        self.assertEqual(self.stub.requests[0]["path"], "/api/public/repos/acme/widgets")
+
+    def test_env_product_skips_the_repo_lookup(self):
+        self.lookup("https://github.com/Acme/Widgets.git")
+        self.run_cli("next")
+        self.assertEqual([r["path"] for r in self.stub.requests], [NEXT])
+        self.assertEqual([r["path"] for r in self.stub.preflight], [PRODUCTS])
+
+    def test_unregistered_repo_exits_three_naming_it(self):
+        self.lookup("https://github.com/Acme/Widgets", status=404)
+        result = self.run_cli("next", env={"AIJIRA_PRODUCT": None})
+        self.assertEqual(result.code, 3)
+        self.assertIn("acme/widgets", result.err)
+
+    def test_no_remote_and_no_env_is_a_usage_error(self):
+        result = self.run_cli("next", env={"AIJIRA_PRODUCT": None})
+        self.assertEqual(result.code, 1)
+        self.assertIn("AIJIRA_PRODUCT", result.err)
+        self.assertEqual(self.stub.requests, [])
+
+    def test_agent_key_header_comes_from_the_env_var_on_agent_calls_only(self):
+        self.route("GET", NEXT, 200, [])
+        self.run_cli("next", env={"AIJIRA_AGENT_KEY": "key-from-env"})
+        self.assertEqual(self.stub.requests[-1]["agent_key"], "key-from-env")
+        # With no env var the value is the device serial where one is readable, so only the override is pinned.
+        self.assertTrue(all(r["agent_key"] is None for r in self.stub.preflight))
+
+    def test_agent_name_precedence(self):
+        self.route("GET", NEXT, 200, [])
+        self.run_cli("next", env={"AIJIRA_AGENT": "from-env", "CLAUDE_CODE_SESSION_ID": "sess-1"})
+        self.run_cli("next", env={"AIJIRA_AGENT": None, "CLAUDE_CODE_SESSION_ID": "sess-1"})
+        self.run_cli("next", env={"AIJIRA_AGENT": None, "ANTIGRAVITY_CONVERSATION_ID": "agy-1"})
+        self.run_cli("next", env={"AIJIRA_AGENT": None})
+        names = [r["agent"] for r in self.stub.requests]
+        self.assertEqual(names[0], "from-env")
+        self.assertEqual(names[1], "sess-1")
+        self.assertEqual(names[2], "agy-1")
+        self.assertTrue(names[3].endswith(":widgets-checkout"), names[3])
+        self.assertIn(":", names[3])
+
+
+class TestUsage(CliCase):
+    def test_no_command_and_unknown_command_exit_one(self):
+        self.assertEqual(self.run_cli().code, 1)
+        self.assertEqual(self.run_cli("sync").code, 1)
+
+    def test_help_exits_zero(self):
+        result = self.run_cli("--help")
+        self.assertEqual(result.code, 0)
+        self.assertIn("usage: tickets", result.out)
+
+    def test_help_names_no_removed_verb_or_corpus_path(self):
+        out = self.run_cli("--help").out
+        for needle in ("import", "--plan <", "docs/tickets", "TRACKER.md", "  id ", "  file "):
+            with self.subTest(needle=needle):
+                self.assertNotIn(needle, out)
+
+    def test_removed_verbs_are_unknown_commands_and_send_nothing(self):
+        for args in (["id", "EP"], ["file", "t", "--layer", "x"], ["import", "acme", "--dry-run"],
+                     ["unimport", "acme", "--dry-run"]):
+            with self.subTest(args=args):
+                result = self.run_cli(*args)
+                self.assertEqual((result.code, result.out), (1, ""))
+                self.assertIn("tickets: unknown command {!r}".format(args[0]), result.err)
+                self.assertIn("usage: tickets", result.err)
+        self.assertEqual((self.stub.requests, self.stub.preflight), ([], []))
+
+
+ITEMS = "/api/agent/products/acme/items"
+VALIDATE = ITEMS + "/validate"
+HISTORY = [
+    {"action": "create", "agent_name": "planner", "session_url": None, "commit_sha": None,
+     "changes": [{"field": "title", "old": None, "new": "Thin client"}], "created_at": "2026-10-01T10:00:00Z"},
+    {"action": "claim", "agent_name": "test-agent", "session_url": "https://claude.ai/code/session_1",
+     "commit_sha": "0123456789abcdef", "changes": [{"field": "claim", "old": None, "new": "test-agent"}],
+     "created_at": "2026-10-02T10:00:00Z"},
+]
+HISTORY_LINES = [
+    "--- history ---",
+    "version: 3",
+    "2026-10-01T10:00:00Z  create  planner  title: — -> Thin client",
+    "2026-10-02T10:00:00Z  claim  test-agent  claim: — -> test-agent  session=https://claude.ai/code/session_1"
+    "  commit=0123456",
+]
+
+
+def item(key="ACM-3", version=3, **extra):
+    base = {"key": key, "kind": "task", "title": "Thin client", "version": version, "agent": "fixture-worker",
+            "rules": ["alpha-rules:S-1"], "history": HISTORY}
+    base.update(extra)
+    return base
+
+
+class ItemsCase(CliCase):
+    def run_items(self, *args, env=None, url=None, cwd=None):
+        merged = {"CLAUDE_SESSION_URL": None}
+        merged.update(env or {})
+        return self.run_cli(*args, env=merged, url=url, cwd=cwd)
+
+    def assert_nothing_sent(self):
+        self.assertEqual(self.stub.requests, [])
+        self.assertEqual(self.stub.preflight, [])
+
+
+class TestItems(ItemsCase):
+    def test_usage_errors_send_no_request_and_no_probe(self):
+        for args in (["edit", "ACM-1", "--title", "x"], ["edit", "ACM-1", "--version", "2"],
+                     ["create", "bug"], ["create", "story", "t"], ["create", "task", "t", "--parent", "EP-001"],
+                     ["create", "task", "t", "--status", "done"], ["move", "ACM-1", "shipped"],
+                     ["reorder", "ACM-1"], ["reorder", "ACM-1", "--first", "--after", "ACM-2"],
+                     ["link", "ACM-1"], ["claim"], ["edit", "ACM-1", "--version", "0", "--title", "x"],
+                     ["show"], ["show", "ACM-1", "--plan", "docs/plans/p.md"]):
+            with self.subTest(args=args):
+                self.assertEqual(self.run_items(*args).code, 1)
+        self.assert_nothing_sent()
+
+    def test_unreadable_body_file_exits_two_before_any_request(self):
+        result = self.run_items("create", "bug", "t", "--body-file", "missing.md")
+        self.assertEqual((result.code, result.out), (2, ""))
+        self.assert_nothing_sent()
+
+    def test_unknown_rule_exits_nine_before_any_request(self):
+        result = self.run_items("create", "bug", "t", "--rules", "alpha-rules:S-1,ghost-rules:S-1")
+        self.assertEqual((result.code, result.out), (9, ""))
+        self.assertIn("UNKNOWN ghost-rules:S-1", result.err)
+        self.assert_nothing_sent()
+
+    def test_remote_discovered_product_makes_no_products_call(self):
+        run_git(self.repo, "remote", "add", "origin", "https://github.com/Acme/Widgets.git")
+        self.route("GET", "/api/public/repos/acme/widgets", 200,
+                   {"product": "acme", "repo": "acme/widgets", "default_branch": "main", "code": "ACM"})
+        self.route("GET", NEXT, 200, [])
+        result = self.run_items("next", env={"AIJIRA_PRODUCT": None})
+        self.assertEqual((result.code, result.out), (0, "ready: none\n"), result.err)
+        self.assertEqual([r["path"] for r in self.stub.requests], ["/api/public/repos/acme/widgets", NEXT])
+        self.assertEqual(self.stub.requests[1]["query"], "scope=ACM")
+        self.assertEqual(self.stub.preflight, [])
+
+    def test_probe_goes_through_the_products_list(self):
+        self.route("GET", NEXT, 200, [])
+        self.run_items("next")
+        self.assertEqual([(r["method"], r["path"]) for r in self.stub.preflight], [("GET", PRODUCTS)])
+
+    def test_unregistered_product_exits_three(self):
+        self.route("GET", PRODUCTS, 200, [{"slug": "other", "code": "OTH"}])
+        result = self.run_items("next")
+        self.assertEqual(result.code, 3)
+        self.assertIn("not registered", result.err)
+
+    def test_product_not_migrated_exits_seven_with_the_server_text(self):
+        message = "acme has not been migrated to items; ask the owner to migrate it"
+        self.route("GET", NEXT, 409, {"error": message, "code": "PRODUCT_NOT_MIGRATED"})
+        self.route("POST", ITEMS, 409, {"error": message, "code": "PRODUCT_NOT_MIGRATED"})
+        for args in (["next"], ["create", "bug", "t"]):
+            with self.subTest(args=args):
+                result = self.run_items(*args)
+                self.assertEqual((result.code, result.out), (7, ""))
+                self.assertEqual(result.err, "tickets {}: {}\n".format(args[0], message))
+
+    def test_template_requests_the_body_format(self):
+        self.route("GET", "/api/public/templates/task", 200, b"## Goal\n")
+        result = self.run_items("template", "task")
+        self.assertEqual((result.code, result.out), (0, "## Goal\n"))
+        self.assertEqual(self.stub.requests[-1]["query"], "format=body")
+
+    def test_template_type_is_checked_locally(self):
+        self.assertEqual(self.run_items("template", "story").code, 1)
+        self.assert_nothing_sent()
+
+    def test_create_prints_only_the_key_and_sends_the_fields(self):
+        build_files(self.repo, {"body.md": "## Goal\n\nShip it.\n"})
+        self.route("POST", ITEMS, 201, {"item": item("ACM-7", 1), "warnings": [VIOLATION_WARN]})
+        result = self.run_items(
+            "create", "Task", "Thin client", "--layer", "harness-config", "--parent", "acm-2",
+            "--depends-on", "ACM-4, acm-5", "--rules", "alpha-rules:S-1", "--ac", "AC1,AC2",
+            "--status", "ready", "--after", "ACM-6", "--goal", "g", "--body-file", "body.md",
+        )
+        self.assertEqual(result.code, 0, result.err)
+        self.assertEqual(result.out.strip(), "ACM-7")
+        self.assertEqual(result.out, "ACM-7\n")
+        self.assertEqual(result.err.splitlines(), ["created ACM-7", "warning vague-title title: title is vague"])
+        request = self.stub.requests[-1]
+        self.assertEqual((request["method"], request["path"], request["agent"]), ("POST", ITEMS, "test-agent"))
+        self.assertEqual(request["body"], {
+            "kind": "task", "title": "Thin client", "layer": "harness-config", "parent": "ACM-2",
+            "depends_on": ["ACM-4", "ACM-5"], "rules": ["alpha-rules:S-1"], "ac_refs": ["AC1", "AC2"],
+            "status": "ready", "after": "ACM-6", "goal": "g", "body": "## Goal\n\nShip it.\n",
+        })
+
+    def test_create_json_prints_the_item_write(self):
+        body = {"item": item("ACM-7", 1), "warnings": []}
+        self.route("POST", ITEMS, 201, body)
+        self.assertEqual(json.loads(self.run_items("--json", "create", "bug", "t").out), body)
+
+    def test_body_file_dash_reads_stdin(self):
+        self.route("POST", ITEMS, 201, {"item": item("ACM-7", 1), "warnings": []})
+        env = {k: v for k, v in os.environ.items() if not k.startswith("AIJIRA_") and k != "CLAUDE_SESSION_URL"}
+        env.update(AIJIRA_URL=self.stub.url, AIJIRA_PRODUCT="acme", AIJIRA_AGENT="test-agent")
+        proc = subprocess.run([sys.executable, str(self.repo / "scripts" / "tickets"), "create", "bug", "t", "--body-file", "-"],
+                              cwd=str(self.repo), input="from stdin\n", capture_output=True, text=True,
+                              timeout=60, env=env)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(self.stub.requests[-1]["body"]["body"], "from stdin\n")
+
+    def test_edit_sends_only_the_given_fields(self):
+        self.route("PATCH", "/api/agent/items/ACM-3", 200, {"item": item(version=4), "warnings": []})
+        result = self.run_items("edit", "acm-3", "--version", "3", "--title", "New", "--no-parent")
+        self.assertEqual((result.code, result.out), (0, ""), result.err)
+        self.assertEqual(result.err, "ACM-3 v4\n")
+        request = self.stub.requests[-1]
+        self.assertEqual(request["method"], "PATCH")
+        self.assertEqual(request["body"], {"version": 3, "title": "New", "parent": ""})
+
+    def test_version_conflict_exits_seven_with_the_current_version(self):
+        self.route("PATCH", "/api/agent/items/ACM-3", 409, {
+            "error": "ACM-3 changed since version 2", "code": "VERSION_CONFLICT", "details": {"item": item(version=5)}})
+        result = self.run_items("edit", "ACM-3", "--version", "2", "--title", "x")
+        self.assertEqual((result.code, result.out), (7, ""))
+        self.assertIn("ACM-3 changed since version 2", result.err)
+        self.assertIn("current version 5", result.err)
+
+    def test_conflict_with_keys_lists_them(self):
+        self.route("POST", "/api/agent/items/ACM-3/move", 409, {
+            "error": "ACM-3 is blocked", "code": "BLOCKED", "details": {"keys": ["ACM-1", "ACM-2"]}})
+        result = self.run_items("move", "ACM-3", "ready")
+        self.assertEqual(result.code, 7)
+        self.assertIn("keys: ACM-1, ACM-2", result.err)
+
+    NOT_HOLDER = {"error": "agent does not hold the claim on this item", "code": "NOT_CLAIM_HOLDER"}
+
+    def test_move_to_review_after_the_trailer_closed_it_is_not_a_failure(self):
+        self.route("POST", "/api/agent/items/ACM-3/move", 409, self.NOT_HOLDER)
+        self.route("GET", "/api/public/items/ACM-3", 200, item(version=6, status="done", claim=None))
+        result = self.run_items("move", "ACM-3", "in_review")
+        self.assertEqual((result.code, result.out), (0, ""), result.err)
+        self.assertEqual(result.err, "ACM-3 v6 (already done; nothing to move)\n")
+
+    def test_move_without_a_live_claim_says_to_claim_first(self):
+        self.route("POST", "/api/agent/items/ACM-3/move", 409, self.NOT_HOLDER)
+        self.route("GET", "/api/public/items/ACM-3", 200, item(status="ready", claim=None))
+        result = self.run_items("move", "ACM-3", "in_review")
+        self.assertEqual(result.code, 7)
+        self.assertIn("agent does not hold the claim on this item", result.err)
+        self.assertIn("ACM-3 is ready with no live claim; run `scripts/tickets claim ACM-3` first", result.err)
+
+    def test_move_with_another_holder_names_both_agents(self):
+        self.route("POST", "/api/agent/items/ACM-3/move", 409, self.NOT_HOLDER)
+        self.route("GET", "/api/public/items/ACM-3", 200, item(status="in_progress", claim={"agent_name": "other-agent"}))
+        result = self.run_items("move", "ACM-3", "in_review")
+        self.assertEqual(result.code, 7)
+        self.assertIn("ACM-3 is claimed by other-agent; you send X-Aijira-Agent test-agent", result.err)
+
+    def test_rules_failed_exits_nine_with_the_violation_lines(self):
+        self.route("POST", ITEMS, 400, {
+            "error": "the item fails its rules", "code": "RULES_FAILED", "details": {"violations": [VIOLATION_ERROR]}})
+        result = self.run_items("create", "bug", "t")
+        self.assertEqual((result.code, result.out), (9, ""))
+        self.assertIn("error required-section Acceptance: section is missing", result.err.splitlines())
+
+    def test_error_statuses_map_to_their_exit_codes(self):
+        cases = [
+            (403, {"error": "IP 203.0.113.9 is not on the agent allowlist", "code": "IP_NOT_ALLOWED"}, 6, "203.0.113.9"),
+            (401, {"error": "agent key is missing or invalid", "code": "AGENT_KEY_INVALID"}, 6, "set AIJIRA_AGENT_KEY"),
+            (400, {"error": "agent name required", "code": "AGENT_NAME_REQUIRED"}, 6, "agent name required"),
+            (400, {"error": "bad parent", "code": "INVALID_PARENT"}, 1, "bad parent"),
+            (404, {"error": "product not found", "code": "NOT_FOUND"}, 3, "product not found"),
+            (500, {"error": "boom", "code": "INTERNAL"}, 8, "boom"),
+            (200, b"<html>not json</html>", 8, "unparsable"),
+            (502, b"<html>bad gateway</html>", 8, "502"),
+        ]
+        for status, body, code, needle in cases:
+            with self.subTest(status=status, code=code):
+                self.route("POST", ITEMS, status, body)
+                result = self.run_items("create", "bug", "t")
+                self.assertEqual(result.code, code)
+                self.assertEqual(result.out, "")
+                self.assertIn(needle, result.err)
+
+    def test_session_header_is_sent_from_the_env(self):
+        self.route("POST", "/api/agent/items/ACM-3/cancel", 200, {"item": item(), "warnings": []})
+        url = "https://claude.ai/code/session_015"
+        self.assertEqual(self.run_items("cancel", "ACM-3", env={"CLAUDE_SESSION_URL": url}).code, 0)
+        self.assertEqual(self.stub.requests[-1]["session"], url)
+        result = self.run_items("cancel", "ACM-3", env={"CLAUDE_SESSION_URL": "http://insecure.example"})
+        self.assertEqual(result.code, 0)
+        self.assertIsNone(self.stub.requests[-1]["session"])
+        self.assertIn("X-Aijira-Session not sent", result.err)
+        self.assertEqual(self.run_items("cancel", "ACM-3", env={"CLAUDE_SESSION_URL": "https://x/" + "a" * 500}).code, 0)
+        self.assertIsNone(self.stub.requests[-1]["session"])
+
+    def test_move_link_unlink_reorder_cancel_hit_their_endpoints(self):
+        written = {"item": item(), "warnings": []}
+        cases = [
+            (["move", "ACM-3", "In_Progress", "--version", "3"], "POST", "/api/agent/items/ACM-3/move",
+             {"status": "in_progress", "version": 3}),
+            (["link", "ACM-3", "acm-1"], "POST", "/api/agent/items/ACM-3/dependencies", {"key": "ACM-1"}),
+            (["unlink", "ACM-3", "ACM-1"], "DELETE", "/api/agent/items/ACM-3/dependencies/ACM-1", None),
+            (["reorder", "ACM-3", "--first"], "POST", "/api/agent/items/ACM-3/reorder", {"after": None}),
+            (["reorder", "ACM-3", "--after", "ACM-2", "--version", "3"], "POST", "/api/agent/items/ACM-3/reorder",
+             {"after": "ACM-2", "version": 3}),
+            (["cancel", "ACM-3"], "POST", "/api/agent/items/ACM-3/cancel", {}),
+        ]
+        for args, method, path, body in cases:
+            with self.subTest(args=args):
+                self.route(method, path, 200, written)
+                result = self.run_items(*args)
+                self.assertEqual((result.code, result.out), (0, ""), result.err)
+                request = self.stub.requests[-1]
+                self.assertEqual((request["method"], request["path"], request["body"]), (method, path, body))
+                self.assertEqual(request["agent"], "test-agent")
+
+    def test_next_scopes_by_code_or_epic_key(self):
+        self.route("GET", NEXT, 200, [
+            {"key": "ACM-3", "title": "Thin client", "kind": "task", "layer": "harness-config",
+             "agent": "skill:shared-repo-tooling", "parent": "ACM-2"}])
+        result = self.run_items("next", "acm-2")
+        self.assertEqual(result.out, "ACM-3  task  harness-config -> skill:shared-repo-tooling  Thin client\n")
+        self.assertEqual(self.stub.requests[-1]["query"], "scope=ACM-2")
+        self.assertEqual(self.run_items("next", "not a scope").code, 1)
+
+    def test_v1_ids_are_refused_with_the_alias_hint(self):
+        result = self.run_items("claim", "EP-001-AN8")
+        self.assertEqual(result.code, 1)
+        self.assertIn("tickets show <alias>", result.err)
+        self.assertEqual(self.stub.requests, [])
+
+    def test_key_verbs_need_no_product(self):
+        # No AIJIRA_PRODUCT and no origin remote: only verbs that use the product may fail on it.
+        written = {"item": item(), "warnings": []}
+        self.route("POST", "/api/agent/items/ACM-3/move", 200, written)
+        self.route("POST", "/api/agent/items/ACM-3/cancel", 200, written)
+        self.route("POST", "/api/agent/items/ACM-3/renew", 200, {"claim": {"expires_at": EXPIRES}})
+        self.route("POST", "/api/agent/items/ACM-3/release", 204, b"")
+        self.route("POST", "/api/agent/items/ACM-3/costs", 201, {})
+        self.route("GET", "/api/public/templates/bug", 200, {"x": 1})
+        for args in (["move", "ACM-3", "ready"], ["cancel", "ACM-3"], ["renew", "ACM-3"], ["release", "ACM-3"],
+                     ["cost", "ACM-3", *COST_FLAGS], ["template", "bug"]):
+            with self.subTest(args=args):
+                result = self.run_items(*args, env={"AIJIRA_PRODUCT": None})
+                self.assertEqual(result.code, 0, result.err)
+        self.assertEqual(self.stub.preflight, [])
+        self.assertNotIn("/api/public/products", [r["path"] for r in self.stub.requests])
+        self.assertEqual(self.run_items("next", env={"AIJIRA_PRODUCT": None}).code, 1)
+
+    def test_unreachable_exits_five(self):
+        result = self.run_items("create", "bug", "t", url=closed_port_url())
+        self.assertEqual((result.code, result.out), (5, ""))
+        self.assertIn("unreachable", result.err)
+
+
+class TestItemsShow(ItemsCase):
+    MARKDOWN = "# ACM-3 Thin client\n\nDo the thing.\n"
+
+    def serve_ticket(self, detail=None):
+        self.route("GET", "/api/public/items/ACM-3", 200, detail or item())
+        self.route("GET", "/api/agent/items/ACM-3/package", 200, {"markdown": self.MARKDOWN, "item": item()})
+
+    def test_key_prints_package_version_and_rules_without_history(self):
+        self.serve_ticket()
+        result = self.run_items("show", "acm-3")
+        self.assertEqual(result.code, 0, result.err)
+        lines = result.out.splitlines()
+        self.assertEqual(lines[:3], ["# ACM-3 Thin client", "", "Do the thing."])
+        self.assertNotIn("--- history ---", result.out)
+        self.assertGreater(lines.index("--- rules ---"), lines.index("version: 3"))
+        self.assertIn("alpha-rules:S-1  Prefer the explicit form.", result.out)
+        self.assertEqual([r["path"] for r in self.stub.requests],
+                         ["/api/public/items/ACM-3", "/api/agent/items/ACM-3/package"])
+        self.assertIsNone(self.stub.requests[0]["agent"])
+        self.assertEqual(self.stub.requests[1]["agent"], "test-agent")
+
+    def test_history_flag_adds_the_history_block_in_either_position(self):
+        self.serve_ticket()
+        for args in (("show", "acm-3", "--history"), ("show", "--history", "acm-3")):
+            result = self.run_items(*args)
+            self.assertEqual(result.code, 0, result.err)
+            lines = result.out.splitlines()
+            start = lines.index("--- history ---")
+            self.assertEqual(lines[start:start + 4], HISTORY_LINES)
+            self.assertGreater(lines.index("--- rules ---"), start)
+        self.assertEqual(self.run_items("show", "acm-3", "--history", "--history").code, 1)
+
+    def test_alias_resolves_then_reads_item_then_package(self):
+        self.route("GET", "/api/public/resolve/EP-001-DP6", 200,
+                   {"matches": [{"key": "ACM-3", "product": "acme", "kind": "task", "title": "Thin client"}]})
+        self.serve_ticket()
+        result = self.run_items("show", "ep-001-dp6")
+        self.assertEqual(result.code, 0, result.err)
+        self.assertEqual([r["path"] for r in self.stub.requests],
+                         ["/api/public/resolve/EP-001-DP6", "/api/public/items/ACM-3", "/api/agent/items/ACM-3/package"])
+        self.assertEqual(self.stub.requests[0]["query"], "product=acme")
+        self.assertIn("version: 3", result.out)
+
+    def test_product_qualified_alias_keeps_the_slug(self):
+        self.route("GET", "/api/public/resolve/acme/EP-001", 200,
+                   {"matches": [{"key": "ACM-2", "product": "acme", "kind": "epic", "title": "E"}]})
+        self.route("GET", "/api/public/items/ACM-2", 200, item("ACM-2", kind="epic", title="E"))
+        self.assertEqual(self.run_items("show", "acme/ep-001").code, 0)
+        self.assertEqual(self.stub.requests[0]["path"], "/api/public/resolve/acme/EP-001")
+
+    def test_alias_with_several_matches_exits_one_and_none_exits_three(self):
+        self.route("GET", "/api/public/resolve/BUG-002", 200, {"matches": [
+            {"key": "ACM-8", "product": "acme", "kind": "bug", "title": "One"},
+            {"key": "ACM-9", "product": "acme", "kind": "bug", "title": "Two"}]})
+        result = self.run_items("show", "BUG-002")
+        self.assertEqual(result.code, 1)
+        self.assertIn("ACM-8", result.err)
+        self.assertIn("ACM-9", result.err)
+        self.assertEqual(self.run_items("show", "BUG-404").code, 3)
+
+    def test_epic_prints_detail_and_version_without_a_package(self):
+        epic = item("ACM-2", version=3, kind="epic", title="Tickets in Aijira", goal="One home", body="Epic body.")
+        self.route("GET", "/api/public/items/ACM-2", 200, epic)
+        result = self.run_items("show", "ACM-2")
+        self.assertEqual(result.code, 0, result.err)
+        lines = result.out.splitlines()
+        self.assertEqual(lines[:5], ["# ACM-2 — Tickets in Aijira", "", "Goal: One home", "", "Epic body."])
+        self.assertEqual(lines[-1], "version: 3")
+        self.assertNotIn("--- history ---", result.out)
+        self.assertNotIn("--- rules ---", result.out)
+        self.assertEqual([r["path"] for r in self.stub.requests], ["/api/public/items/ACM-2"])
+        with_history = self.run_items("show", "ACM-2", "--history").out.splitlines()
+        self.assertEqual(with_history[-4:], HISTORY_LINES)
+
+    def test_unresolved_rule_exits_four_after_printing_everything(self):
+        self.serve_ticket(item(rules=["ghost-rules:S-1"]))
+        result = self.run_items("show", "ACM-3")
+        self.assertEqual(result.code, 4)
+        self.assertIn("UNKNOWN  ghost-rules:S-1", result.out)
+        self.assertIn("version: 3", result.out)
+
+    def test_json_shape(self):
+        self.serve_ticket()
+        data = json.loads(self.run_items("--json", "show", "ACM-3").out)
+        self.assertEqual(sorted(data), ["item", "markdown", "rules_markdown", "unknown_rules"])
+        self.assertEqual(data["item"]["version"], 3)
+
+    def test_unknown_item_exits_three(self):
+        self.assertEqual(self.run_items("show", "ACM-404").code, 3)
+
+    def test_rules_come_from_the_script_worktree_not_the_shell_cwd(self):
+        self.serve_ticket()
+        elsewhere = self.repo.parent / "other-repo"
+        elsewhere.mkdir()
+        run_git(elsewhere, "init", "-q")
+        result = self.run_items("show", "ACM-3", cwd=elsewhere)
+        self.assertEqual(result.code, 0, result.out + result.err)
+        self.assertIn("alpha-rules:S-1  Prefer the explicit form.", result.out)
+
+
+class TestItemsClaimAndFriends(ItemsCase):
+    CLAIM = {"agent_name": "test-agent", "started_at": "2026-10-11T12:00:00Z", "expires_at": EXPIRES}
+
+    def claims_log(self):
+        return self.repo / ".claude" / "logs" / "claims.jsonl"
+
+    def test_claim_prints_package_without_history_and_records_the_claim(self):
+        self.route("POST", "/api/agent/items/ACM-3/claim", 201,
+                   {"claim": self.CLAIM, "package": {"markdown": "# ACM-3\n", "item": item()}})
+        result = self.run_items("claim", "acm-3")
+        self.assertEqual(result.code, 0, result.err)
+        self.assertNotIn("--- history ---", result.out)
+        self.assertIn("alpha-rules:S-1  Prefer the explicit form.", result.out)
+        self.assertEqual(result.err, "claimed until " + EXPIRES + "\n")
+        self.assertEqual(json.loads(self.claims_log().read_text())["ticket"], "ACM-3")
+
+    def test_claim_without_history_omits_the_block(self):
+        bare = item()
+        del bare["history"]
+        self.route("POST", "/api/agent/items/ACM-3/claim", 201,
+                   {"claim": self.CLAIM, "package": {"markdown": "# ACM-3\n", "item": bare}})
+        result = self.run_items("claim", "ACM-3")
+        self.assertEqual(result.code, 0, result.err)
+        self.assertNotIn("--- history ---", result.out)
+
+    def test_claim_unresolved_rule_exits_four_after_printing_the_package(self):
+        self.route("POST", "/api/agent/items/ACM-3/claim", 201,
+                   {"claim": self.CLAIM, "package": {"markdown": "# ACM-3\n", "item": item(rules=["ghost-rules:S-1"])}})
+        result = self.run_items("claim", "ACM-3")
+        self.assertEqual(result.code, 4)
+        self.assertIn("UNKNOWN  ghost-rules:S-1", result.out)
+
+    def test_claim_json_adds_the_claim_to_the_show_shape(self):
+        self.route("POST", "/api/agent/items/ACM-3/claim", 201,
+                   {"claim": self.CLAIM, "package": {"markdown": "# ACM-3\n", "item": item()}})
+        data = json.loads(self.run_items("--json", "claim", "ACM-3").out)
+        self.assertEqual(sorted(data), ["claim", "item", "markdown", "rules_markdown", "unknown_rules"])
+        self.assertEqual(data["claim"]["expires_at"], EXPIRES)
+
+    def test_claim_conflicts_exit_seven(self):
+        for code in ("CLAIM_HELD", "NEEDS_SPEC", "NOT_READY", "USE_CLAIM"):
+            with self.subTest(code=code):
+                self.route("POST", "/api/agent/items/ACM-3/claim", 409, {"error": "refused " + code, "code": code})
+                result = self.run_items("claim", "ACM-3")
+                self.assertEqual((result.code, result.out), (7, ""))
+                self.assertIn("refused " + code, result.err)
+
+    def test_renew_release_handoff_hit_the_item_endpoints(self):
+        self.route("POST", "/api/agent/items/ACM-3/renew", 200, {"claim": self.CLAIM})
+        self.route("POST", "/api/agent/items/ACM-3/release", 204, b"")
+        self.route("POST", "/api/agent/items/ACM-3/handoffs", 201, {"agent_name": "test-agent"})
+        self.assertEqual(self.run_items("renew", "ACM-3").err, "claimed until " + EXPIRES + "\n")
+        self.assertEqual(self.run_items("release", "ACM-3").code, 0)
+        self.assertEqual(self.run_items("handoff", "ACM-3", "half done").code, 0)
+        self.assertEqual([r["path"] for r in self.stub.requests], [
+            "/api/agent/items/ACM-3/renew", "/api/agent/items/ACM-3/release", "/api/agent/items/ACM-3/handoffs"])
+        self.assertEqual(self.stub.requests[-1]["body"], {"note": "half done"})
+
+    def test_handoff_limits_hold_before_any_request(self):
+        self.assertEqual(self.run_items("handoff", "ACM-3", "x" * 4001).code, 1)
+        self.assertEqual(self.run_items("handoff", "ACM-3", "  ").code, 1)
+        self.assert_nothing_sent()
+
+    def test_prove_sets_proven_by_on_one_ac(self):
+        epic = {"key": "ACM-1", "kind": "epic", "blueprint_version": 4,
+                "acs": [{"id": "AC1", "text": "a", "slice": "S1", "proven_by": ""},
+                        {"id": "AC2", "text": "b", "slice": "S1", "proven_by": ""}],
+                "slices": [{"id": "S1", "goal": "g", "deploy_order": 1}]}
+        self.route("GET", "/api/public/items/ACM-1", 200, epic)
+        self.route("PATCH", "/api/agent/items/ACM-1/blueprint", 200, {"item": {"blueprint_version": 5}})
+        result = self.run_items("prove", "ACM-1", "ac2", "TestWidgets/creates PASS")
+        self.assertEqual(result.code, 0, result.err)
+        body = self.stub.requests[-1]["body"]
+        self.assertEqual(body["blueprint_version"], 4)
+        self.assertEqual([ac["proven_by"] for ac in body["acs"]], ["", "TestWidgets/creates PASS"])
+        self.assertEqual(body["slices"], epic["slices"])
+
+    def test_prove_falls_back_to_a_handoff_without_structured_acs(self):
+        self.route("GET", "/api/public/items/ACM-1", 200, {"key": "ACM-1", "kind": "epic"})
+        self.route("POST", "/api/agent/items/ACM-1/handoffs", 201, {})
+        self.assertEqual(self.run_items("prove", "ACM-1", "AC1", "spec x PASS").code, 0)
+        self.assertEqual(self.stub.requests[-1]["body"], {"note": "AC proof AC1: spec x PASS"})
+
+    def test_prove_rejects_an_unknown_ac_and_bad_usage(self):
+        self.route("GET", "/api/public/items/ACM-1", 200, {"key": "ACM-1", "acs": [{"id": "AC1"}]})
+        self.assertEqual(self.run_items("prove", "ACM-1", "AC9", "x").code, 1)
+        self.assertEqual(self.run_items("prove", "ACM-1", "AC1").code, 1)
+        self.assertEqual(self.run_items("prove", "ACM-1", "AC1", " ").code, 1)
+
+    def test_cost_posts_to_the_item(self):
+        self.route("POST", "/api/agent/items/ACM-3/costs", 201, {})
+        result = self.run_items("cost", "acm-3", *COST_FLAGS)
+        self.assertEqual((result.code, result.err), (0, "recorded\n"))
+        self.assertEqual(self.stub.requests[-1]["body"], COST_BODY)
+
+    def test_cost_flags_are_checked_before_any_request(self):
+        for args in (["cost", "ACM-3"], ["cost", "ACM-3", *COST_FLAGS[:-2]],
+                     ["cost", "ACM-3", "--agent-seconds", "-1", *COST_FLAGS[2:]], ["cost", *COST_FLAGS]):
+            with self.subTest(args=args):
+                self.assertEqual(self.run_items(*args).code, 1)
+        self.assert_nothing_sent()
+
+    def test_cost_held_falls_back_to_the_log_on_a_404(self):
+        log = self.claims_log()
+        log.parent.mkdir(parents=True)
+        log.write_text(json.dumps({"ts": datetime.now(timezone.utc).isoformat(), "agent": "test-agent",
+                                   "product": "acme", "ticket": "ACM-3", "expires_at": EXPIRES}) + "\n")
+        self.route("POST", "/api/agent/items/ACM-3/costs", 201, {})
+        result = self.run_items("cost", "--held", *COST_FLAGS)
+        self.assertEqual((result.code, result.err), (0, "recorded\n"))
+        self.assertEqual([r["path"] for r in self.stub.requests],
+                         ["/api/agent/products/acme/claims", "/api/agent/items/ACM-3/costs"])
+
+    def test_cost_held_with_no_candidate_exits_zero_with_a_note(self):
+        result = self.run_items("cost", "--held", *COST_FLAGS)
+        self.assertEqual(result.code, 0)
+        self.assertIn("cost not reported", result.err)
+
+    def test_cost_held_with_several_candidates_exits_one(self):
+        self.route("GET", "/api/agent/products/acme/claims", 200, [{"ticket": "ACM-3"}, {"key": "ACM-4"}])
+        result = self.run_items("cost", "--held", *COST_FLAGS)
+        self.assertEqual(result.code, 1)
+        self.assertIn("ACM-3, ACM-4", result.err)
+
+
+class TestItemsCheck(ItemsCase):
+    def test_fields_are_validated_and_errors_exit_nine(self):
+        self.route("POST", VALIDATE, 200, {"ok": False, "violations": [VIOLATION_ERROR], "warnings": [VIOLATION_WARN]})
+        result = self.run_items("check", "--kind", "Bug", "--title", "t", "--layer", "processor", "--ac", "AC1")
+        self.assertEqual(result.code, 9)
+        self.assertEqual(result.out.splitlines(), [
+            "error required-section Acceptance: section is missing", "warning vague-title title: title is vague"])
+        self.assertEqual(self.stub.requests[-1]["body"],
+                         {"kind": "bug", "title": "t", "layer": "processor", "ac_refs": ["AC1"]})
+
+    def test_key_fills_unspecified_fields_from_the_item(self):
+        self.route("GET", "/api/public/items/ACM-3", 200, item(body="old body", layer="processor", parent="ACM-2"))
+        self.route("POST", VALIDATE, 200, {"ok": True, "violations": [], "warnings": []})
+        result = self.run_items("check", "--key", "acm-3", "--title", "New title")
+        self.assertEqual((result.code, result.out), (0, ""), result.err)
+        self.assertEqual(self.stub.requests[-1]["body"], {
+            "key": "ACM-3", "kind": "task", "title": "New title", "body": "old body", "layer": "processor",
+            "rules": ["alpha-rules:S-1"], "parent": "ACM-2"})
+
+    def test_kind_and_title_are_required_without_a_key(self):
+        self.assertEqual(self.run_items("check", "--kind", "bug").code, 1)
+        self.assert_nothing_sent()
+
+    def test_a_file_argument_is_refused_before_any_request(self):
+        build_files(self.repo, {"t.md": "# t\n"})
+        for args in (["check", "t.md"], ["check", "missing.md"], ["check"]):
+            with self.subTest(args=args):
+                result = self.run_items(*args)
+                self.assertEqual(result.code, 1)
+                self.assertIn("not a file", result.err)
+        self.assert_nothing_sent()
+
+
+class TestActivate(CliCase):
+    ACTIVATE = "/api/agent/products/acme/activate"
+
+    def test_activate_posts_without_a_probe(self):
+        self.route("POST", self.ACTIVATE, 200, {"product": "acme", "code": "ACM"})
+        for args in (["activate", "acme"], ["activate"]):
+            with self.subTest(args=args):
+                result = self.run_cli(*args)
+                self.assertEqual((result.code, result.out, result.err), (0, "", "activated acme (ACM)\n"))
+                request = self.stub.requests[-1]
+                self.assertEqual((request["method"], request["path"], request["agent"]),
+                                 ("POST", self.ACTIVATE, "test-agent"))
+        self.assertEqual(self.stub.preflight, [])
+
+    def test_activate_takes_the_product_from_the_remote(self):
+        run_git(self.repo, "remote", "add", "origin", "https://github.com/Acme/Widgets.git")
+        self.route("GET", "/api/public/repos/acme/widgets", 200, {"product": "acme", "repo": "acme/widgets"})
+        self.route("POST", self.ACTIVATE, 200, {"product": "acme", "code": "ACM"})
+        result = self.run_cli("activate", env={"AIJIRA_PRODUCT": None})
+        self.assertEqual(result.code, 0, result.err)
+        self.assertEqual([r["path"] for r in self.stub.requests], ["/api/public/repos/acme/widgets", self.ACTIVATE])
+        self.assertEqual(self.stub.preflight, [])
+
+    def test_activate_conflicts_exit_seven(self):
+        for code in ("HAS_GIT_CONTENT", "ALREADY_MIGRATED"):
+            with self.subTest(code=code):
+                self.route("POST", self.ACTIVATE, 409, {"error": "refused " + code, "code": code})
+                result = self.run_cli("activate", "acme")
+                self.assertEqual((result.code, result.out), (7, ""))
+                self.assertIn("refused " + code, result.err)
+
+    def test_activate_usage_error_sends_nothing(self):
+        self.assertEqual(self.run_cli("activate", "a", "b").code, 1)
+        self.assertEqual((self.stub.requests, self.stub.preflight), ([], []))
+
+
+REPO_LOOKUP = "/api/public/repos/acme/widgets"
+ITEM_PATHS = ["/api/public/items/ACM-4", "/api/agent/items/ACM-4/package"]
+
+
+class BatchAndCacheTests(ItemsCase):
+    def serve_item(self, key, title="Thin client", version=1, rules=None, **extra):
+        detail = item(key, version=version, title=title, rules=rules if rules is not None else ["alpha-rules:S-1"], **extra)
+        md = "# {} {}\n\nBody for {}.\n".format(key, title, key)
+        self.route("GET", "/api/public/items/{}".format(key), 200, detail)
+        self.route("GET", "/api/agent/items/{}/package".format(key), 200, {"markdown": md, "item": detail})
+        return detail, md
+
+    def cache_dir(self):
+        return self.repo / ".git" / "harness-state" / "tickets-cache"
+
+    def test_batch_show_prints_items_in_requested_order_with_headers(self):
+        self.serve_item("ACM-4", title="Fourth", version=1)
+        self.serve_item("ACM-5", title="Fifth", version=2)
+        result = self.run_items("show", "ACM-5", "ACM-4")
+        self.assertEqual(result.code, 0, result.err)
+        self.assertIn("=== ACM-5 ===", result.out)
+        self.assertIn("=== ACM-4 ===", result.out)
+        self.assertLess(result.out.index("=== ACM-5 ==="), result.out.index("=== ACM-4 ==="))
+        self.assertIn("# ACM-5 Fifth", result.out)
+        self.assertIn("# ACM-4 Fourth", result.out)
+
+    def test_batch_show_json_prints_array_of_item_packages(self):
+        self.serve_item("ACM-4", title="Fourth", version=1)
+        self.serve_item("ACM-5", title="Fifth", version=2)
+        result = self.run_items("--json", "show", "ACM-4", "ACM-5")
+        self.assertEqual(result.code, 0, result.err)
+        data = json.loads(result.out)
+        self.assertIsInstance(data, list)
+        self.assertEqual(len(data), 2)
+        self.assertEqual([d["item"]["key"] for d in data], ["ACM-4", "ACM-5"])
+        self.assertEqual(sorted(data[0]), ["item", "markdown", "rules_markdown", "unknown_rules"])
+
+    def test_batch_show_unknown_rule_exits_four(self):
+        self.serve_item("ACM-4", title="Good", rules=["alpha-rules:S-1"])
+        self.serve_item("ACM-5", title="Bad", rules=["ghost-rules:S-1"])
+        result = self.run_items("show", "ACM-4", "ACM-5")
+        self.assertEqual(result.code, 4)
+        self.assertIn("=== ACM-4 ===", result.out)
+        self.assertIn("=== ACM-5 ===", result.out)
+        self.assertIn("UNKNOWN  ghost-rules:S-1", result.out)
+
+    def test_show_epic_fetches_children_in_order_and_handles_empty_epic(self):
+        epic = item("ACM-3", version=1, kind="epic", title="Epic", children=[
+            {"key": "ACM-4", "title": "Fourth"},
+            {"key": "ACM-5", "title": "Fifth"},
+        ])
+        self.route("GET", "/api/public/items/ACM-3", 200, epic)
+        self.serve_item("ACM-4", title="Fourth", version=1)
+        self.serve_item("ACM-5", title="Fifth", version=2)
+        result = self.run_items("show", "--epic", "ACM-3")
+        self.assertEqual(result.code, 0, result.err)
+        self.assertIn("=== ACM-4 ===", result.out)
+        self.assertIn("=== ACM-5 ===", result.out)
+        self.assertLess(result.out.index("=== ACM-4 ==="), result.out.index("=== ACM-5 ==="))
+
+        json_res = self.run_items("--json", "show", "--epic", "ACM-3")
+        self.assertEqual(json_res.code, 0, json_res.err)
+        self.assertEqual([d["item"]["key"] for d in json.loads(json_res.out)], ["ACM-4", "ACM-5"])
+
+        empty_epic = item("ACM-9", version=1, kind="epic", title="Empty", children=[])
+        self.route("GET", "/api/public/items/ACM-9", 200, empty_epic)
+        empty_res = self.run_items("show", "--epic", "ACM-9")
+        self.assertEqual((empty_res.code, empty_res.out), (0, "no tickets in ACM-9\n"), empty_res.err)
+
+        empty_json = self.run_items("--json", "show", "--epic", "ACM-9")
+        self.assertEqual(empty_json.code, 0, empty_json.err)
+        self.assertEqual(json.loads(empty_json.out), [])
+
+    def test_show_epic_with_positional_keys_is_usage_error(self):
+        result = self.run_items("show", "--epic", "ACM-3", "ACM-4")
+        self.assertEqual(result.code, 1)
+        self.assert_nothing_sent()
+
+    def test_batch_show_prints_every_success_and_names_each_failure(self):
+        self.serve_item("ACM-4", title="Fourth")
+        self.serve_item("ACM-6", title="Sixth")
+        self.route("GET", "/api/public/items/ACM-7", 500, {"error": "boom"})
+        result = self.run_items("show", "ACM-4", "ACM-404", "ACM-6", "ACM-7")
+        self.assertEqual(result.code, 3, result.err)
+        self.assertIn("=== ACM-4 ===", result.out)
+        self.assertIn("=== ACM-6 ===", result.out)
+        self.assertLess(result.out.index("=== ACM-4 ==="), result.out.index("=== ACM-6 ==="))
+        self.assertNotIn("ACM-404", result.out)
+        self.assertEqual(result.err.splitlines(),
+                         ["tickets show: ACM-404: not found", "tickets show: ACM-7: boom"])
+
+    def test_batch_show_exits_with_the_first_failure_in_request_order(self):
+        self.serve_item("ACM-4")
+        self.route("GET", "/api/public/items/ACM-7", 500, {"error": "boom"})
+        result = self.run_items("show", "ACM-7", "ACM-4", "ACM-404")
+        self.assertEqual(result.code, 8, result.err)
+        self.assertIn("=== ACM-4 ===", result.out)
+
+    def test_batch_show_json_lists_successes_and_reports_failures_on_stderr(self):
+        self.serve_item("ACM-4", title="Fourth")
+        result = self.run_items("--json", "show", "ACM-404", "ACM-4")
+        self.assertEqual(result.code, 3)
+        self.assertEqual([d["item"]["key"] for d in json.loads(result.out)], ["ACM-4"])
+        self.assertEqual(result.err, "tickets show: ACM-404: not found\n")
+
+    def test_single_show_failure_keeps_its_message_and_code(self):
+        result = self.run_items("show", "ACM-404")
+        self.assertEqual((result.code, result.out, result.err), (3, "", "tickets show: not found\n"))
+
+    def discovered(self):
+        """Register the origin remote and its repo lookup, so product discovery goes over HTTP."""
+        run_git(self.repo, "remote", "add", "origin", "https://github.com/Acme/Widgets.git")
+        self.route("GET", REPO_LOOKUP, 200,
+                   {"product": "acme", "repo": "acme/widgets", "default_branch": "main", "code": "ACM"})
+
+    def paths(self):
+        return [r["path"] for r in self.stub.requests]
+
+    def test_discovery_is_cached_across_calls_and_items_are_not(self):
+        self.discovered()
+        self.serve_item("ACM-4", title="Cached", version=1)
+        first = self.run_items("show", "ACM-4", env={"AIJIRA_PRODUCT": None})
+        self.assertEqual(first.code, 0, first.err)
+        self.assertEqual(self.paths(), [REPO_LOOKUP] + ITEM_PATHS)
+        self.stub.requests.clear()
+        second = self.run_items("show", "ACM-4", env={"AIJIRA_PRODUCT": None})
+        self.assertEqual((second.code, second.out), (0, first.out), second.err)
+        self.assertEqual(self.paths(), ITEM_PATHS)
+        files = list(self.cache_dir().glob("*.json"))
+        self.assertEqual([json.loads(f.read_text(encoding="utf-8"))["path"] for f in files], [REPO_LOOKUP])
+
+    def test_products_list_is_cached_across_calls(self):
+        self.serve_item("ACM-4")
+        for _ in range(2):
+            self.assertEqual(self.run_items("show", "ACM-4").code, 0)
+        self.assertEqual([r["path"] for r in self.stub.preflight], [PRODUCTS])
+
+    def test_worktrees_of_one_clone_share_the_discovery_cache(self):
+        self.discovered()
+        self.serve_item("ACM-4")
+        run_git(self.repo, "-c", "user.email=t@example.com", "-c", "user.name=t",
+                "commit", "--allow-empty", "-qm", "init")
+        linked = self.repo.parent / "linked"
+        run_git(self.repo, "worktree", "add", "-q", str(linked))
+        self.assertEqual(self.run_items("show", "ACM-4", env={"AIJIRA_PRODUCT": None}).code, 0)
+        self.stub.requests.clear()
+        result = self.run_items("show", "ACM-4", env={"AIJIRA_PRODUCT": None}, cwd=linked)
+        self.assertEqual(result.code, 0, result.err)
+        self.assertEqual(self.paths(), ITEM_PATHS)
+
+    def test_show_after_an_out_of_band_change_is_fresh(self):
+        self.serve_item("ACM-4", title="Old", version=1)
+        self.assertIn("# ACM-4 Old", self.run_items("show", "ACM-4").out)
+        # Another worktree, agent or the server changes the item; this checkout made no write.
+        self.serve_item("ACM-4", title="New", version=2)
+        result = self.run_items("show", "ACM-4")
+        self.assertEqual(result.code, 0, result.err)
+        self.assertIn("# ACM-4 New", result.out)
+        self.assertIn("version: 2", result.out)
+
+    def test_show_after_a_failed_edit_is_fresh(self):
+        self.serve_item("ACM-4", title="V3", version=3)
+        self.assertEqual(self.run_items("show", "ACM-4").code, 0)
+        self.route("PATCH", "/api/agent/items/ACM-4", 409,
+                   {"error": "version conflict", "code": "VERSION_CONFLICT",
+                    "details": {"item": item("ACM-4", version=4)}})
+        self.serve_item("ACM-4", title="V4", version=4)
+        edit = self.run_items("edit", "ACM-4", "--version", "3", "--title", "X")
+        self.assertEqual(edit.code, 7, edit.err)
+        result = self.run_items("show", "ACM-4")
+        self.assertEqual(result.code, 0, result.err)
+        self.assertIn("# ACM-4 V4", result.out)
+        self.assertIn("version: 4", result.out)
+
+    def test_no_cache_flag_and_zero_ttl_bypass_the_discovery_cache(self):
+        self.discovered()
+        self.serve_item("ACM-4")
+        self.assertEqual(self.run_items("show", "ACM-4", env={"AIJIRA_PRODUCT": None}).code, 0)
+        for args, env in ((["--no-cache", "show", "ACM-4"], {}), (["show", "ACM-4"], {"AIJIRA_CACHE_TTL": "0"})):
+            with self.subTest(args=args, env=env):
+                self.stub.requests.clear()
+                result = self.run_items(*args, env=dict(env, AIJIRA_PRODUCT=None))
+                self.assertEqual(result.code, 0, result.err)
+                self.assertEqual(self.paths(), [REPO_LOOKUP] + ITEM_PATHS)
+
+    def test_cache_expiry_triggers_a_fresh_lookup(self):
+        self.discovered()
+        self.serve_item("ACM-4")
+        self.assertEqual(self.run_items("show", "ACM-4", env={"AIJIRA_PRODUCT": None}).code, 0)
+        files = list(self.cache_dir().glob("*.json"))
+        self.assertEqual(len(files), 1)
+        old_time = datetime.now(timezone.utc).timestamp() - 120
+        for f in files:
+            os.utime(f, (old_time, old_time))
+        self.stub.requests.clear()
+        self.assertEqual(self.run_items("show", "ACM-4", env={"AIJIRA_PRODUCT": None}).code, 0)
+        self.assertEqual(self.paths(), [REPO_LOOKUP] + ITEM_PATHS)
+
+    def test_activate_clears_the_discovery_cache(self):
+        self.discovered()
+        self.serve_item("ACM-4")
+        activate = "/api/agent/products/acme/activate"
+        for status, body in ((200, {"product": "acme", "code": "ACM"}),
+                             (409, {"error": "refused", "code": "ALREADY_MIGRATED"})):
+            with self.subTest(status=status):
+                self.assertEqual(self.run_items("show", "ACM-4", env={"AIJIRA_PRODUCT": None}).code, 0)
+                self.assertNotEqual(list(self.cache_dir().glob("*.json")), [])
+                self.route("POST", activate, status, body)
+                self.run_items("activate", "acme")
+                self.assertEqual(list(self.cache_dir().glob("*.json")), [])
+                self.stub.requests.clear()
+                self.assertEqual(self.run_items("show", "ACM-4", env={"AIJIRA_PRODUCT": None}).code, 0)
+                self.assertEqual(self.paths(), [REPO_LOOKUP] + ITEM_PATHS)
+
+    def test_corrupt_cache_file_falls_back_to_http_and_overwrites(self):
+        self.discovered()
+        self.serve_item("ACM-4")
+        self.assertEqual(self.run_items("show", "ACM-4", env={"AIJIRA_PRODUCT": None}).code, 0)
+        files = list(self.cache_dir().glob("*.json"))
+        self.assertEqual(len(files), 1)
+        for f in files:
+            f.write_bytes(b"{truncated-not-valid-json")
+        self.stub.requests.clear()
+        result = self.run_items("show", "ACM-4", env={"AIJIRA_PRODUCT": None})
+        self.assertEqual(result.code, 0, result.err)
+        self.assertEqual(self.paths(), [REPO_LOOKUP] + ITEM_PATHS)
+        for f in self.cache_dir().glob("*.json"):
+            self.assertEqual(json.loads(f.read_text(encoding="utf-8"))["path"], REPO_LOOKUP)
+
+    def test_state_dir_override_holds_the_cache_and_batches_stay_live(self):
+        for key in ("ACM-4", "ACM-5", "ACM-6"):
+            self.serve_item(key, title="Title " + key, version=1)
+        state_dir = self.repo.parent / "custom-state"
+        keys = ("ACM-4", "ACM-5", "ACM-6")
+        result = self.run_items("show", *keys, env={"HARNESS_STATE_DIR": str(state_dir)})
+        self.assertEqual(result.code, 0, result.err)
+        cdir = state_dir / "tickets-cache"
+        self.assertEqual(list(cdir.glob(".tmp-*")), [])
+        self.assertEqual([json.loads(f.read_text(encoding="utf-8"))["path"] for f in cdir.glob("*.json")],
+                         [PRODUCTS])
+        self.assertFalse(self.cache_dir().exists())
+        self.stub.requests.clear()
+        second = self.run_items("show", *keys, env={"HARNESS_STATE_DIR": str(state_dir)})
+        self.assertEqual((second.code, second.out), (0, result.out), second.err)
+        self.assertEqual(len(self.stub.requests), 6)
+
+
+def main():
+    suite = unittest.TestLoader().loadTestsFromModule(sys.modules[__name__])
+    result = unittest.TextTestRunner(stream=sys.stderr, verbosity=1).run(suite)
+    verdict = "PASS" if result.wasSuccessful() else "FAIL"
+    print(
+        "tickets-selftest: {} tests, {} failures, {} errors, {} skipped — {}".format(
+            result.testsRun, len(result.failures), len(result.errors), len(result.skipped), verdict
+        )
+    )
+    return 0 if result.wasSuccessful() else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

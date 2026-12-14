@@ -104,7 +104,7 @@ The V0015 migration will automatically install TimescaleDB and create the analyt
 
 ```bash
 # Build migration container
-docker build -t flyway-migrate -f dbmigrator.dockerfile .
+docker build -t flyway-migrate -f "$(git rev-parse --show-toplevel)/database/dbmigrator.dockerfile" "$(git rev-parse --show-toplevel)/database"
 
 # Run migrations
 docker run --platform linux/amd64 --rm \

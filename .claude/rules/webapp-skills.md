@@ -6,7 +6,7 @@ paths:
 
 # webapp: which rules skill applies
 
-Load the matching skill before writing or reviewing code here — `webapp/CLAUDE.md` is the summary, the skill is the contract.
+Load the matching skill before writing or reviewing code here — `webapp/AGENTS.md` is the summary, the skill is the contract.
 
 | Touching | Skill |
 |---|---|
@@ -19,4 +19,4 @@ Load the matching skill before writing or reviewing code here — `webapp/CLAUDE
 | focus, labels, landmarks, contrast | `frontend-a11y-rules` |
 | reviewing or auditing UI | `frontend-review-rules` |
 
-Implementation goes through `frontend-supervisor` (or `frontend-code-editor` for a single surgical edit to non-test source), never inline.
+Implementation goes through `frontend-supervisor` (a single surgical edit is a card with Shape `edit-existing`), never inline.

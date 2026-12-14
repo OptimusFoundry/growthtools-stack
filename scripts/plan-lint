@@ -1,0 +1,1255 @@
+#!/usr/bin/env python3
+"""Mechanical gate for a tech plan (docs/plans/*.md), run by plan-writer before hand-off and by
+plan-critic before it spends a single checker on judgment.
+
+Every check here was, before this script, a plan-critic finding that cost a NEEDS-WORK round — a
+~5-15 minute revise + re-gate loop for something a machine can decide: fabricated rule IDs, a
+mangled ticket-table header, an acceptance criterion no ticket maps to, a ticket row with no
+section. Plans are parsed with scripts/lib/ticket_corpus.py's own functions, so this lint and the ticket CLI can
+never disagree about what a plan says.
+
+A Depends-on target must sit in the same row of the head's `## Slices` table or an earlier one.
+With a Slices table, each non-canceled builder card sits in exactly one row. On a card plan, a
+builder card's `## Files` path without `(new)` must exist unless another card marks it `(new)`.
+With slices, that card must be in the same slice or an earlier one. Done and canceled cards skip
+the Files check. A `## Mirrors` `path#Symbol` in a Go or TS file must name a declaration in that
+file. If a card's `V<M>__<name>.sql` version already exists, a migration that ends `__<name>.sql`
+meets it, because the build may renumber it. Card text that tells a builder to run a command the builder Bash guard denies
+is a warning. More than PLAN_CARDS_WARN builder cards is a warning; more than PLAN_CARDS_MAX is an
+error.
+
+A plan's `**Epic:**` is an item key (`ACM-3`): its tickets live in Aijira, so the `## Tickets` key
+list is checked against the public API and the ticket checks run on each ticket's stored fields. An
+`EP-NNN`/`CH-NNN` header is a pre-cutover plan and fails with a single cutover error.
+
+Usage: scripts/plan-lint <plan.md> [--root <repo>]
+       scripts/plan-lint --fragments <slug> [--root <repo>] [--offline]
+Exit 0 clean (warnings allowed), 1 on any error, 2 on usage / unreadable plan / Aijira unreachable.
+Stdlib only.
+"""
+
+from __future__ import annotations
+
+import argparse
+import importlib.machinery
+import importlib.util
+import re
+import subprocess
+import sys
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE / "lib"))
+import aijira_client  # noqa: E402
+import ticket_corpus  # noqa: E402
+import waves  # noqa: E402
+
+
+def _load_plan_dag():
+    dag_path = HERE / "plan-dag"
+    if not dag_path.is_file():
+        return None
+    loader = importlib.machinery.SourceFileLoader("plan_dag_mod", str(dag_path))
+    spec = importlib.util.spec_from_loader("plan_dag_mod", loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+HARNESS_LAYERS = {"harness-config"}
+SPEC_DOC_RE = re.compile(r"\*\*(PRD|Brief):\*\*\s*`?([^\s`]+\.md)`?")
+NEAR_HEADER_RE = re.compile(r"^\|\s*Ticket\s*\|", re.IGNORECASE)
+PLACEHOLDER_RE = re.compile(r"\{next\}|\bTBD\b|\bTODO\b")
+# Only a version the plan *creates* is claimed — a migration file on the ticket's `**Files:**` line,
+# or "next/new migration V…" — never a precedent the plan cites, e.g. "closest to V0055__foo.sql".
+NEXT_MIGRATION_RE = re.compile(r"(?:next|new)\s+migration[^\n]{0,40}?\bV(\d{4})\b", re.IGNORECASE)
+FILES_MIGRATION_RE = re.compile(r"\bV(\d{4})(__[\w.-]+?\.sql)\b")
+MIRRORS_RE = re.compile(r"^\*\*Mirrors:\*\*(.*)$")
+MIRRORS_NEW_RE = re.compile(r"^new(?:\s*[—-]\s*(.*))?$")
+BACKTICKED_RE = re.compile(r"`([^`]+)`")
+REUSE_HINT = "name the closest existing code, or `new — <reason>`"
+FILE_SUFFIX_RE = re.compile(r"\.[A-Za-z0-9]{1,5}$")
+FILE_BULLET_RE = re.compile(r"^[-*]\s+`([^`]+)`\s*(\([^)]*\))?\s*$")
+GO_TEST_RE = re.compile(r"^Test\w+(/.+)?$")
+NO_HELPERS = {"", "-", "—", "none", "n/a", "na"}
+# Words that leave the builder a decision the plan should have made.
+DECISION_WORDS = ("appropriate", "as needed", "etc.", "if necessary", "handle errors")
+PACKAGE_ROOTS = {
+    "backend": ("services/", "platform/", "contracts/", "database/migrations"),
+    "frontend": ("webapp/src/",),
+}
+# A backend card may own up to 4 tightly coupled packages of one capability; a frontend card owns one folder.
+MAX_PACKAGES = {"backend": 4, "frontend": 1}
+# Enough to overlap the round trips of a typical plan without hammering Aijira.
+FETCH_WORKERS = 8
+SERVICE_PATH_RE = re.compile(r"^services/([^/\s`]+)(?:/|$)")
+BOUNDARY_ITEMS = (
+    ("Error code and HTTP/RPC status mapping", re.compile(r"error\s+code|status\s+mapping", re.I)),
+    ("Timeout and retry budget", re.compile(r"timeout|retry\s+budget", re.I)),
+    ("Max payload and stream limits", re.compile(r"payload|stream\s+limit", re.I)),
+    ("Auth, trace, and test-environment propagation", re.compile(r"auth.*trace|test[- ]?env|propagation", re.I)),
+    ("Graceful shutdown order and drain budget", re.compile(r"graceful\s+shutdown|drain\s+budget", re.I)),
+)
+LIST_MARKER_RE = re.compile(r"^(\s*)(?:\d+[.)]|[-*+])\s+(.*)$")
+BOLD_LABEL_RE = re.compile(r"^\*\*([^*]+)\*\*(.*)$")
+LABEL_SEP_RE = re.compile(r"[:—–]|\s+-\s+")
+BOUNDARY_HEADING_RE = re.compile(r"^cross-service boundaries\b", re.IGNORECASE)
+# Past epics of 52 to 73 cards ran slowly and drew the most plan-critic findings.
+PLAN_CARDS_WARN = 25
+PLAN_CARDS_MAX = 40
+PLAN_SIZE_HINT = "split the epic, or plan later slices after earlier ones are built"
+NEW_MARK_RE = re.compile(r"\bnew\b", re.IGNORECASE)
+SLICES_TITLE = "slices"
+# Commands that .claude/hooks/builder/builder-bash-guard.py denies a builder. Mirror sections are
+# existing code, not instructions, so they are not scanned.
+BLOCKED_COMMANDS = (
+    ("sed -i", re.compile(r"(?<![\w-])sed\s+(?:-\w+\s+)*-i")),
+    ("flyway", re.compile(r"(?<![\w-])flyway\s+(?:-\S+\s+)*(?:migrate|clean|info|validate|repair|baseline|undo)\b")),
+    ("docker", re.compile(r"(?<![\w-])docker(?:-compose)?\s+(?:compose|run|build|exec|ps|pull|push|start|stop|rm|logs|up|down|kill)\b")),
+    ("make test-up", re.compile(r"(?<![\w-])make\s+test-up\b")),
+    ("make test-down", re.compile(r"(?<![\w-])make\s+test-down\b")),
+    ("psql", re.compile(r"(?<![\w-])psql\b(?![\w-])")),
+    ("go mod tidy", re.compile(r"(?<![\w-])go\s+mod\s+tidy\b")),
+    ("go get", re.compile(r"(?<![\w-])go\s+get\b(?![\w-])")),
+    ("npm install", re.compile(r"(?<![\w-])npm\s+(?:install|i|ci|add)\b(?![\w-])")),
+    ("pnpm add", re.compile(r"(?<![\w-])pnpm\s+(?:add|install|i)\b(?![\w-])")),
+    ("git commit", re.compile(r"(?<![\w-])git\s+commit\b")),
+    ("git add", re.compile(r"(?<![\w-])git\s+add\b")),
+    ("git checkout", re.compile(r"(?<![\w-])git\s+checkout\b")),
+)
+UNSCANNED_SECTIONS = {"Mirrors", "Mirror code"}
+
+
+def mirror_path_exists(path, root):
+    if any(c in path for c in "*?["):
+        return any(root.glob(path.lstrip("/")))
+    return (root / path.lstrip("/")).exists()
+
+
+def check_mirrors(local, section, root):
+    """Flag tickets that don't name an exemplar; plan-critic judges whether `new` is justified."""
+    found = [m.group(1).strip() for l in section.splitlines() for m in [MIRRORS_RE.match(l.strip())] if m]
+    if not found:
+        return [f"{local}: missing **Mirrors:** line ({REUSE_HINT})"]
+    if len(found) > 1:
+        return [f"{local}: has {len(found)} **Mirrors:** lines; exactly one expected"]
+    value = found[0]
+    new = MIRRORS_NEW_RE.match(value)
+    if new:
+        if len((new.group(1) or "").split()) < 3:
+            return [f"{local}: **Mirrors:** `new` needs a reason of at least 3 words (`new — <reason>`)"]
+        return []
+    paths = BACKTICKED_RE.findall(value)
+    leftover = BACKTICKED_RE.sub("", value).replace(",", "").strip()
+    if not paths or leftover:
+        return [f"{local}: **Mirrors:** must be comma-separated backticked paths or `new — <reason>`, got `{value or '(empty)'}` ({REUSE_HINT})"]
+    errors = []
+    for raw in paths:
+        cited = raw.strip()
+        # Sibling forks live outside this repo, so their existence can't be checked here.
+        if cited.startswith(ticket_corpus.SIBLING_PREFIX):
+            continue
+        cited = re.sub(r":\d+(?:-\d+)?$", "", cited.split("#", 1)[0])
+        for p in ticket_corpus.expand_braces(cited):
+            if not mirror_path_exists(p, root):
+                errors.append(f"{local}: **Mirrors:** `{p}` does not exist in this repo")
+    return errors
+
+
+MIRROR_SYMBOL_EXTS = (".go", ".ts", ".tsx")
+
+
+def check_mirror_symbols(key, mirrors_text, root):
+    """Errors for each `path#Symbol` mirror whose Go or TS file has no declaration of Symbol.
+    Uses plan-assemble's own extraction. Other file types, and paths that do not exist, are left
+    to check_mirrors."""
+    errors = []
+    for spec, path, symbol in ticket_corpus.mirror_specs(mirrors_text):
+        if not symbol or Path(path).suffix.lower() not in MIRROR_SYMBOL_EXTS or any(c in path for c in "*?["):
+            continue
+        if not (root / path.lstrip("/")).is_file():
+            continue
+        try:
+            ticket_corpus.extract_symbol(root, spec)
+        except ticket_corpus.MirrorError:
+            errors.append(f"{key}: **Mirrors:** `{path}` has no declaration named `{symbol}`; fix the symbol or the path")
+    return errors
+
+
+def added_by_plan(root, keys, refs):
+    """(versions, file names) of the migration files a commit with a `Ticket:` trailer naming one
+    of `keys` added, from one `git log` over `refs`."""
+    built, names_added = set(), set()
+    if not keys:
+        return built, names_added
+    key_re = re.compile(r"\b(?:" + "|".join(re.escape(k) for k in keys) + r")\b")
+    try:
+        out = subprocess.run(
+            ["git", "-C", str(root), "log", *refs, "--diff-filter=A", "--name-only", "--format=%x1e%B%x1f",
+             "--", ticket_corpus.MIGRATIONS_REL],
+            capture_output=True, text=True, timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return built, names_added
+    if out.returncode != 0:
+        return built, names_added
+    for commit in out.stdout.split("\x1e")[1:]:
+        message, _, names = commit.partition("\x1f")
+        if any(l.startswith("Ticket:") and key_re.search(l) for l in message.splitlines()):
+            added = [n for n in names.split() if ticket_corpus.migration_version(n) is not None]
+            built |= {ticket_corpus.migration_version(n) for n in added}
+            names_added |= {Path(n).name for n in added}
+    return built, names_added
+
+
+def migration_suffix(name):
+    """`__<name>.sql` of a `V<N>__<name>.sql` file name, or None."""
+    match = re.match(r"^V\d+(__.+)$", Path(name).name)
+    return match.group(1) if match else None
+
+
+def check_migrations(rel, root, named_sections, errors, warnings):
+    if not (root / ticket_corpus.MIGRATIONS_REL).is_dir():
+        return
+    local, remote = ticket_corpus.migration_versions(root)
+    existing = set(local) | (remote or set())
+    latest = max(existing, default=0)
+    refs = ["HEAD"] + ([ticket_corpus.MAIN_REF] if remote is not None else [])
+    built, names_added = added_by_plan(root, [name for name, _s in named_sections], refs)
+    # The build may renumber V<M>__x.sql to V<N>__x.sql when M is taken, so a migration with the
+    # same `__x.sql` suffix on disk or added by the plan satisfies the card's V<M>__x.sql.
+    present = {migration_suffix(p.name) for p in local.values()} | {migration_suffix(n) for n in names_added}
+    present.discard(None)
+    claimed = {}
+    for name, section in named_sections:
+        files_lines = "\n".join(l for l in section.splitlines() if l.startswith("**Files:**"))
+        versions = [int(m.group(1)) for m in NEXT_MIGRATION_RE.finditer(section)]
+        suffixes = {}
+        for m in FILES_MIGRATION_RE.finditer(files_lines):
+            versions.append(int(m.group(1)))
+            suffixes.setdefault(int(m.group(1)), set()).add(m.group(2))
+        for v in sorted(set(versions)):
+            if v in built:
+                continue
+            if v in existing and suffixes.get(v, set()) & present:
+                continue
+            if v in existing:
+                errors.append(f"{rel}: {name} claims migration V{v:04d}, which already exists (latest is V{latest:04d})")
+            elif v > latest:
+                claimed.setdefault(v, set()).add(name)
+    for v, owners in sorted(claimed.items()):
+        if len(owners) > 1:
+            warnings.append(f"{rel}: V{v:04d} is named by {', '.join(sorted(owners))} — confirm they mean the same migration")
+    expected = list(range(latest + 1, latest + 1 + len(claimed)))
+    if claimed and sorted(claimed) != expected:
+        errors.append(f"{rel}: new migrations {', '.join(f'V{v:04d}' for v in sorted(claimed))} are not the next consecutive versions after V{latest:04d}")
+
+
+LATER_PARTS_RE = re.compile(r"^##\s+Later parts\s*$(.*?)(?=^##\s|\Z)", re.M | re.S | re.I)
+
+
+def later_part_acs(text):
+    """AC refs named under `## Later parts`: a later plan part covers them, so this part need not."""
+    match = LATER_PARTS_RE.search(text)
+    return set(ticket_corpus.AC_REF_RE.findall(match.group(1))) if match else set()
+
+
+def check_ac_coverage(text, rel, root, cited, errors, warnings, elsewhere=lambda: set()):
+    """`cited` is [(where, name, refs)], one per ticket's `ac_refs`.
+
+    An AC needs no ticket in this plan when `## Later parts` names it (a later part plans it) or
+    when `elsewhere()` returns it: the AC refs of the epic's other non-canceled tickets, which an
+    earlier part planned. `elsewhere` is called only when some AC is still uncovered."""
+    spec_match = SPEC_DOC_RE.search(text)
+    if spec_match:
+        kind, doc_rel = spec_match.group(1), spec_match.group(2)
+        doc = root / doc_rel
+        if doc.is_file():
+            acs = set(ticket_corpus.AC_REF_RE.findall(doc.read_text(encoding="utf-8")))
+            referenced = set()
+            for where, name, refs in cited:
+                referenced |= refs
+                for bad in sorted(refs - acs):
+                    errors.append(f"{where}: {name} cites {bad}, which {doc_rel} does not define")
+            missing = acs - referenced - later_part_acs(text)
+            if missing:
+                missing -= elsewhere()
+            for ac in sorted(missing, key=lambda a: int(a[2:])):
+                errors.append(f"{rel}: {ac} ({doc_rel}) maps to no ticket")
+        else:
+            errors.append(f"{rel}: {kind} `{doc_rel}` does not exist")
+    else:
+        warnings.append(f"{rel}: no **PRD:** or **Brief:** link — AC coverage not checked")
+
+
+def _extract_service(raw: str, root: Path | None = None, package_form: bool = False) -> str | None:
+    """`<svc>` from a `services/<svc>/...` path, or None. `<svc>` must be a directory segment: it is
+    followed by `/`, or it is a Package entry, or `services/<svc>/` exists under `root`. A segment with
+    a file suffix (`services/core.go`) is never a service."""
+    value = re.sub(r"^[-*]\s+", "", raw.strip()).strip("`")
+    match = SERVICE_PATH_RE.match(value)
+    if not match:
+        return None
+    svc = match.group(1)
+    if FILE_SUFFIX_RE.search(svc):
+        return None
+    if value.startswith(f"services/{svc}/") or package_form:
+        return svc
+    if root is not None and (root / "services" / svc).is_dir():
+        return svc
+    return None
+
+
+def touched_services(found, parsed, root: Path | None = None) -> set[str]:
+    """Distinct `<svc>` names from non-canceled tickets' `## Package` entries (or `## Files` fallback)."""
+    services: set[str] = set()
+    for key, _where, item in found:
+        if item.get("status") == "canceled":
+            continue
+        sections = (parsed.get(key) or {}).get("sections") or {}
+        pkg_lines = [l.strip() for l in sections.get("Package", "").splitlines() if l.strip()]
+        if pkg_lines:
+            for line in pkg_lines:
+                svc = _extract_service(line, root, package_form=True)
+                if svc:
+                    services.add(svc)
+            continue
+        for line in sections.get("Files", "").splitlines():
+            stripped = line.strip()
+            if not stripped:
+                continue
+            tokens = BACKTICKED_RE.findall(stripped) or re.sub(r"^[-*]\s+", "", stripped).split()[:1]
+            for token in tokens:
+                for expanded in ticket_corpus.expand_braces(token):
+                    svc = _extract_service(expanded, root)
+                    if svc:
+                        services.add(svc)
+    return services
+
+
+def _has_meaningful_text(text: str) -> bool:
+    return bool(re.sub(r"[\s:—–\-|*_`]+", "", text))
+
+
+def _indent(raw: str) -> int:
+    return len(raw) - len(raw.lstrip())
+
+
+def _split_label(text: str) -> tuple[str, str]:
+    """(label, value) of one item's first line: a bold label, or the text before `:`, `—`, `–` or
+    ` - `. With neither, the whole line is the label and the value is empty."""
+    bold = BOLD_LABEL_RE.match(text)
+    if bold:
+        label, rest = bold.group(1).strip(), bold.group(2)
+        parts = LABEL_SEP_RE.split(label, maxsplit=1)
+        if len(parts) > 1:
+            return parts[0], parts[1] + " " + rest
+        return label, rest
+    parts = LABEL_SEP_RE.split(text, maxsplit=1)
+    if len(parts) > 1:
+        return parts[0], parts[1]
+    return text, ""
+
+
+def _list_item_body(body_lines: list[str], fenced: list[bool], start: int, item_indent: int) -> str:
+    """The lines nested under the list item at `start`: blank lines, lines indented past the item's
+    marker, and fenced blocks whose opening fence is indented past it."""
+    collected = []
+    for j in range(start + 1, len(body_lines)):
+        raw = body_lines[j]
+        opens_block = fenced[j] and not fenced[j - 1]
+        if raw.strip() and (opens_block or not fenced[j]) and _indent(raw) <= item_indent:
+            break
+        collected.append(raw)
+    return "\n".join(collected)
+
+
+def _boundary_units(body_lines: list[str], fenced: list[bool]) -> list[tuple[str, str]]:
+    """(label, value) for every list item, table body row and `####`-or-deeper heading outside a
+    fence. Prose lines are not units, so an intro sentence naming every topic satisfies nothing."""
+    units: list[tuple[str, str]] = []
+    for i, raw in enumerate(body_lines):
+        if fenced[i]:
+            continue
+        stripped = raw.strip()
+        if not stripped:
+            continue
+        if stripped.startswith("|"):
+            if ticket_corpus.SEPARATOR_RE.match(stripped):
+                continue
+            if i + 1 < len(body_lines) and ticket_corpus.SEPARATOR_RE.match(body_lines[i + 1].strip()):
+                continue
+            cells = ticket_corpus.split_row_cells(raw)
+            label_idx = next((idx for idx, c in enumerate(cells) if c and not re.match(r"^\d+\.?$", c)), None)
+            if label_idx is not None:
+                units.append((cells[label_idx], " ".join(cells[label_idx + 1:])))
+            continue
+        heading = ticket_corpus.HEADING_RE.match(raw)
+        if heading:
+            if len(heading.group(1)) < 4:
+                continue
+            label, value = _split_label(heading.group(2))
+            level = len(heading.group(1))
+            below = []
+            for j in range(i + 1, len(body_lines)):
+                nxt = None if fenced[j] else ticket_corpus.HEADING_RE.match(body_lines[j])
+                if nxt and len(nxt.group(1)) <= level:
+                    break
+                below.append(body_lines[j])
+            units.append((label, value + "\n" + "\n".join(below)))
+            continue
+        lm = LIST_MARKER_RE.match(raw)
+        if lm:
+            label, value = _split_label(lm.group(2).strip())
+            units.append((label, value + "\n" + _list_item_body(body_lines, fenced, i, len(lm.group(1)))))
+    return units
+
+
+def _match_boundary_items(units: list[tuple[str, str]]) -> list[bool]:
+    """Which BOUNDARY_ITEMS a filled unit covers, with each unit covering at most one item (a
+    bipartite matching, so a label that names two topics still counts once)."""
+    candidates = [
+        [u for u, (label, value) in enumerate(units) if pattern.search(label) and _has_meaningful_text(value)]
+        for _label, pattern in BOUNDARY_ITEMS
+    ]
+    owner: dict[int, int] = {}
+
+    def assign(item: int, seen: set[int]) -> bool:
+        for unit in candidates[item]:
+            if unit in seen:
+                continue
+            seen.add(unit)
+            if unit not in owner or assign(owner[unit], seen):
+                owner[unit] = item
+                return True
+        return False
+
+    return [assign(item, set()) for item in range(len(BOUNDARY_ITEMS))]
+
+
+def check_cross_service_boundaries(text: str, rel: Path, svcs: set[str]) -> list[str]:
+    """Require the 5-item `### Cross-service boundaries` subsection under `## Shared contract`
+    whenever non-canceled tickets touch `>= 2` services."""
+    if len(svcs) < 2:
+        return []
+    lines = (text or "").splitlines()
+    heads = ticket_corpus.md_sections(text)
+    shared = next((h for h in heads if h["level"] == 2 and h["title"].strip().lower() == "shared contract"), None)
+    boundaries = None
+    if shared is not None:
+        boundaries = next(
+            (h for h in heads
+             if h["level"] == 3 and shared["start"] < h["start"] < shared["end"]
+             and BOUNDARY_HEADING_RE.match(h["title"].strip())),
+            None,
+        )
+    svc_list = ", ".join(sorted(svcs))
+    required = "; ".join(label for label, _ in BOUNDARY_ITEMS)
+    if boundaries is None:
+        return [
+            f"{rel}: tickets touch {len(svcs)} services ({svc_list}) — `## Shared contract` must include "
+            f"`### Cross-service boundaries` covering: {required}"
+        ]
+    body_lines = lines[boundaries["start"] + 1 : boundaries["end"]]
+    if not "\n".join(body_lines).strip():
+        return [
+            f"{rel}: tickets touch {len(svcs)} services ({svc_list}) — `### Cross-service boundaries` is empty; "
+            f"must cover: {required}"
+        ]
+    errors: list[str] = []
+    fenced = ticket_corpus.fence_flags(body_lines)
+    covered = _match_boundary_items(_boundary_units(body_lines, fenced))
+    for (label, _pattern), ok in zip(BOUNDARY_ITEMS, covered):
+        if not ok:
+            errors.append(f"{rel}: `### Cross-service boundaries` is missing `{label}`")
+    prose = "\n".join(line for line, in_fence in zip(body_lines, fenced) if not in_fence)
+    placeholders = list(dict.fromkeys(PLACEHOLDER_RE.findall(prose)))
+    if placeholders:
+        errors.append(
+            f"{rel}: `### Cross-service boundaries` still contains a placeholder ({', '.join(placeholders)})"
+        )
+    return errors
+
+
+def load_routing(root, tickets):
+    """routing.yml as the corpus reader parses it, or None when the repo has none or it is unreadable."""
+    path = root / ".claude" / "agents" / "routing.yml"
+    if not path.is_file():
+        return None
+    try:
+        return tickets.read_subset_yaml(path)
+    except tickets.SubsetError:
+        return None
+
+
+SHELL_RE = re.compile(r"go test|scripts/|\bnpm\s|\bnpx\s")
+SHELL_SPAN_RE = re.compile(r"`[^`]*(?<![\w-])(?:make|cd)\s[^`]*`")
+BOILERPLATE_RE = re.compile(
+    r"every behaviou?r line has a passing|\bgate\b[^.\n]{0,20}\bpasses\b|agents do not run", re.IGNORECASE)
+
+
+def fetch_server_rules(client, offline: bool = False) -> dict | None:
+    """Fetch machine-readable rules from `GET /api/public/rules?format=json` (AIJ-124).
+    Returns None cleanly when offline, unreachable, or on pre-AIJ-124 servers."""
+    if offline:
+        return None
+    try:
+        _, data = client.request("GET", "/api/public/rules?format=json")
+    except client.ApiError:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+GO_FUNC_BODY_RE = re.compile(r"^\s*func\s+(?:\([^)]+\)\s+)?[A-Za-z_]\w*\s*\([^)]*\)[^{]*\{", re.M)
+JSX_RETURN_RE = re.compile(r"^\s*return\s*\(\s*<[A-Za-z]", re.M)
+CALLERS_HEADING_RE = re.compile(r"^callers\b", re.IGNORECASE)
+UNCHANGED_RE = re.compile(r"\bunchanged\b", re.IGNORECASE)
+
+
+def check_callers_coverage(text: str, rel: Path, all_card_files: set[str]) -> list[str]:
+    """Verify every file listed under `### Callers` in `## Shared contract` is mapped to a card's
+    `## Files` / `extra_files` or explicitly marked `unchanged`."""
+    heads = ticket_corpus.md_sections(text)
+    callers = next((h for h in heads if h["level"] in (2, 3) and CALLERS_HEADING_RE.match(h["title"].strip())), None)
+    if callers is None:
+        return []
+    lines = text.splitlines()[callers["start"] + 1 : callers["end"]]
+    errors: list[str] = []
+    for raw in lines:
+        stripped = raw.strip()
+        if not stripped.startswith(("-", "*")):
+            continue
+        if UNCHANGED_RE.search(stripped):
+            continue
+        ticks = BACKTICKED_RE.findall(stripped)
+        if not ticks:
+            continue
+        target = ticks[0].strip().lstrip("/")
+        if "/" not in target and "." not in target:
+            continue
+        if target not in all_card_files:
+            errors.append(
+                f"{rel}: caller `{target}` under `### Callers` is not in any card's `## Files` "
+                "and is not marked `unchanged`"
+            )
+    return errors
+
+
+def check_structural_server_rules(key: str, title: str, body: str, card: dict, server_rules: dict | None) -> list[str]:
+    """Enforce structural Aijira rules locally, synced with `/api/public/rules?format=json` when available."""
+    errors: list[str] = []
+    sections = card["sections"]
+    sev_by_rule: dict[str, str] = {}
+    if isinstance(server_rules, dict):
+        for r in server_rules.get("rules") or []:
+            if isinstance(r, dict) and r.get("name"):
+                sev_by_rule[str(r["name"])] = str(r.get("severity") or "error").lower()
+
+    def is_error_rule(name: str) -> bool:
+        return sev_by_rule.get(name, "error") == "error"
+
+    if is_error_rule("title_missing") and not (title or "").strip():
+        errors.append(f"{key}: title_missing: ticket title is empty")
+
+    required_sections = ["Goal", "Acceptance"]
+    if isinstance(server_rules, dict) and isinstance(server_rules.get("card_sections"), list):
+        srv_req = [
+            str(s["name"]) for s in server_rules["card_sections"]
+            if isinstance(s, dict) and s.get("required") and s.get("name")
+        ]
+        if srv_req:
+            required_sections = srv_req
+    if is_error_rule("section_missing"):
+        by_lower = {k.lower(): v for k, v in sections.items()}
+        for req in required_sections:
+            if req.lower() not in by_lower or not by_lower[req.lower()].strip():
+                errors.append(f"{key}: section_missing [{req}]: required section `{req}` is missing or empty")
+
+    if is_error_rule("diff_or_function_body"):
+        non_mirror_body = "\n".join(
+            b for name, b in sections.items() if name not in UNSCANNED_SECTIONS
+        )
+        if GO_FUNC_BODY_RE.search(non_mirror_body) or JSX_RETURN_RE.search(non_mirror_body):
+            errors.append(f"{key}: diff_or_function_body: ticket embeds a Go function body or JSX")
+
+    if is_error_rule("shape_unknown") and isinstance(server_rules, dict) and card.get("shape"):
+        valid_shapes = server_rules.get("card_shapes") or server_rules.get("shapes")
+        if isinstance(valid_shapes, list) and valid_shapes and card["shape"] not in valid_shapes:
+            errors.append(f"{key}: shape_unknown: `{card['shape']}` not in server shapes {', '.join(valid_shapes)}")
+    return errors
+
+
+def check_acceptance(key, item, sections, tickets):
+    """Warnings only while the Acceptance table format settles."""
+    text = sections.get("Acceptance", "")
+    refs = sorted(set(tickets.AC_REF_RE.findall(" ".join(str(a) for a in item.get("ac_refs") or []))))
+    warns = []
+    rows = tickets.acceptance_rows(text)
+    if rows is None:
+        covered = set(tickets.AC_REF_RE.findall(text))
+    else:
+        covered = {ac for r in rows for ac in r["ac"]}
+        tests_sec = sections.get("Tests") if "Tests" in sections else sections.get("Key tests", "")
+        listed = tickets.table_first_column(tests_sec)
+        names = [n.strip("`") for n in listed[1]] if listed else []
+        for r in rows:
+            for name in r["proven_by"]:
+                if not tickets.proof_in_tests(name, names):
+                    warns.append(f"{key}: Acceptance row `{r['outcome'][:50]}` is proven by `{name}`, which the Tests table does not list; use a listed test or `manual: <who runs what>`")
+    for ref in refs:
+        if ref not in covered:
+            warns.append(f"{key}: ticket cites {ref} but Acceptance has no row for it")
+    if SHELL_RE.search(text) or SHELL_SPAN_RE.search(text):
+        warns.append(f"{key}: Acceptance holds a shell command; state the observable outcome and name the test that proves it")
+    for boiler in BOILERPLATE_RE.finditer(text):
+        warns.append(f"{key}: Acceptance says \"{boiler.group(0)}\"; the card-done hook already requires every named test to pass")
+    return warns
+
+
+def check_card(key, item, card, agent, tickets):
+    """Errors and warnings for one builder-routed ticket; returns (errors, warnings, packages).
+    Supports both legacy markdown cards and Planning v2 lean cards with structured fields."""
+    errors, warnings = [], []
+    sections = card["sections"]
+    shape = item.get("shape") or card["shape"]
+    side = tickets.agent_layer(agent)
+    if not shape:
+        errors.append(f"{key}: card has no `**Shape:**` line before the first heading")
+    elif shape not in tickets.SHAPES:
+        errors.append(f"{key}: Shape `{shape}` is not one of {', '.join(tickets.SHAPES)}")
+
+    packages = []
+    structured_pkgs = [str(p).strip().strip("`").rstrip("/") for p in (item.get("packages") or []) if str(p).strip()]
+    lines = [l.strip() for l in sections.get("Package", "").splitlines() if l.strip()]
+    raw_pkgs = lines if lines else structured_pkgs
+    limit = MAX_PACKAGES[side]
+    shape_hint = f"1 to {limit} repo-root-relative directories, one per line" if limit > 1 else "exactly one repo-root-relative directory"
+    if "Package" not in sections and not structured_pkgs:
+        errors.append(f"{key}: card has no `## Package` section")
+    elif not raw_pkgs or len(raw_pkgs) > limit:
+        errors.append(f"{key}: `## Package` must hold {shape_hint}, got `{' / '.join(raw_pkgs) or '(empty)'}`")
+    else:
+        bad = False
+        for line in raw_pkgs:
+            value = re.sub(r"^[-*]\s+", "", line).strip("`").rstrip("/")
+            if not value or " " in value or "," in value or FILE_SUFFIX_RE.search(value.rsplit("/", 1)[-1]):
+                errors.append(f"{key}: `## Package` must hold {shape_hint}, got `{line}`")
+                bad = True
+            elif not (value + "/").startswith(tuple(r.rstrip("/") + "/" for r in PACKAGE_ROOTS[side])):
+                roots = ", ".join(f"`{r}`" for r in PACKAGE_ROOTS[side])
+                errors.append(f"{key}: Package `{value}` must be under {roots}")
+                bad = True
+            elif value in packages:
+                errors.append(f"{key}: `## Package` lists `{value}` twice")
+                bad = True
+            else:
+                packages.append(value)
+        if bad:
+            packages = []
+
+    has_structured_scope = bool(structured_pkgs or item.get("extra_files"))
+    if "Files" not in sections and not has_structured_scope:
+        errors.append(f"{key}: card has no `## Files` section")
+    elif "Files" in sections:
+        bullets = [l.strip() for l in sections["Files"].splitlines() if l.strip()]
+        bad = [b for b in bullets if not FILE_BULLET_RE.match(b)]
+        if not bullets:
+            errors.append(f"{key}: `## Files` lists no paths")
+        for b in bad:
+            errors.append(f"{key}: Files bullet `{b[:70]}` must be one backticked path, optionally followed by `(new)`")
+
+    if side == "backend" and shape not in ("migration", "contract"):
+        tests_key = "Tests" if "Tests" in sections else ("Key tests" if "Key tests" in sections else None)
+        table = tickets.table_first_column(sections.get(tests_key, "")) if tests_key else None
+        if table is None or table[0].lower() != "name":
+            errors.append(f"{key}: a backend card needs a `## Tests` table whose first column is `name` (or `## Key tests`)")
+        else:
+            if not table[1]:
+                errors.append(f"{key}: `## {tests_key}` table has no rows")
+            for name in table[1]:
+                if not GO_TEST_RE.match(name.strip("`")):
+                    errors.append(f"{key}: Tests name `{name}` is not a Go test name (`TestX` or `TestX/subtest`)")
+        # Warnings only: a builder with no test mirror or helper names goes searching for them.
+        mirrors = sections.get("Mirrors", "")
+        structured_mirrors = " ".join(f"`{m}`" for m in (item.get("mirrors") or []))
+        all_mirrors = f"{mirrors}\n{structured_mirrors}"
+        if not any(path.endswith("_test.go") for _spec, path, _sym in tickets.mirror_specs(all_mirrors)):
+            warnings.append(f"{key}: backend card has no `_test.go#TestX` mirror; name the existing test the new tests copy")
+        helpers = tickets.table_column(sections.get(tests_key or "Tests", ""), "helpers")
+        if not any(h.strip("` ").lower() not in NO_HELPERS for h in helpers or []):
+            warnings.append(f"{key}: `## {tests_key or 'Tests'}` table names no fixture, test-kit helper or mock; add a `helpers` column")
+
+    warnings += check_acceptance(key, item, sections, tickets)
+
+    behavior = sections.get("Behavior", "")
+    for word in DECISION_WORDS:
+        if re.search(r"(?<![A-Za-z])" + re.escape(word) + r"(?![A-Za-z])", behavior, re.IGNORECASE):
+            warnings.append(f"{key}: Behavior says \"{word}\"; state the exact choice for the builder")
+    return errors, warnings, packages
+
+
+def file_bullets(card):
+    """(path, is_new) for each well-formed `## Files` bullet of a parsed card."""
+    out = []
+    for line in card["sections"].get("Files", "").splitlines():
+        match = FILE_BULLET_RE.match(line.strip())
+        if match:
+            out.append((match.group(1).strip(), bool(NEW_MARK_RE.search(match.group(2) or ""))))
+    return out
+
+
+def check_files_exist(key, card, root, created, slice_no=None):
+    """A Files path without `(new)` must exist, unless a card of the plan creates it. `created` maps
+    each `(new)` path to the earliest slice index that creates it (0 without slices). With
+    `slice_no`, only a card of that slice or an earlier one counts."""
+    errors = []
+    for path, is_new in file_bullets(card):
+        if is_new:
+            continue
+        for p in ticket_corpus.expand_braces(path):
+            if (root / p.lstrip("/")).exists():
+                continue
+            if p not in created:
+                errors.append(f"{key}: Files `{p}` does not exist and no card marks it `(new)`; mark it `(new)` or fix the path")
+            elif slice_no is not None and created[p] > slice_no:
+                errors.append(f"{key}: Files `{p}` does not exist and only a card of a later slice marks it `(new)`; "
+                              "move the creating card to this slice or an earlier one, or mark it `(new)` here")
+    return errors
+
+
+def check_blocked_commands(key, card):
+    """Warn when card text tells a builder to run a command the builder Bash guard denies."""
+    text = "\n".join(body for name, body in card["sections"].items() if name not in UNSCANNED_SECTIONS)
+    return [f"{key}: card tells the builder to run `{name}`; builders cannot run it, so move it to the supervisor or drop it"
+            for name, pattern in BLOCKED_COMMANDS if pattern.search(text)]
+
+
+SKELETON_ID_RE = re.compile(r"(?<![A-Za-z0-9-])[A-Z]{1,3}\d{1,3}(?![A-Za-z0-9.-])")
+
+
+def plan_slices(text, allow_skeleton=False):
+    """[(slice name, [keys])] from the head's `## Slices` table, in row order, or [] without one.
+    The first cell names the slice; every item key (or skeleton ID when allow_skeleton=True) in the
+    other cells belongs to it."""
+    head = next((h for h in ticket_corpus.md_sections(text)
+                 if h["level"] == 2 and h["title"].strip().lower() == SLICES_TITLE), None)
+    if head is None:
+        return []
+    lines = text.splitlines()[head["start"] + 1 : head["end"]]
+    rows = []
+    for i, line in enumerate(lines):
+        stripped = line.strip()
+        if not stripped.startswith("|") or ticket_corpus.SEPARATOR_RE.match(stripped):
+            continue
+        if i + 1 < len(lines) and ticket_corpus.SEPARATOR_RE.match(lines[i + 1].strip()):
+            continue
+        cells = ticket_corpus.split_row_cells(line)
+        if cells:
+            rest = " ".join(cells[1:])
+            keys = ticket_corpus.DEP_KEY_RE.findall(rest)
+            if allow_skeleton:
+                keys = list(dict.fromkeys(keys + SKELETON_ID_RE.findall(rest)))
+            rows.append((cells[0], keys))
+    return rows
+
+
+def slice_index(text, allow_skeleton=False):
+    """({key: (row index, slice name)} of each key's first slice row, {key: [slice names]})."""
+    where, names = {}, {}
+    for n, (name, keys) in enumerate(plan_slices(text, allow_skeleton=allow_skeleton)):
+        for key in dict.fromkeys(keys):
+            where.setdefault(key, (n, name))
+            names.setdefault(key, []).append(name)
+    return where, names
+
+
+def check_slice_order(text, deps, builder_keys=(), allow_skeleton=False):
+    """A card may depend only on a card of its own slice or an earlier one. With a `## Slices`
+    table, each key of `builder_keys` sits in exactly one slice row."""
+    where, names = slice_index(text, allow_skeleton=allow_skeleton)
+    errors = []
+    if names:
+        for key in builder_keys:
+            if key not in names:
+                errors.append(f"{key} is in no `## Slices` row; add it to one slice")
+            elif len(names[key]) > 1:
+                errors.append(f"{key} is in more than one slice ({', '.join(names[key])}); keep it in one")
+    for key, targets in deps.items():
+        if key not in where:
+            continue
+        for dep in targets:
+            if dep in where and where[dep][0] > where[key][0]:
+                errors.append(f"{key} (slice {where[key][1]}) depends on {dep} (slice {where[dep][1]}), a later slice; "
+                              "move one card or drop the link")
+    return errors
+
+
+SERIAL_SHARE = 0.7  # a chain this share of the slice's cards or more runs builders one at a time
+SERIAL_MIN = 4
+
+
+def check_serial_chain(cards, deps):
+    """Warn when most cards form one Depends-on chain: the supervisor then dispatches one builder
+    per wave. Two cards that share a Package or a Files path need no Depends-on link; scripts/waves
+    puts them in different waves. The transcript audit found 86% of supervisor waves ran a single builder."""
+    table = {key: packages for key, packages, _files in cards}
+    paths = {key: files for key, _packages, files in cards}
+    if len(table) < SERIAL_MIN:
+        return []
+    chain = waves.longest_chain(table, deps)
+    if len(chain) < SERIAL_SHARE * len(table):
+        return []
+    planned, _stuck = waves.schedule(table, deps, files=paths)
+    return [f"{len(chain)} of {len(table)} cards form one Depends-on chain ({' -> '.join(chain)}), "
+            f"so they build in {len(planned)} waves, mostly of one builder. Keep only real type, "
+            "migration and wiring dependencies; cards that share a Package need none"]
+
+
+class Unreachable(Exception):
+    pass
+
+
+def lint(plan: Path, text: str, root: Path, tickets, client, epic) -> tuple[list[str], list[str]]:
+    errors, warnings = [], []
+    lines = text.splitlines()
+    rel = plan.relative_to(root) if plan.is_relative_to(root) else plan
+
+    for i, line in enumerate(lines):
+        if NEAR_HEADER_RE.match(line.strip()):
+            errors.append(f"{rel}:{i + 1}: a plan holds no ticket table; the tickets live in Aijira")
+        elif tickets.TICKET_SECTION_RE.match(line):
+            errors.append(f"{rel}:{i + 1}: `{line.strip()}` is a ticket section; a v2 plan lists keys under `## Tickets`")
+
+    def fetch(key):
+        try:
+            _, detail = client.request("GET", f"/api/public/items/{key}")
+        except client.ApiError as exc:
+            if exc.code == 3:
+                return None
+            raise Unreachable(exc.message) from exc
+        return detail if isinstance(detail, dict) else {}
+
+    entries = tickets.plan_ticket_keys(text)
+    keys = [k for k, _, _ in entries]
+    wanted = list(dict.fromkeys([epic, *keys]))
+    with ThreadPoolExecutor(max_workers=FETCH_WORKERS) as pool:
+        fetched = dict(zip(wanted, pool.map(fetch, wanted)))
+
+    head = fetched[epic]
+    if head is None:
+        errors.append(f"{rel}: header epic {epic} does not exist in Aijira")
+        return errors, warnings
+    if head.get("kind") != "epic":
+        errors.append(f"{rel}: header epic {epic} is a {head.get('kind')}, not an epic")
+        return errors, warnings
+    plan_path = head.get("plan_path") or ""
+    if plan_path != str(rel):
+        warnings.append(f"{rel}: {epic} plan_path is `{plan_path or '(empty)'}`, not this plan")
+
+    listed = tickets.tickets_list_lines(text)
+    if listed is None:
+        errors.append(f"{rel}: no `## Tickets` section listing the epic's ticket keys")
+        listed = []
+    for lineno, line in listed:
+        if not tickets.TICKET_LIST_RE.match(line):
+            errors.append(f"{rel}:{lineno}: `{line}` is not a `<n>. <KEY> — <title>` ticket line")
+    for dup in sorted(k for k, n in Counter(keys).items() if n > 1):
+        errors.append(f"{rel}: {dup} is listed more than once")
+
+    registry = tickets.load_rule_registry(root)
+    found, seen = [], set()
+    for key, _, lineno in entries:
+        if key in seen:
+            continue
+        seen.add(key)
+        where = f"{rel}:{lineno}"
+        item = fetched[key]
+        if item is None:
+            errors.append(f"{where}: {key} does not exist in Aijira")
+            continue
+        if item.get("kind") not in tickets.TICKET_KINDS:
+            errors.append(f"{where}: {key} is a {item.get('kind')}, not a ticket")
+            continue
+        parent = (item.get("parent_ref") or {}).get("key")
+        if parent != epic:
+            errors.append(f"{where}: {key} belongs to {parent or 'no epic'}, not {epic}")
+        if item.get("status") == "canceled":
+            warnings.append(f"{where}: {key} is canceled")
+        found.append((key, where, item))
+
+    for child in head.get("children") or []:
+        ckey = (child or {}).get("key")
+        if ckey and ckey not in seen:
+            warnings.append(f"{rel}: {ckey} is a ticket of {epic} the `## Tickets` list omits")
+
+    routing = load_routing(root, tickets)
+    cards = []
+    parsed = {key: tickets.parse_card(item.get("body") or "") for key, _w, item in found}
+    # A plan written before cards has no Shape line anywhere; it keeps its old checks only.
+    card_plan = any(item.get("shape") or card["shape"] for (_k, _w, item), card in zip(found, parsed.values()))
+    deps = {key: [(d or {}).get("key") for d in item.get("blocked_by") or []] for key, _w, item in found}
+    where_slice, _names = slice_index(text)
+    sliced = bool(where_slice)
+    created = {}
+    for key, _w, item in found:
+        if item.get("status") == "canceled":
+            continue
+        at = where_slice.get(key, (0,))[0] if sliced else 0
+        for path, is_new in file_bullets(parsed[key]):
+            if is_new:
+                for p in ticket_corpus.expand_braces(path):
+                    created[p] = min(created.get(p, at), at)
+    builders, builder_keys = 0, []
+    for key, where, item in found:
+        agent = tickets.resolve_executor(item.get("layer"), routing) if routing else None
+        if not card_plan or not tickets.is_builder_agent(agent):
+            continue
+        status = item.get("status")
+        if status != "canceled":
+            builders += 1
+            builder_keys.append(key)
+        card_errors, card_warns, packages = check_card(key, item, parsed[key], agent, tickets)
+        # A done card's files may since have moved; a canceled card is never built.
+        if status not in ("done", "canceled"):
+            slice_no = where_slice[key][0] if key in where_slice else None
+            card_errors += check_files_exist(key, parsed[key], root, created, slice_no)
+        card_warns += check_blocked_commands(key, parsed[key])
+        errors += [f"{rel}: {e}" for e in card_errors]
+        warnings += [f"{rel}: {w}" for w in card_warns]
+        if packages and status not in ("done", "canceled"):
+            cards.append((key, packages, [p for path, _new in file_bullets(parsed[key])
+                                          for p in ticket_corpus.expand_braces(path)]))
+    warnings += [f"{rel}: {w}" for w in check_serial_chain(cards, deps)]
+    if builders > PLAN_CARDS_MAX:
+        errors.append(f"{rel}: plan has {builders} builder cards, more than {PLAN_CARDS_MAX}; {PLAN_SIZE_HINT}")
+    elif builders > PLAN_CARDS_WARN:
+        warnings.append(f"{rel}: plan has {builders} builder cards, more than {PLAN_CARDS_WARN}; {PLAN_SIZE_HINT}")
+    errors += [f"{rel}: {e}" for e in check_slice_order(text, deps, builder_keys)]
+
+    named = []
+    for key, where, item in found:
+        body = tickets.labels_from_body(item.get("body") or "")
+        named.append((key, body))
+        placeholder = PLACEHOLDER_RE.search(body)
+        if placeholder:
+            errors.append(f"{rel}: {key} body still contains a placeholder ({placeholder.group(0)})")
+        warnings += [f"{rel}: {e}" for e in check_mirrors(key, body, root)]
+        if item.get("status") not in ("done", "canceled"):
+            mirrors = (parsed.get(key) or {}).get("sections", {}).get("Mirrors", "")
+            errors += [f"{rel}: {e}" for e in check_mirror_symbols(key, mirrors, root)]
+        rules = [str(r) for r in item.get("rules") or []]
+        if not rules:
+            if str(item.get("layer") or "").strip().lower() not in HARNESS_LAYERS:
+                errors.append(f"{rel}: {key} has no rules; a non-harness-config ticket needs qualified `<skill>:<ID>` rule IDs")
+            continue
+        _, unknown = tickets.resolve_rules(rules, registry)
+        for miss in unknown:
+            errors.append(f"{rel}: {key} Rules: UNKNOWN {miss}")
+
+    cited = [(where, key, set(tickets.AC_REF_RE.findall(" ".join(str(a) for a in item.get("ac_refs") or [])))) for key, where, item in found]
+    def other_parts_acs():
+        """AC refs of the epic's non-canceled tickets that this plan does not list (earlier parts)."""
+        others = [c.get("key") for c in head.get("children") or [] if (c or {}).get("key") and c.get("key") not in seen]
+        if not others:
+            return set()
+        with ThreadPoolExecutor(max_workers=FETCH_WORKERS) as pool:
+            items = list(pool.map(fetch, others))
+        refs = set()
+        for other in items:
+            if other and other.get("status") != "canceled":
+                refs |= set(tickets.AC_REF_RE.findall(" ".join(str(a) for a in other.get("ac_refs") or [])))
+        return refs
+
+    check_ac_coverage(text, rel, root, cited, errors, warnings, other_parts_acs)
+    errors += check_cross_service_boundaries(text, rel, touched_services(found, parsed, root))
+    all_card_files: set[str] = set()
+    for key, _w, item in found:
+        if item.get("status") == "canceled":
+            continue
+        for p, _is_new in file_bullets(parsed[key]):
+            for exp in ticket_corpus.expand_braces(p):
+                all_card_files.add(exp.lstrip("/"))
+        for ef in item.get("extra_files") or []:
+            all_card_files.add(str(ef).lstrip("/"))
+    errors += check_callers_coverage(text, rel, all_card_files)
+    # Run Go import-graph DAG check if Go packages exist under root.
+    dag_cards = [
+        {"id": key, "packages": pkgs, "extra_files": fls, "depends_on": deps.get(key, [])}
+        for key, pkgs, fls in cards
+    ]
+    if dag_cards:
+        plan_dag = _load_plan_dag()
+        import_graph = plan_dag.load_go_import_graph(root) if plan_dag is not None else {}
+        if plan_dag is not None and import_graph:
+            dag_res = plan_dag.analyze_dag(dag_cards, import_graph, check_mode=True)
+            for m in dag_res["missing_deps"]:
+                errors.append(
+                    f"{rel}: {m['card']} imports a Go package owned by {m['requires']} "
+                    f"but does not depend on {m['requires']}"
+                )
+            if dag_res["stuck"]:
+                errors.append(f"{rel}: dependency cycle involving: {', '.join(dag_res['stuck'])}")
+    check_migrations(rel, root, named, errors, warnings)
+    return errors, warnings
+
+
+def _promote_fragment_section(section: str) -> tuple[str, list[str], str]:
+    """Promote `###` sub-headings to `##` and extract title + `**Rules:**` from a fragment section."""
+    lines = section.splitlines()
+    title_match = re.match(r"^##\s+[A-Z]{1,3}\d{1,3}\s*—\s*(.+?)\s*$", lines[0]) if lines else None
+    title = title_match.group(1) if title_match else (lines[0].lstrip("# ") if lines else "")
+    out, rules_lines, seen_sub = [], [], False
+    for line, fenced in zip(lines[1:], ticket_corpus.fence_flags(lines[1:])):
+        if not fenced and re.match(r"^###(?=\s)", line):
+            seen_sub = True
+            line = line[1:]
+        elif not fenced and not seen_sub and line.startswith("**Rules:**"):
+            rules_lines.append(line)
+            continue
+        elif not fenced:
+            rm = ticket_corpus.RULES_LINE_RE.match(line.strip())
+            if rm and ticket_corpus.is_rule_decl(ticket_corpus.split_rule_ids(rm.group(1))):
+                rules_lines.append("**Rules:** " + rm.group(1))
+                continue
+        out.append(line)
+    rules = list(dict.fromkeys(ticket_corpus.parse_rule_decl("\n".join(rules_lines))))
+    return title, rules, "\n".join(out).strip("\n")
+
+
+def _split_fragment_sections(text: str, source: str, into: dict, errors: list) -> None:
+    current, buf = None, []
+    lines = text.splitlines() + ["## END"]
+    flags = ticket_corpus.fence_flags(lines[:-1]) + [False]
+    for line, fenced in zip(lines, flags):
+        if not fenced and ticket_corpus.SECTION_END_RE.match(line):
+            if current:
+                if current in into:
+                    errors.append(f"{current} is written in both {into[current][0]} and {source}")
+                else:
+                    into[current] = (source, "\n".join(buf).strip("\n"))
+            m = ticket_corpus.TICKET_SECTION_RE.match(line)
+            current, buf = (m.group(1) if m else None), [line]
+            if not m and line != "## END" and line.strip():
+                errors.append(f"{source}: heading `{line.strip()}` is not a `## <ID> — <title>` ticket section")
+        elif current:
+            buf.append(line)
+
+
+def lint_fragments(slug: str, root: Path, tickets, client, offline: bool = False) -> tuple[list[str], list[str]]:
+    """Offline pre-assemble validation for `docs/plans/.fragments/<slug>/`."""
+    errors, warnings = [], []
+    frag_dir = root / "docs" / "plans" / ".fragments" / slug
+    head_path = frag_dir / "_head.md"
+    if not head_path.is_file():
+        return [f"docs/plans/.fragments/{slug}/_head.md not found"], []
+
+    rel = head_path.relative_to(root) if head_path.is_relative_to(root) else head_path
+    head_text = head_path.read_text(encoding="utf-8")
+    epic = tickets.plan_header_epic(head_text)
+    if not epic or tickets.V1_EPIC_RE.match(epic) or not tickets.ITEM_KEY_RE.match(epic):
+        errors.append(f"{rel}: header has no `**Epic:** <KEY>` item key (got {epic or 'nothing'})")
+
+    rows, table_warns = tickets.parse_plan_tables(head_path, root)
+    errors += [f"{w.source}: {w.kind} — {w.detail}" for w in table_warns if w.kind != "tableless plan"]
+    sections: dict[str, tuple[str, str]] = {}
+    for frag in sorted(p for p in frag_dir.glob("*.md") if p.name != "_head.md"):
+        _split_fragment_sections(frag.read_text(encoding="utf-8"), frag.name, sections, errors)
+
+    order = [r.local for r in rows]
+    for tid in order:
+        if tid not in sections:
+            errors.append(f"{rel}: {tid} is in the ticket table but no fragment writes its section")
+    for tid in sections:
+        if tid not in order:
+            errors.append(f"{rel}: {tid} has a section ({sections[tid][0]}) but no row in the ticket table")
+    for row in rows:
+        if epic and row.epic != epic:
+            errors.append(f"{rel}: {row.local} Epic cell `{row.epic}` does not match header `{epic}`")
+
+    server_rules = fetch_server_rules(client, offline=offline)
+    registry = tickets.load_rule_registry(root)
+    routing = load_routing(root, tickets)
+
+    found, parsed, deps = [], {}, {}
+    named, cited = [], []
+    all_card_files: set[str] = set()
+    for row in rows:
+        if row.local not in sections:
+            continue
+        src_name, raw_sec = sections[row.local]
+        title, rules, body = _promote_fragment_section(raw_sec)
+        local_deps, key_deps, dep_warns = tickets.parse_deps_v2(row.deps_cell)
+        for w in dep_warns:
+            warnings.append(f"{rel}: {row.local} {w.detail}")
+        ac_list = tickets.AC_REF_RE.findall(row.ac_refs)
+        item = {
+            "key": row.local,
+            "kind": "task",
+            "title": title,
+            "body": body,
+            "layer": row.layer,
+            "rules": rules,
+            "ac_refs": ac_list,
+            "status": "ready",
+        }
+        card = tickets.parse_card(body)
+        found.append((row.local, f"{src_name}:{row.local}", item))
+        parsed[row.local] = card
+        deps[row.local] = local_deps + key_deps
+
+        # Structural rules (synced with Aijira /api/public/rules?format=json when available)
+        errors += [f"{rel}: {e}" for e in check_structural_server_rules(row.local, title, body, card, server_rules)]
+
+        # Contract refs must resolve in _head.md
+        for miss_ref in tickets.validate_contract_refs(body, head_text):
+            errors.append(f"{rel}: {row.local} Contract refs: `{miss_ref}` names nothing in the plan head")
+
+        # Placeholders, mirrors, rules
+        labeled = tickets.labels_from_body(body)
+        named.append((row.local, labeled))
+        placeholder = PLACEHOLDER_RE.search(labeled)
+        if placeholder:
+            errors.append(f"{rel}: {row.local} body still contains a placeholder ({placeholder.group(0)})")
+        warnings += [f"{rel}: {e}" for e in check_mirrors(row.local, labeled, root)]
+        mirrors_sec = card["sections"].get("Mirrors", "")
+        errors += [f"{rel}: {e}" for e in check_mirror_symbols(row.local, mirrors_sec, root)]
+        if not rules:
+            if str(row.layer or "").strip().lower() not in HARNESS_LAYERS:
+                errors.append(f"{rel}: {row.local} has no rules; a non-harness-config ticket needs qualified `<skill>:<ID>` rule IDs")
+        else:
+            _, unknown = tickets.resolve_rules(rules, registry)
+            for miss in unknown:
+                errors.append(f"{rel}: {row.local} Rules: UNKNOWN {miss}")
+
+        cited.append((f"{src_name}:{row.local}", row.local, set(ac_list)))
+        for p, _is_new in file_bullets(card):
+            for exp in ticket_corpus.expand_braces(p):
+                all_card_files.add(exp.lstrip("/"))
+
+    # Card checks, file existence, slices, DAG
+    card_plan = any(card["shape"] for card in parsed.values())
+    where_slice, _names = slice_index(head_text, allow_skeleton=True)
+    sliced = bool(where_slice)
+    created = {}
+    for key, _w, _item in found:
+        at = where_slice.get(key, (0,))[0] if sliced else 0
+        for path, is_new in file_bullets(parsed[key]):
+            if is_new:
+                for p in ticket_corpus.expand_braces(path):
+                    created[p] = min(created.get(p, at), at)
+
+    cards_for_dag = []
+    builders, builder_keys = 0, []
+    for key, _where, item in found:
+        agent = tickets.resolve_executor(item.get("layer"), routing) if routing else None
+        raw_pkgs = [
+            re.sub(r"^[-*]\s+", "", l.strip()).strip("`").rstrip("/")
+            for l in parsed[key]["sections"].get("Package", "").splitlines()
+            if l.strip()
+        ]
+        fls = [p for path, _new in file_bullets(parsed[key]) for p in ticket_corpus.expand_braces(path)]
+        if not card_plan or (routing and not tickets.is_builder_agent(agent)):
+            if raw_pkgs:
+                cards_for_dag.append((key, raw_pkgs, fls))
+            continue
+        builders += 1
+        builder_keys.append(key)
+        if agent:
+            card_errors, card_warns, pkgs = check_card(key, item, parsed[key], agent, tickets)
+            slice_no = where_slice[key][0] if key in where_slice else None
+            card_errors += check_files_exist(key, parsed[key], root, created, slice_no)
+            card_warns += check_blocked_commands(key, parsed[key])
+            errors += [f"{rel}: {e}" for e in card_errors]
+            warnings += [f"{rel}: {w}" for w in card_warns]
+        else:
+            pkgs = raw_pkgs
+        if pkgs:
+            cards_for_dag.append((key, pkgs, fls))
+
+    warnings += [f"{rel}: {w}" for w in check_serial_chain(cards_for_dag, deps)]
+    if builders > PLAN_CARDS_MAX:
+        errors.append(f"{rel}: plan has {builders} builder cards, more than {PLAN_CARDS_MAX}; {PLAN_SIZE_HINT}")
+    elif builders > PLAN_CARDS_WARN:
+        warnings.append(f"{rel}: plan has {builders} builder cards, more than {PLAN_CARDS_WARN}; {PLAN_SIZE_HINT}")
+    errors += [f"{rel}: {e}" for e in check_slice_order(head_text, deps, builder_keys, allow_skeleton=True)]
+
+    # Run plan-dag verification on fragment cards (Go import graph, overlaps, cycles)
+    dag_input = [
+        {"id": key, "packages": pkgs, "extra_files": fls, "depends_on": deps.get(key, [])}
+        for key, pkgs, fls in cards_for_dag
+    ]
+    if dag_input:
+        plan_dag = _load_plan_dag()
+        if plan_dag is not None:
+            import_graph = plan_dag.load_go_import_graph(root)
+            dag_res = plan_dag.analyze_dag(dag_input, import_graph, check_mode=True)
+            for err in dag_res["errors"]:
+                errors.append(f"{rel}: plan-dag: {err}")
+
+    check_ac_coverage(head_text, rel, root, cited, errors, warnings)
+    errors += check_cross_service_boundaries(head_text, rel, touched_services(found, parsed, root))
+    errors += check_callers_coverage(head_text, rel, all_card_files)
+    check_migrations(rel, root, named, errors, warnings)
+    return errors, warnings
+
+
+def main(argv) -> int:
+    parser = argparse.ArgumentParser(prog="plan-lint", description="Mechanical gate for a tech plan.")
+    parser.add_argument("plan", nargs="?", help="Path to assembled plan (docs/plans/<file>.md)")
+    parser.add_argument("--fragments", help="Validate fragment set docs/plans/.fragments/<slug>/ offline before assemble")
+    parser.add_argument("--offline", action="store_true", help="Skip Aijira /api/public/rules?format=json sync in --fragments mode")
+    parser.add_argument("--root", help="repo root (default: the plan's git toplevel, else this script's repo)")
+    args = parser.parse_args(argv)
+
+    if bool(args.plan) == bool(args.fragments):
+        print("usage: scripts/plan-lint <plan.md> [--root DIR] | scripts/plan-lint --fragments <slug> [--root DIR] [--offline]", file=sys.stderr)
+        return 2
+
+    root = Path(args.root).resolve() if args.root else HERE.parent
+
+    if args.fragments:
+        frag_head = root / "docs" / "plans" / ".fragments" / args.fragments / "_head.md"
+        if not frag_head.is_file():
+            print(f"plan-lint: fragment head not found: {frag_head}", file=sys.stderr)
+            return 2
+        errors, warnings = lint_fragments(args.fragments, root, ticket_corpus, aijira_client, offline=args.offline)
+        for w in warnings:
+            print(f"WARN  {w}")
+        for e in errors:
+            print(f"ERROR {e}")
+        print(f"plan-lint: {len(errors)} error(s), {len(warnings)} warning(s)")
+        return 1 if errors else 0
+
+    plan = Path(args.plan).resolve()
+    if not plan.is_file():
+        print(f"plan-lint: no such plan: {args.plan}", file=sys.stderr)
+        return 2
+    try:
+        text = plan.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        print(f"plan-lint: cannot read {args.plan}: {exc}", file=sys.stderr)
+        return 2
+    epic = ticket_corpus.plan_header_epic(text)
+    rel = plan.relative_to(root) if plan.is_relative_to(root) else plan
+    warnings = []
+    if epic and ticket_corpus.V1_EPIC_RE.match(epic):
+        errors = [f"{rel}: header epic {epic} is a pre-cutover id; the plan must be cut over to an Aijira epic key (`**Epic:** ACM-3`)"]
+    elif not epic or not ticket_corpus.ITEM_KEY_RE.match(epic):
+        errors = [f"{rel}: header has no `**Epic:** <KEY>` item key (got {epic or 'nothing'})"]
+    else:
+        try:
+            errors, warnings = lint(plan, text, root, ticket_corpus, aijira_client, epic)
+        except Unreachable as exc:
+            print(f"plan-lint: cannot check a plan without Aijira ({aijira_client.base_url()}): {exc}", file=sys.stderr)
+            return 2
+    for w in warnings:
+        print(f"WARN  {w}")
+    for e in errors:
+        print(f"ERROR {e}")
+    print(f"plan-lint: {len(errors)} error(s), {len(warnings)} warning(s)")
+    return 1 if errors else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

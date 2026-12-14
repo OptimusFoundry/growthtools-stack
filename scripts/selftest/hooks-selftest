@@ -1,0 +1,2089 @@
+#!/usr/bin/env python3
+"""Selftest for the Claude Code hooks under .claude/hooks/ and the .githooks/commit-msg hook.
+
+Runs each hook as Claude Code does — JSON on stdin, decision on stdout — against a throwaway
+git repo, so the tests exercise the real subprocess boundary rather than imported functions.
+A hook that reads files beside itself (routing.yml, a package for a pass stamp) runs as a copy in
+a temp root with its own fixtures, so the suite passes in the bare harness repo. One failing or
+crashing check never stops the others.
+"""
+
+from __future__ import annotations
+
+import http.server
+import importlib.util
+import json
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import traceback
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent.parent
+HOOKS = ROOT / ".claude" / "hooks"
+GUARD = HOOKS / "guards" / "bash-write-guard.py"
+
+DENY = [
+    "cat <<EOF > notes.md\nhello > world\nEOF",
+    "echo hi > probe.txt",
+    "echo hi >> src/a.go",
+    "go test ./... 2> out.log",
+    "printf x | tee src/a.go",
+    "printf x | tee -a /tmp/ok.txt src/a.go",
+    "sed -i '' 's/a/b/' src/a.go",
+    "sed -i.bak 's/a/b/' src/a.go",
+    "perl -pi -e 's/a/b/' src/a.go",
+    "patch -p1 < fix.diff",
+    "cd . && echo x > probe.txt",
+    "echo x &> both.log",
+    "python3 - <<'EOF'\np='src/a.go'\ns=open(p).read()\nopen(p,'w').write(s.replace('a','b'))\nEOF",
+    "python3 - <<'EOF'\nfrom pathlib import Path\nPath('src/a.go').write_text('x')\nEOF",
+    "/usr/local/bin/python3.13 -c \"open('src/a.go','a').write('x')\"",
+    "node -e \"require('fs').writeFileSync('src/a.go','x')\"",
+    "cd src && python3 - <<EOF\nopen('a.go','w').write('x')\nEOF",
+    "cd src && echo x > b.go",
+]
+ALLOW = [
+    "go test ./... 2>&1 | tail -40",
+    "go build ./... > /dev/null",
+    "echo hi > /tmp/hooks-selftest-scratch.txt",
+    "echo hi > \"$TMPDIR/x\"",
+    "cat <<'EOF' > /tmp/hooks-selftest-body.md\nsee > src/a.go\nEOF",
+    "git commit -m 'a > b'",
+    "sed -n 1,20p src/a.go",
+    "sed 's/a/b/' src/a.go",
+    "gofmt -w src/a.go",
+    "patch --dry-run -p1 < fix.diff",
+    "grep -rn '>' src",
+    "echo 'unbalanced",
+    "",
+    "python3 - <<'EOF'\nprint(open('src/a.go').read())\nEOF",
+    "python3 - <<'EOF'\nimport json\njson.dump({}, open('/tmp/hooks-selftest-out.json','w'))\nEOF",
+    "S=/tmp/hooks-selftest; python3 - \"$S\" <<'EOF'\nimport sys\nopen(sys.argv[1]+'/out.txt','w').write('x')\nEOF",
+    "python3 -c \"import tempfile; open(tempfile.mktemp(),'w').write('x')\"",
+    "python3 scripts/report.py > /dev/null",
+    "cd /tmp && echo x > hooks-selftest-probe.txt",
+    "cd /tmp; cat > hooks-selftest-probe.py <<'EOF'\nprint(1)\nEOF",
+]
+
+
+def run_hook(script: Path, payload, *argv, state: Path | None = None, **env) -> dict:
+    """Pipe payload (a dict, or raw text) into a hook. Returns its JSON answer, {} for silence,
+    or {"exit": code, "stderr": text} when it exits non-zero or prints something other than JSON."""
+    full = dict(os.environ, **env)
+    if state is not None:
+        full["HARNESS_STATE_DIR"] = str(state)
+    raw = payload if isinstance(payload, str) else json.dumps(payload)
+    out = subprocess.run([sys.executable, str(script), *argv], input=raw, capture_output=True,
+                         text=True, env=full, timeout=60)
+    if out.returncode != 0:
+        return {"exit": out.returncode, "stderr": out.stderr}
+    try:
+        answer = json.loads(out.stdout) if out.stdout.strip() else {}
+    except ValueError:
+        return {"exit": "non-JSON stdout", "stderr": out.stdout}
+    if not within_cap(answer):
+        return {"exit": "context over 10,000 characters", "stderr": out.stdout[:200]}
+    return answer
+
+
+def within_cap(out) -> bool:
+    """CTX-55: additionalContext and systemMessage each stay under 10,000 characters."""
+    if not isinstance(out, dict):
+        return True
+    hso = out.get("hookSpecificOutput") if isinstance(out.get("hookSpecificOutput"), dict) else {}
+    texts = [hso.get("additionalContext"), hso.get("systemMessage"), out.get("systemMessage")]
+    return all(len(t) <= 10_000 for t in texts if isinstance(t, str))
+
+
+def decision(out: dict) -> str:
+    if "exit" in out:
+        return f"exit {out['exit']}"
+    return out.get("hookSpecificOutput", {}).get("permissionDecision", "allow")
+
+
+def run_guard(command: str, cwd: str, *argv: str) -> str:
+    return decision(run_hook(GUARD, {"tool_name": "Bash", "tool_input": {"command": command}, "cwd": cwd}, *argv))
+
+
+def check_session_start(repo: Path) -> bool:
+    subprocess.run(["git", "-C", str(repo), "checkout", "-q", "-B", "main"], check=True)
+    out = subprocess.run(["sh", str(HOOKS / "session" / "session-start-check.sh")], cwd=repo, capture_output=True, text=True)
+    answer = json.loads(out.stdout)
+    ctx = answer["hookSpecificOutput"]["additionalContext"]
+    return out.returncode == 0 and within_cap(answer) and "install.sh" in ctx and "on main" in ctx
+
+
+def run_compact_state(repo: Path, url: str) -> tuple:
+    env = dict(os.environ, AIJIRA_URL=url)
+    env.pop("AIJIRA_PRODUCT", None)
+    out = subprocess.run([sys.executable, str(HOOKS / "session" / "compact-state.py")], cwd=repo, capture_output=True,
+                         text=True, env=env, timeout=30)
+    answer = json.loads(out.stdout)
+    code = out.returncode if within_cap(answer) else "context over 10,000 characters"
+    return code, answer["hookSpecificOutput"]["additionalContext"]
+
+
+def check_compact_state(repo: Path) -> bool:
+    subprocess.run(["git", "-C", str(repo), "remote", "add", "origin", "git@github.com:Acme/Widgets.git"], check=True)
+    stub = Stub([], routes={
+        "/api/public/repos/acme/widgets": {"product": "acme", "code": "AIJ", "items_mode": True},
+        "/api/public/products/acme/items": [
+            {"key": "AIJ-1", "kind": "task", "title": "Wire the hook", "status": "in_progress",
+             "claim": {"agent_name": "backend-supervisor", "expires_at": "2026-10-14T12:00:00Z"}},
+            {"key": "AIJ-2", "kind": "epic", "title": "Live board", "status": "in_progress", "claim": None},
+        ],
+    })
+    try:
+        code, ctx = run_compact_state(repo, stub.url)
+    finally:
+        stub.close()
+    return (code == 0 and "Branch: main" in ctx and "- In progress in Aijira:" in ctx
+            and "AIJ-1 Wire the hook (claimed by backend-supervisor)" in ctx and "AIJ-2" not in ctx)
+
+
+def check_compact_state_offline(repo: Path) -> bool:
+    code, ctx = run_compact_state(repo, dead_url())
+    return code == 0 and "Branch: main" in ctx and "In progress" not in ctx
+
+
+def check_ledger(tmp: Path) -> bool:
+    hooks = tmp / "copy" / ".claude" / "hooks" / "ledger"
+    hooks.mkdir(parents=True)
+    shutil.copy(HOOKS / "ledger" / "event-ledger.py", hooks)
+    payload = {"hook_event_name": "SubagentStop", "agent_type": "plan-critic", "session_id": "s"}
+    run_hook(hooks / "event-ledger.py", payload)
+    lines = (tmp / "copy" / ".claude" / "logs" / "subagents.jsonl").read_text().splitlines()
+    return len(lines) == 1 and json.loads(lines[0])["agent_type"] == "plan-critic"
+
+
+def check_ledger_worktree(tmp: Path) -> bool:
+    """A payload from a linked worktree lands in the main checkout's .claude/logs, which outlives it."""
+    main = tmp / "ledger-main"
+    main.mkdir()
+    subprocess.run(["git", "init", "-q", "-b", "main", str(main)], check=True)
+    subprocess.run(["git", "-C", str(main), "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q",
+                    "--allow-empty", "-m", "init"], check=True)
+    wt = tmp / "ledger-wt"
+    subprocess.run(["git", "-C", str(main), "worktree", "add", "-q", "-b", "agent-x", str(wt)], check=True)
+    hooks = wt / ".claude" / "hooks" / "ledger"
+    hooks.mkdir(parents=True)
+    shutil.copy(HOOKS / "ledger" / "event-ledger.py", hooks)
+    run_hook(hooks / "event-ledger.py", {"hook_event_name": "SubagentStop", "agent_type": "plan-critic",
+                                         "session_id": "s", "cwd": str(wt)})
+    rows = ledger_lines(main, "subagents.jsonl")
+    return (len(rows) == 1 and rows[0]["agent_type"] == "plan-critic"
+            and not (wt / ".claude" / "logs").exists())
+
+
+def check_session_size(t: Path) -> bool:
+    """Silent under the caps; a note at the prompt cap and at the context cap, then every 10 prompts."""
+    hook = HOOKS / "session" / "session-size.py"
+    state = t / "session-size"
+    transcript = t / "session-size.jsonl"
+
+    def usage(tokens):
+        return json.dumps({"type": "assistant", "message": {"usage": {
+            "input_tokens": 10, "cache_read_input_tokens": tokens, "cache_creation_input_tokens": 0}}}) + "\n"
+
+    transcript.write_text(usage(1000))
+
+    def prompt(sid, **env):
+        out = run_hook(hook, {"hook_event_name": "UserPromptSubmit", "session_id": sid,
+                              "transcript_path": str(transcript)}, state=state, **env)
+        return (out.get("hookSpecificOutput") or {}).get("additionalContext", "")
+
+    said = [bool(prompt("a", SESSION_PROMPT_CAP="3")) for _ in range(14)]
+    if said != [False, False, True] + [False] * 9 + [True, False]:
+        return False
+    transcript.write_text(usage(1000) + usage(200000) + json.dumps({"type": "user"}) + "\n")
+    note = prompt("b")
+    if "prompt 1 with 200k context tokens" not in note or "fresh session" not in note:
+        return False
+    return prompt("c", SESSION_CONTEXT_CAP="999999") == "" and run_hook(hook, "not json", state=state) == {}
+
+
+def check_format(repo: Path) -> bool:
+    if not shutil.which("gofmt"):
+        print("skip gofmt not on PATH")
+        return True
+    """The edit is recorded, not formatted; the agent's stop formats it. Another agent's stop does not."""
+    hook = HOOKS / "format" / "post-edit-format.py"
+    ugly, pretty = "package a\nfunc  F( ) {}\n", "package a\n\nfunc F() {}\n"
+    src = repo / "src" / "fmt.go"
+    src.write_text(ugly)
+    with tempfile.TemporaryDirectory() as tmp:
+        state = Path(tmp)
+        edit = {"hook_event_name": "PostToolUse", "tool_name": "Edit", "agent_id": "b1",
+                "tool_input": {"file_path": str(src)}}
+        if run_hook(hook, edit, state=state) != {} or src.read_text() != ugly:
+            return False
+        other = {"hook_event_name": "SubagentStop", "agent_id": "b2"}
+        if run_hook(hook, other, state=state) != {} or src.read_text() != ugly:
+            return False
+        stop = {"hook_event_name": "SubagentStop", "agent_id": "b1"}
+        if run_hook(hook, stop, state=state) != {} or src.read_text() != pretty:
+            return False
+        # Under agy there is no stop event: the hook neither formats nor records the edit.
+        src.write_text(ugly)
+        run_hook(hook, edit, state=state, FOUNDRY_HOOK_RUNTIME="agy")
+        return src.read_text() == ugly and not (state / "format-pending" / "b1").exists()
+
+
+def check_fragment(repo: Path, path: str) -> str:
+    payload = {"tool_name": "Write", "tool_input": {"file_path": path}, "cwd": str(repo)}
+    return decision(run_hook(WRITE_GUARD, payload, "--scope", "fragments"))
+
+
+def check_meta_rewrite(repo: Path, path: str, raw: str | None = None) -> str:
+    if raw is not None:
+        proc = subprocess.run([sys.executable, str(WRITE_GUARD), "--scope", "meta-rewrite"],
+                              input=raw, capture_output=True, text=True, cwd=str(repo))
+        return decision(json.loads(proc.stdout) if proc.stdout.strip() else {})
+    payload = {"tool_name": "Write", "tool_input": {"file_path": path}, "cwd": str(repo)}
+    return decision(run_hook(WRITE_GUARD, payload, "--scope", "meta-rewrite"))
+
+
+def check_paths_scope(repo: Path, path: str, *allow: str, raw: str | None = None, **env) -> str:
+    args = [a for pat in allow for a in ("--allow", pat)] + ["--scope", "paths"]
+    if raw is not None:
+        proc = subprocess.run([sys.executable, str(WRITE_GUARD), *args],
+                              input=raw, capture_output=True, text=True, cwd=str(repo))
+        return decision(json.loads(proc.stdout) if proc.stdout.strip() else {})
+    payload = {"tool_name": "Write", "tool_input": {"file_path": path}, "cwd": str(repo)}
+    return decision(run_hook(WRITE_GUARD, payload, *args, **env))
+
+
+def check_paths_worktree(repo: Path) -> bool:
+    """A write into a nested worktree is matched against that worktree's own root."""
+    wt = repo / ".claude" / "worktrees" / "ios-wt"
+    wt.mkdir(parents=True, exist_ok=True)
+    (wt / ".git").write_text("gitdir: elsewhere\n")
+    inside = str(wt / "ios" / "AITravel" / "Models" / "Trip.swift")
+    outside = str(wt / "ios" / "AITravel" / "Store" / "AppStore.swift")
+    return (check_paths_scope(repo, inside, "ios/*/Models/*") == "allow"
+            and check_paths_scope(repo, outside, "ios/*/Models/*") == "deny")
+
+
+def check_ledger_duration(tmp: Path) -> bool:
+    hooks = tmp / "dur" / ".claude" / "hooks" / "ledger"
+    hooks.mkdir(parents=True)
+    shutil.copy(HOOKS / "ledger" / "event-ledger.py", hooks)
+    transcript = tmp / "agent.jsonl"
+    transcript.write_text("\n".join(json.dumps(r) for r in (
+        {"type": "user", "timestamp": "2026-09-30T10:00:00.000Z"},
+        {"type": "assistant", "timestamp": "2026-09-30T10:01:00.000Z",
+         "message": {"content": [{"type": "tool_use", "name": "Bash"}, {"type": "tool_use", "name": "Read"}]}},
+        {"type": "user", "timestamp": "2026-09-30T10:02:30.000Z"},
+    )) + "\n")
+    payload = {"hook_event_name": "SubagentStop", "agent_type": "plan-writer", "agent_transcript_path": str(transcript)}
+    run_hook(hooks / "event-ledger.py", payload)
+    rec = json.loads((tmp / "dur" / ".claude" / "logs" / "subagents.jsonl").read_text().splitlines()[0])
+    return rec.get("duration_s") == 150 and rec.get("tool_uses") == 2
+
+
+def usage_record(msg_id, model, sidechain=False, **tokens):
+    usage = {"input_tokens": 0, "output_tokens": 0, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}
+    usage.update(tokens)
+    return {"type": "assistant", "isSidechain": sidechain, "timestamp": "2026-09-30T10:00:00.000Z",
+            "message": {"id": msg_id, "model": model, "usage": usage, "content": []}}
+
+
+def write_transcript(path: Path, records) -> None:
+    path.write_text("\n".join(json.dumps(r) for r in records) + "\n")
+
+
+class Stub:
+    """Answers GET `routes` paths with their payload, any other GET with `claims`, and POST with 201."""
+
+    def __init__(self, claims, routes=None):
+        routes = routes or {}
+        self.requests = []
+        stub = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def _serve(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(length)) if length else None
+                path = self.path.split("?", 1)[0]
+                stub.requests.append((self.command, path, body))
+                status, payload = (200, routes.get(path, claims)) if self.command == "GET" else (201, {})
+                data = json.dumps(payload).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            do_GET = do_POST = _serve
+
+            def log_message(self, *args):
+                pass
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = "http://127.0.0.1:%d" % self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+
+    def posts(self):
+        return [r for r in self.requests if r[0] == "POST"]
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+def dead_url() -> str:
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    sock.close()
+    return "http://127.0.0.1:%d" % port
+
+
+def ledger_copy(tmp: Path, name: str) -> Path:
+    root = tmp / name
+    (root / ".claude" / "hooks" / "ledger").mkdir(parents=True)
+    (root / "scripts" / "lib").mkdir(parents=True)
+    shutil.copy(HOOKS / "ledger" / "event-ledger.py", root / ".claude" / "hooks" / "ledger")
+    shutil.copy(HOOKS / "ledger" / "model-prices.json", root / ".claude" / "hooks" / "ledger")
+    shutil.copy(ROOT / "scripts" / "tickets", root / "scripts")
+    for module in ("ticket_corpus.py", "aijira_client.py"):
+        shutil.copy(ROOT / "scripts" / "lib" / module, root / "scripts" / "lib")
+    return root
+
+
+def fire_ledger(root: Path, payload: dict, url: str, **env):
+    full = dict(os.environ, AIJIRA_URL=url, AIJIRA_PRODUCT="acme", AIJIRA_AGENT="ledger-test")
+    full.pop("HARNESS_STATE_DIR", None)  # the builder rows read the copy's own .claude/state
+    full.update(env)
+    out = subprocess.run([sys.executable, str(root / ".claude" / "hooks" / "ledger" / "event-ledger.py")],
+                         input=json.dumps(payload), capture_output=True, text=True, env=full, timeout=60)
+    return out
+
+
+def ledger_lines(root: Path, name: str) -> list:
+    path = root / ".claude" / "logs" / name
+    return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+
+PRICED = dict(input_tokens=1000, output_tokens=2000, cache_read_input_tokens=10000, cache_creation_input_tokens=4000)
+
+
+def check_ledger_tokens(tmp: Path) -> bool:
+    root = ledger_copy(tmp, "tok")
+    transcript = tmp / "tok-session.jsonl"
+    write_transcript(transcript, [
+        usage_record("m1", "claude-opus-5-5", **PRICED),
+        usage_record("m1", "claude-opus-5-5", **PRICED),
+        usage_record("side", "claude-opus-5-5", sidechain=True, output_tokens=999999),
+    ])
+    payload = {"hook_event_name": "SessionEnd", "session_id": "s1", "reason": "other", "transcript_path": str(transcript)}
+    out = fire_ledger(root, payload, dead_url())
+    rec = (ledger_lines(root, "sessions.jsonl") or [{}])[0]
+    return (out.returncode == 0 and not out.stdout and rec.get("model") == "claude-opus-5-5"
+            and (rec.get("input_tokens"), rec.get("output_tokens")) == (1000, 2000)
+            and (rec.get("cache_read_tokens"), rec.get("cache_write_tokens")) == (10000, 4000)
+            and rec.get("cost_usd") == 0.066 and "unpriced" not in rec)
+
+
+def check_ledger_subagent_counts_its_own_sidechain(tmp: Path) -> bool:
+    root = ledger_copy(tmp, "sub")
+    transcript = tmp / "sub-agent.jsonl"
+    write_transcript(transcript, [usage_record("a1", "claude-sonnet-5-5", sidechain=True, input_tokens=1_000_000)])
+    payload = {"hook_event_name": "SubagentStop", "session_id": "s", "agent_id": "a", "agent_transcript_path": str(transcript)}
+    fire_ledger(root, payload, dead_url())
+    rec = (ledger_lines(root, "subagents.jsonl") or [{}])[0]
+    return rec.get("input_tokens") == 1_000_000 and rec.get("cost_usd") == 2.0
+
+
+def check_ledger_unpriced(tmp: Path) -> bool:
+    root = ledger_copy(tmp, "unp")
+    transcript = tmp / "unp.jsonl"
+    write_transcript(transcript, [usage_record("m1", "claude-mystery-9", output_tokens=5)])
+    payload = {"hook_event_name": "SessionEnd", "session_id": "s", "transcript_path": str(transcript)}
+    fire_ledger(root, payload, dead_url())
+    rec = (ledger_lines(root, "sessions.jsonl") or [{}])[0]
+    return rec.get("unpriced") is True and rec.get("cost_usd") == 0 and rec.get("output_tokens") == 5
+
+
+ROUTING_FIXTURE = """# fixture for hooks-selftest
+paths:
+  owned:
+    services/core: backend-supervisor
+    platform/: backend-supervisor
+    contracts/: backend-supervisor
+    database/migrations: backend-supervisor
+    webapp: frontend-supervisor
+  exempt:
+    - .claude/
+    - scripts/
+heads:
+  db: backend-supervisor
+  fe: frontend-supervisor
+"""
+
+
+def routing_copy(tmp: Path, routing: str | None) -> Path:
+    """A copy of agent-routing-guard under tmp, with routing.yml from `routing` (None: no file)."""
+    root = tmp / ("routing-" + ("none" if routing is None else str(abs(hash(routing)))))
+    guards = root / ".claude" / "hooks" / "guards"
+    guards.mkdir(parents=True, exist_ok=True)
+    shutil.copy(HOOKS / "guards" / "agent-routing-guard.py", guards)
+    if routing is not None:
+        (root / ".claude" / "agents").mkdir(parents=True, exist_ok=True)
+        (root / ".claude" / "agents" / "routing.yml").write_text(routing)
+    return guards / "agent-routing-guard.py"
+
+
+def agent_call(subagent, prompt):
+    tool_input = {"prompt": prompt, "description": "x"}
+    if subagent is not None:
+        tool_input["subagent_type"] = subagent
+    return {"tool_name": "Agent", "tool_input": tool_input}
+
+
+def check_routing_guard(tmp: Path) -> bool:
+    guard = routing_copy(tmp, ROUTING_FIXTURE)
+    cases = [
+        (agent_call("general-purpose", "edit webapp/src/routes/a.tsx"), "deny"),
+        (agent_call(None, "edit services/core/internal/a.go"), "deny"),
+        (agent_call("general-purpose", "add a producer to platform/kafka"), "deny"),
+        (agent_call("general-purpose", "add a hostd call to contracts/hostdapi"), "deny"),
+        (agent_call("general-purpose", "write V0076 in database/migrations"), "deny"),
+        (agent_call("general-purpose", "ask the platform team about the database contracts"), "allow"),
+        (agent_call("claude", "edit webapp/src/routes/a.tsx"), "deny"),
+        (agent_call("fork", "edit webapp/src/routes/a.tsx"), "allow"),
+        (agent_call("frontend-code-editor", "edit webapp/src/routes/a.tsx"), "allow"),
+        (agent_call("claude", "fix scripts/tickets, which mentions webapp"), "allow"),
+        (agent_call("general-purpose", "edit webapp ROUTING-OK: research only"), "allow"),
+        ("not json", "allow"),
+    ]
+    ok = True
+    for payload, want in cases:
+        got = decision(run_hook(guard, payload))
+        if got != want:
+            ok = False
+            print("FAIL agent-routing-guard", want, payload, "->", got)
+    reason = run_hook(guard, agent_call("general-purpose", "edit webapp/src/a.tsx"))
+    text = reason.get("hookSpecificOutput", {}).get("permissionDecisionReason", "")
+    return ok and "frontend-supervisor" in text and "ROUTING-OK" in text
+
+
+def check_routing_guard_degraded(tmp: Path) -> bool:
+    """No routing.yml, or one outside the subset: the fixed fallback still denies owned roots."""
+    ok = True
+    for routing in (None, "paths:\n\towned: x\n"):
+        guard = routing_copy(tmp, routing)
+        for payload, want in ((agent_call("general-purpose", "edit webapp/src/a.tsx"), "deny"),
+                              (agent_call("general-purpose", "summarise the README"), "allow"),
+                              (agent_call("backend-builder", "edit services/core/a.go"), "allow")):
+            got = decision(run_hook(guard, payload))
+            if got != want:
+                ok = False
+                print("FAIL agent-routing-guard degraded", repr(routing), want, payload, "->", got)
+    return ok
+
+
+BRIDGE_HOOK = """import json, sys
+p = json.load(sys.stdin)
+open(sys.argv[0] + ".seen", "a").write(json.dumps(p) + "\\n")
+if p["hook_event_name"] == "SessionStart":
+    print(json.dumps({"hookSpecificOutput": {"additionalContext": "on main"}}))
+elif p.get("tool_name") == "Bash" and "rm" in p["tool_input"]["command"]:
+    print("no rm", file=sys.stderr); sys.exit(2)
+elif p.get("tool_name") == "Agent" and p["tool_input"]["subagent_type"] == "general-purpose":
+    print(json.dumps({"hookSpecificOutput": {"permissionDecision": "deny", "permissionDecisionReason": "use a specialist"}}))
+"""
+
+
+SLOW_HOOK = "import time\ntime.sleep(3)\n"
+CRASH_HOOK = "import sys\nsys.exit(1)\n"
+BAD_OUTPUT_HOOK = "print('not json')\n"
+
+
+def bridge(tmp: Path, event: str, payload, argv=(), hook: str | None = BRIDGE_HOOK) -> dict:
+    """Run the bridge on a probe script. hook None means the script file does not exist."""
+    script = tmp / "repo-bridge" / ".claude" / "hooks" / "probe.py"
+    script.parent.mkdir(parents=True, exist_ok=True)
+    if hook is None:
+        script.unlink(missing_ok=True)
+    else:
+        script.write_text(hook)
+    raw = payload if isinstance(payload, str) else json.dumps(payload)
+    out = subprocess.run([sys.executable, str(HOOKS / "agy" / "bridge.py"), event, str(script), *argv], input=raw,
+                         capture_output=True, text=True, timeout=20)
+    return json.loads(out.stdout) if out.returncode == 0 else {"exit": out.returncode}
+
+
+def check_agy_bridge(tmp: Path) -> bool:
+    cwd = str(tmp)
+    seen = tmp / "repo-bridge" / ".claude" / "hooks" / "probe.py.seen"
+
+    def call(name, args):
+        return {"cwd": cwd, "toolCall": {"name": name, "args": args}}
+
+    checks = [
+        bridge(tmp, "PreToolUse", call("run_command", {"CommandLine": "rm -r x"})) == {"decision": "deny", "reason": "no rm"},
+        bridge(tmp, "PreToolUse", call("run_command", {"CommandLine": "ls"})) == {"decision": "allow"},
+        bridge(tmp, "PreToolUse", call("invoke_subagent", {"Subagents": [
+            {"TypeName": "backend-builder", "Prompt": "p"}, {"TypeName": "self", "Prompt": "p"}]}))
+        == {"decision": "deny", "reason": "use a specialist"},
+        bridge(tmp, "SessionStart", {"cwd": cwd}) == {"injectSteps": [{"systemMessage": {"systemMessage": "on main"}}]},
+        bridge(tmp, "PreToolUse", call("search_web", {})) == {"decision": "allow"},
+        bridge(tmp, "PreToolUse", "not json") == {"decision": "allow"},
+        bridge(tmp, "PostToolUse", call("write_file", {"Path": "a.go"})) == {},
+    ]
+    last = json.loads(seen.read_text().splitlines()[-1])
+    start = time.monotonic()
+    slow = bridge(tmp, "PreToolUse", call("run_command", {"CommandLine": "ls"}), ("--timeout", "1"), SLOW_HOOK)
+    checks.append(slow == {"decision": "allow"} and time.monotonic() - start < 2)
+    # A --timeout that is not finite does not turn the timeout off.
+    spec = importlib.util.spec_from_file_location("agy_bridge", HOOKS / "agy" / "bridge.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    checks.append([mod.inner_timeout(["--timeout", v]) for v in ("inf", "nan", "-1", "2")]
+                  == [mod.TIMEOUT_S, mod.TIMEOUT_S, mod.TIMEOUT_S, 2.0])
+    checks.append(bridge(tmp, "PreToolUse", call("run_command", {"CommandLine": "rm x"}),
+                         ("--fail-closed", "--bogus", "--timeout", "x")) == {"decision": "deny", "reason": "no rm"})
+    closed = ("--fail-closed",)
+    ls = call("run_command", {"CommandLine": "ls"})
+    for hook, cause in ((CRASH_HOOK, "exited 1"), (BAD_OUTPUT_HOOK, "printed output that is not a JSON object")):
+        checks.append(bridge(tmp, "PreToolUse", ls, closed, hook)
+                      == {"decision": "deny", "reason": "harness guard probe.py failed: " + cause})
+        checks.append(bridge(tmp, "PreToolUse", ls, (), hook) == {"decision": "allow"})
+    start = time.monotonic()
+    timed = bridge(tmp, "PreToolUse", ls, ("--fail-closed", "--timeout", "1"), SLOW_HOOK)
+    checks.append(timed == {"decision": "deny", "reason": "harness guard probe.py failed: timed out after 1s"}
+                  and time.monotonic() - start < 2)
+    checks.append(bridge(tmp, "PreToolUse", "not json", closed)["decision"] == "deny")
+    # A payload whose toolCall is not an object: a fail-closed guard denies, any other hook allows.
+    for bad in ({"cwd": cwd, "toolCall": "run_command"}, {"cwd": cwd}, {"cwd": cwd, "toolCall": {}},
+                {"cwd": cwd, "toolCall": {"name": ""}}, call("run_command", "rm -rf /"),
+                call("invoke_subagent", {"Subagents": []}), call("invoke_subagent", {"Subagents": ["x"]})):
+        checks.append(bridge(tmp, "PreToolUse", bad, closed) == {
+            "decision": "deny", "reason": "harness guard probe.py failed: bad payload"})
+        checks.append(bridge(tmp, "PreToolUse", bad) == {"decision": "allow"})
+    checks.append(bridge(tmp, "PreToolUse", ls, closed, None) == {
+        "decision": "deny", "reason": "harness guard probe.py failed: missing; run scripts/harness/harness-sync"})
+    checks.append(bridge(tmp, "PreToolUse", ls, (), None) == {"decision": "allow"})
+    checks.append(bridge(tmp, "PostToolUse", call("write_file", {"Path": "a.go"}), closed, CRASH_HOOK) == {})
+    checks.append(bridge(tmp, "PreToolUse", ls, closed, "print('{}')\n") == {"decision": "allow"})
+    checks.append(bridge(tmp, "PreToolUse", ls, closed) == {"decision": "allow"})
+    checks.append(bridge(tmp, "PreToolUse", call("invoke_subagent", {"Subagents": [
+        {"TypeName": "self", "Prompt": "p"}]}), closed) == {"decision": "deny", "reason": "use a specialist"})
+    checks.append(last["tool_name"] == "Write" and last["tool_input"]["file_path"] == str(tmp / "a.go"))
+    return all(checks)
+
+
+def commit_msg(tmp: Path, message: str) -> int:
+    msg = tmp / "COMMIT_EDITMSG"
+    msg.write_text(message)
+    return subprocess.run(
+        ["bash", str(ROOT / ".githooks" / "commit-msg"), str(msg)], capture_output=True, timeout=20,
+    ).returncode
+
+
+def check_commit_msg(tmp: Path) -> bool:
+    cases = [
+        ("chore(AIJ-118): x\n", 0),
+        ("feat(AIJ-118)!: x\n\nTicket: AIJ-118\n", 0),
+        ("chore(AIJ-1): x\n\nTicket: ORCA-12.3\nTicket: EP-042-B1\nTicket: BUG-014\n", 0),
+        ("chore(AIJ-1): x\n\n# Ticket: whatever\n", 0),
+        ("Merge branch 'x'\n\nticket: nope\n", 0),
+        ("fixup! chore: x\n", 0),
+        ("chore: x\n", 1),
+        ("chore(webapp): x\n", 1),
+        ("chore(AIJ-1): x\n\nticket: AIJ-118\n", 1),
+        ("chore(AIJ-1): x\n\nTicket: AIJ-1, AIJ-2\n", 1),
+        ("chore(AIJ-1): x\n\nTicket: AIJ-012\n", 1),
+        ("updated stuff\n", 1),
+    ]
+    return all(commit_msg(tmp, message) == want for message, want in cases)
+
+
+BUILDER_GUARD = HOOKS / "builder" / "builder-bash-guard.py"
+WRITE_GUARD = HOOKS / "guards" / "write-scope-guard.py"
+CARD_SCOPE_LIB = ROOT / "scripts" / "lib" / "card_scope.py"  # write-scope-guard imports it
+CARD_SCOPE = ("--scope", "card")
+DONE_CHECK = HOOKS / "builder" / "card-done-check.py"
+CARD_START = ROOT / "scripts" / "card-start"
+CARD_BODY = """**Shape:** store
+## Goal
+Store judgements.
+## Package
+services/core/internal/infra/store
+## Files
+- `services/core/internal/infra/store/judgement.go` (new)
+- `services/core/internal/infra/store/judgement_test.go` (new)
+## Tests
+| name | setup | call | expect |
+|---|---|---|---|
+| TestInsertEventJudgement_storesEveryColumn | a | b | c |
+| TestListJudgements/empty | a | b | c |
+## Acceptance
+- done
+"""
+BUILDER_ALLOW = [
+    "scripts/card-start ACM-12",
+    "./scripts/card-start ACM-12",
+    "scripts/check --tests TestA,TestB services/core/internal/infra/store 2>&1 | tail -40",
+    "scripts/check --red --tests TestA services/core/internal/infra/store",
+    "scripts/check --tests TestA,TestB services/core/internal/widgets services/core/internal/widgets/handler",
+    "scripts/pattern-lint services/core/internal/infra/store > /dev/null",
+    "scripts/next-migration",
+    "scripts/plan-section docs/plans/x.md B3",
+    "scripts/tickets show ACM-12",
+    "scripts/tickets --json show ACM-12",
+    "scripts/tickets --no-cache show AGW-1",
+    "scripts/tickets --json --no-cache show AGW-1",
+    "git status",
+    "git diff --stat",
+    "git log --oneline -5",
+    "git show HEAD:services/core/main.go",
+    "scripts/check services/core/a && git status",
+    "go generate ./services/core/internal/runs/...",
+    "grep -rn Insert services/core/internal/infra/store",
+    "rg -n 'func Insert' services/core | head -20",
+    "ls services/core/internal",
+    "wc -l services/core/main.go",
+    "find webapp/src/hooks -name '*.ts' -newer webapp/package.json",
+    "scripts/check a 2>&1 | grep FAIL",
+    "",
+]
+BUILDER_DENY = [
+    "go test ./...",
+    "find . -name '*.go' -exec rm {} ;",
+    "find . -execdir sh -c x ;",
+    "find . -ok rm {} ;",
+    "find . -delete",
+    "find . -fprint out.txt",
+    "find . -fprintf out.txt %p",
+    "find . -fls out.txt",
+    "rg --pre ./evil x",
+    "grep x f > out.txt",
+    "grep $(whoami) f",
+    "ls | sh",
+    "cat services/core/main.go",
+    "scripts/tickets claim ACM-12",
+    "scripts/tickets --no-cache move AGW-1 done",
+    "scripts/gate backend",
+    "scripts/ship",
+    "scripts/ship 12",
+    "scripts/check services/core/a; rm -rf services/core",
+    "scripts/check a | sh",
+    "scripts/check a > out.txt",
+    "scripts/check $(whoami)",
+    "scripts/check `whoami`",
+    "git commit -m x",
+    "git push",
+    "git diff --output=x.patch",
+    "echo hi",
+    "/tmp/evil/scripts/check",
+]
+
+
+def check_builder_bash_guard(tmp: Path) -> bool:
+    state = tmp / "bg-state"
+    bad = []
+    for expected, cases in (("allow", BUILDER_ALLOW), ("deny", BUILDER_DENY)):
+        for command in cases:
+            got = decision(run_hook(BUILDER_GUARD, {"tool_input": {"command": command}, "agent_id": "ag1"}, state=state))
+            if got != expected:
+                bad.append((expected, command, got))
+    for item in bad:
+        print("FAIL builder-bash-guard", item)
+    reason = run_hook(BUILDER_GUARD, {"tool_input": {"command": "echo hi"}, "agent_id": "ag1"}, state=state)
+    text = reason.get("hookSpecificOutput", {}).get("permissionDecisionReason", "")
+    return not bad and "scripts/check" in text and "grep" in text
+
+
+def check_builder_bash_guard_records(tmp: Path) -> bool:
+    state = tmp / "bg-rec"
+    run_hook(BUILDER_GUARD, {"tool_input": {"command": "scripts/card-start ACM-12"}, "agent_id": "ag7"}, state=state)
+    run_hook(BUILDER_GUARD, {"tool_input": {"command": "scripts/card-start ACM-99; rm x"}, "agent_id": "ag8"}, state=state)
+    mapped = (state / "agents" / "ag7").read_text().strip() == "ACM-12"
+    return mapped and not (state / "agents" / "ag8").exists()
+
+
+def check_builder_bash_guard_fails_open() -> bool:
+    return run_hook(BUILDER_GUARD, "not json") == {}
+
+
+def start_card(tmp: Path, name: str, body: str = CARD_BODY, key: str = "ACM-12"):
+    state = tmp / name
+    pkg = tmp / f"{name}.md"
+    pkg.write_text(body)
+    out = subprocess.run([sys.executable, str(CARD_START), key], capture_output=True, text=True,
+                         env=dict(os.environ, HARNESS_STATE_DIR=str(state), CARD_START_PACKAGE_FILE=str(pkg)))
+    return out, state
+
+
+def check_card_start_fetch(tmp: Path) -> bool:
+    """card-start reads the card uncached, retries once on exit 5 or 8, and never retries a 404."""
+    repo = tmp / "cs-fetch"
+    (repo / "scripts" / "lib").mkdir(parents=True)
+    shutil.copy(CARD_START, repo / "scripts" / "card-start")
+    shutil.copy(ROOT / "scripts" / "lib" / "ticket_corpus.py", repo / "scripts" / "lib")
+    log, body = repo / "calls.log", repo / "card.md"
+    body.write_text(CARD_BODY)
+    fake = repo / "scripts" / "tickets"
+    fake.write_text("#!/bin/sh\n"
+                    f'echo "$*" >> "{log}"\n'
+                    f'n=$(wc -l < "{log}")\n'
+                    'if [ "$n" -le "${FAIL_TIMES:-0}" ]; then exit "${FAIL_CODE:-5}"; fi\n'
+                    f'cat "{body}"\n')
+    fake.chmod(0o755)
+
+    def start(**env):
+        log.write_text("")
+        full = dict(os.environ, HARNESS_STATE_DIR=str(repo / "state"), CARD_START_RETRY_DELAY="0", **env)
+        full.pop("CARD_START_PACKAGE_FILE", None)
+        out = subprocess.run([sys.executable, str(repo / "scripts" / "card-start"), "ACM-12"],
+                             capture_output=True, text=True, env=full)
+        return out.returncode, log.read_text().splitlines()
+
+    code, calls = start()
+    if code != 0 or calls != ["--no-cache show ACM-12"]:
+        return False
+    code, calls = start(FAIL_TIMES="1", FAIL_CODE="5")
+    if code != 0 or len(calls) != 2:
+        return False
+    code, calls = start(FAIL_TIMES="2", FAIL_CODE="8")
+    if code != 2 or len(calls) != 2:
+        return False
+    code, calls = start(FAIL_TIMES="1", FAIL_CODE="3")
+    return code == 2 and len(calls) == 1
+
+
+def check_card_start(tmp: Path) -> bool:
+    out, state = start_card(tmp, "cs-ok")
+    card = json.loads((state / "cards" / "ACM-12.json").read_text())
+    ok = (out.returncode == 0 and "## Goal" in out.stdout and card["shape"] == "store"
+          and card["package"] == "services/core/internal/infra/store"
+          and card["packages"] == ["services/core/internal/infra/store"]
+          and card["files"] == ["services/core/internal/infra/store/judgement.go",
+                                "services/core/internal/infra/store/judgement_test.go"]
+          and card["tests"] == ["TestInsertEventJudgement_storesEveryColumn", "TestListJudgements/empty"])
+    no_files, st2 = start_card(tmp, "cs-nofiles", CARD_BODY.replace("## Files", "## Notes"))
+    lean = json.loads((st2 / "cards" / "ACM-12.json").read_text()) if (st2 / "cards" / "ACM-12.json").exists() else {}
+    extra, st4 = start_card(tmp, "cs-extra", CARD_BODY + "\n## Extra files\n- `database/owners.yml`\n")
+    extra_card = json.loads((st4 / "cards" / "ACM-12.json").read_text()) if extra.returncode == 0 else {}
+    no_pkg, st3 = start_card(tmp, "cs-nopkg", CARD_BODY.replace("## Package", "## Pkg"))
+    mig_body = CARD_BODY.replace("services/core/internal/infra/store", "database/migrations").replace("## Files", "## Notes")
+    no_mig_files, st5 = start_card(tmp, "cs-migfiles", mig_body)
+    bad_key = subprocess.run([sys.executable, str(CARD_START), "../x"], capture_output=True, text=True)
+    return (ok and no_files.returncode == 0 and lean.get("files") == [] and lean.get("packages")
+            and extra_card.get("extra_files") == ["database/owners.yml"]
+            and no_mig_files.returncode == 1 and "Files" in no_mig_files.stderr and not (st5 / "cards").exists()
+            and no_pkg.returncode == 1 and "Package" in no_pkg.stderr and bad_key.returncode == 2)
+
+
+def write_guard(state: Path, path: str, agent_id="ag1"):
+    payload = {"tool_name": "Write", "tool_input": {"file_path": path}, "cwd": str(ROOT)}
+    if agent_id:
+        payload["agent_id"] = agent_id
+    return decision(run_hook(WRITE_GUARD, payload, *CARD_SCOPE, state=state))
+
+
+def check_card_write_guard(tmp: Path) -> bool:
+    _, state = start_card(tmp, "wg")
+    inside = str(ROOT / "services/core/internal/infra/store/judgement.go")
+    outside = str(ROOT / "services/core/internal/auth/other.go")
+    before = write_guard(state, inside)  # no agent mapping yet
+    (state / "agents").mkdir(exist_ok=True)
+    (state / "agents" / "ag1").write_text("ACM-12\n")
+    results = {
+        "no card started": before == "deny",
+        "listed file": write_guard(state, inside) == "allow",
+        "relative listed": write_guard(state, "services/core/internal/infra/store/judgement_test.go") == "allow",
+        "unlisted file": write_guard(state, outside) == "deny",
+        "dotdot escape": write_guard(state, str(ROOT / "services/core/internal/infra/store/../auth/other.go")) == "deny",
+        "main session": write_guard(state, outside, agent_id=None) == "allow",
+        "outside repo": write_guard(state, "/tmp/hooks-selftest-scratch.txt") == "allow",
+    }
+    store = "services/core/internal/infra/store"
+    results.update({
+        "unlisted _test.go in card package": write_guard(state, f"{store}/other_test.go") == "allow",
+        "mockgen mocks_test.go in card package": write_guard(state, str(ROOT / store / "mocks_test.go")) == "allow",
+        "testdata in card package": write_guard(state, f"{store}/testdata/golden/rows.json") == "allow",
+        "_test.go in another package": write_guard(state, "services/core/internal/auth/x_test.go") == "deny",
+        "_test.go in a subpackage": write_guard(state, f"{store}/sub/x_test.go") == "deny",
+        "unlisted non-test file in card package": write_guard(state, f"{store}/mock_store.go") == "allow",
+        "unlisted file in a Go subpackage": write_guard(state, f"{store}/sub/x.go") == "deny",
+        "testdata of another package": write_guard(state, "services/core/internal/auth/testdata/a.json") == "deny",
+        "testdata dotdot escape": write_guard(state, f"{store}/testdata/../../auth/other.go") == "deny",
+    })
+    # A migration card: a renumbered listed migration is allowed; another name or dir is not.
+    (state / "cards" / "MIG-1.json").write_text(json.dumps({
+        "key": "MIG-1", "package": "database/migrations",
+        "files": ["database/migrations/V0043__add_widgets.sql", "database/owners.yml"]}))
+    (state / "agents" / "ag3").write_text("MIG-1\n")
+    results.update({
+        "listed migration": write_guard(state, "database/migrations/V0043__add_widgets.sql", "ag3") == "allow",
+        "renumbered migration": write_guard(state, "database/migrations/V0044__add_widgets.sql", "ag3") == "allow",
+        "renumbered migration, absolute path": write_guard(
+            state, str(ROOT / "database/migrations/V0101__add_widgets.sql"), "ag3") == "allow",
+        "migration with another name": write_guard(state, "database/migrations/V0044__drop_widgets.sql", "ag3") == "deny",
+        "migration in another dir": write_guard(state, "database/other/V0044__add_widgets.sql", "ag3") == "deny",
+        "migration without a version": write_guard(state, "database/migrations/add_widgets.sql", "ag3") == "deny",
+        "_test.go via the older single package": write_guard(state, "database/migrations/m_test.go", "ag3") == "allow",
+    })
+    # A card of a root-level package: its _test.go files and testdata/ are in scope.
+    (state / "cards" / "ROOT-1.json").write_text(json.dumps({"key": "ROOT-1", "packages": ["."], "files": ["main.go"]}))
+    (state / "agents" / "ag4").write_text("ROOT-1\n")
+    # A card json with no files key denies an unlisted file rather than failing open.
+    (state / "cards" / "NOF-1.json").write_text(json.dumps({"key": "NOF-1", "packages": [store]}))
+    (state / "agents" / "ag5").write_text("NOF-1\n")
+    results.update({
+        "root package listed file": write_guard(state, "main.go", "ag4") == "allow",
+        "root package _test.go": write_guard(state, "foo_test.go", "ag4") == "allow",
+        "root package testdata": write_guard(state, "testdata/x.json", "ag4") == "allow",
+        "root package, file in a subfolder": write_guard(state, "sub/foo_test.go", "ag4") == "deny",
+        "card with no files key denies": write_guard(state, outside, "ag5") == "deny",
+        "card with no files key allows package test": write_guard(state, f"{store}/a_test.go", "ag5") == "allow",
+    })
+    # A lean frontend card: a webapp feature folder allows its subtree; extra_files are allowed.
+    (state / "cards" / "FE-1.json").write_text(json.dumps({
+        "key": "FE-1", "packages": ["webapp/src/features/widgets"], "files": [],
+        "extra_files": ["webapp/src/routes/widgets.tsx"]}))
+    (state / "agents" / "ag6").write_text("FE-1\n")
+    results.update({
+        "webapp feature subtree": write_guard(state, "webapp/src/features/widgets/parts/Row.tsx", "ag6") == "allow",
+        "extra file": write_guard(state, "webapp/src/routes/widgets.tsx", "ag6") == "allow",
+        "other webapp feature": write_guard(state, "webapp/src/features/other/Row.tsx", "ag6") == "deny",
+    })
+    (state / "agents" / "ag2").write_text("ACM-404\n")  # card json missing -> fail open
+    results["missing card json fails open"] = write_guard(state, outside, agent_id="ag2") == "allow"
+    results["malformed payload fails open"] = run_hook(WRITE_GUARD, "not json", *CARD_SCOPE) == {}
+    for argv in ((), ("--scope",), ("--scope", "nope")):
+        out = run_hook(WRITE_GUARD, {"agent_id": "ag1", "tool_input": {"file_path": outside}, "cwd": str(ROOT)},
+                       *argv, state=state)
+        results["missing or unknown scope fails open: %s" % " ".join(argv)] = out == {}
+    for name, ok in results.items():
+        if not ok:
+            print("FAIL write-scope-guard card scope:", name)
+    return all(results.values())
+
+
+def fake_check(tmp: Path, name: str, exit_code: int) -> Path:
+    script = tmp / f"{name}.sh"
+    script.write_text(f'#!/bin/sh\necho "ARGS: $*"\necho "BUILDER_ID=$BUILDER_ID"\necho "FAIL store TestX"\nexit {exit_code}\n')
+    script.chmod(0o755)
+    return script
+
+
+PACKAGE = "services/core/internal/infra/store"
+
+
+def done_check_root(tmp: Path) -> Path:
+    """A temp root with a copy of card-done-check, scripts/lib/check_stamp.py, card_scope.py and
+    the card's package, so the hook's ROOT holds a real package directory to stamp."""
+    root = tmp / "dc-root"
+    (root / ".claude" / "hooks" / "builder").mkdir(parents=True, exist_ok=True)
+    (root / "scripts" / "lib").mkdir(parents=True, exist_ok=True)
+    shutil.copy(DONE_CHECK, root / ".claude" / "hooks" / "builder")
+    shutil.copy(ROOT / "scripts" / "lib" / "check_stamp.py", root / "scripts" / "lib")
+    shutil.copy(CARD_SCOPE_LIB, root / "scripts" / "lib")
+    (root / PACKAGE).mkdir(parents=True, exist_ok=True)
+    (root / PACKAGE / "judgement.go").write_text("package store\n")
+    return root
+
+
+def done_check(root: Path, state: Path, check: Path, **fields):
+    payload = {"hook_event_name": "SubagentStop", "agent_id": "Ag1XyzAbc9", "stop_hook_active": False,
+               "last_assistant_message": "DONE ACM-12"}
+    payload.update(fields)
+    return run_hook(root / ".claude" / "hooks" / "builder" / "card-done-check.py", payload, state=state,
+                    CARD_CHECK_CMD=str(check))
+
+
+def write_stamp(root: Path, state: Path, tests: list, package: str = PACKAGE) -> None:
+    """scripts/check's pass stamp for package in root, written as a child process with state as
+    HARNESS_STATE_DIR, so this process's environment and imports stay untouched."""
+    code = ("import sys; sys.path.insert(0, sys.argv[1]); import check_stamp; "
+            "check_stamp.write_stamp(sys.argv[2], sys.argv[3], sys.argv[4:])")
+    subprocess.run([sys.executable, "-c", code, str(root / "scripts" / "lib"), str(root), package, *tests],
+                   check=True, capture_output=True, text=True, env=dict(os.environ, HARNESS_STATE_DIR=str(state)))
+
+
+def stamp_cases(root: Path, state: Path, failing: Path) -> dict:
+    tests = ["TestInsertEventJudgement_storesEveryColumn", "TestListJudgements/empty"]
+    miss = done_check(root, state, failing).get("decision") == "block"
+    write_stamp(root, state, ["OtherTest"])
+    other_tests_miss = done_check(root, state, failing).get("decision") == "block"
+    write_stamp(root, state, tests)
+    hit = done_check(root, state, failing) == {}
+    (root / PACKAGE / "judgement.go").write_text("package store\n\nvar changed = 1\n")
+    edited_runs_check = done_check(root, state, failing).get("decision") == "block"
+    checks_dir = state / "checks"
+    shutil.rmtree(checks_dir)
+    checks_dir.write_text("not a directory")
+    unreadable_runs_check = done_check(root, state, failing).get("decision") == "block"
+    checks_dir.unlink()
+    return {
+        "no stamp runs the check": miss,
+        "a stamp for other tests runs the check": other_tests_miss,
+        "a matching stamp skips the check": hit,
+        "an edit after the stamp runs the check": edited_runs_check,
+        "an unreadable stamp dir runs the check": unreadable_runs_check,
+    }
+
+
+SECOND = "services/core/internal/widgets"
+
+
+def multi_package_cases(root: Path, state: Path, failing: Path) -> dict:
+    """A card that owns two packages: check runs over both, and a stamp skips it only when both
+    packages hold one."""
+    tests = ["TestA"]
+    (root / SECOND).mkdir(parents=True, exist_ok=True)
+    (root / SECOND / "widgets.go").write_text("package widgets\n")
+    (state / "agents" / "Ag3Multi").write_text("ACM-14\n")
+    (state / "cards" / "ACM-14.json").write_text(json.dumps(
+        {"key": "ACM-14", "packages": [PACKAGE, SECOND], "package": PACKAGE, "files": [], "tests": tests}))
+    blocked = done_check(root, state, failing, agent_id="Ag3Multi", last_assistant_message="DONE ACM-14")
+    reason = blocked.get("reason", "")
+    write_stamp(root, state, tests, PACKAGE)
+    one_stamp = done_check(root, state, failing, agent_id="Ag3Multi", last_assistant_message="DONE ACM-14")
+    write_stamp(root, state, tests, SECOND)
+    both_stamps = done_check(root, state, failing, agent_id="Ag3Multi", last_assistant_message="DONE ACM-14")
+    return {
+        "two packages both reach check": f"ARGS: --tests TestA {PACKAGE} {SECOND}" in reason,
+        "two packages both appear in the retry command": f"--tests TestA {PACKAGE} {SECOND}`" in reason,
+        "a stamp on one of two packages still runs the check": one_stamp.get("decision") == "block",
+        "stamps on both packages skip the check": both_stamps == {},
+    }
+
+
+def e2e_red_cases(root: Path, state: Path, failing: Path) -> dict:
+    """A red frontend card with empty tests and a webapp/e2e/ file: check receives --red and both
+    targets, retry command omits --tests, and red stamps on both targets skip the check."""
+    pkg = "webapp/src/features/widgets"
+    spec = "webapp/e2e/widgets.spec.ts"
+    (root / pkg).mkdir(parents=True, exist_ok=True)
+    (root / pkg / "index.ts").write_text("export const x = 1;\n")
+    (root / spec).parent.mkdir(parents=True, exist_ok=True)
+    (root / spec).write_text("test('widgets', () => {});\n")
+    (state / "agents" / "Ag4E2eRed").write_text("ACM-15\n")
+    (state / "cards" / "ACM-15.json").write_text(json.dumps({
+        "key": "ACM-15",
+        "packages": [pkg],
+        "files": [spec, "webapp/src/routes/widgets.tsx"],
+        "tests": [],
+        "red": True,
+    }))
+    blocked = done_check(root, state, failing, agent_id="Ag4E2eRed", last_assistant_message="DONE ACM-15")
+    reason = blocked.get("reason", "")
+    write_stamp(root, state, ["--red"], pkg)
+    one_stamp = done_check(root, state, failing, agent_id="Ag4E2eRed", last_assistant_message="DONE ACM-15")
+    write_stamp(root, state, ["--red"], spec)
+    both_stamps = done_check(root, state, failing, agent_id="Ag4E2eRed", last_assistant_message="DONE ACM-15")
+    (state / "agents" / "Ag5NoTargets").write_text("ACM-16\n")
+    (state / "cards" / "ACM-16.json").write_text(json.dumps({
+        "key": "ACM-16",
+        "packages": [],
+        "files": [],
+        "tests": [],
+    }))
+    no_targets = done_check(root, state, failing, agent_id="Ag5NoTargets", last_assistant_message="DONE ACM-16")
+    no_targets_marker = json.loads((state / "done" / "ACM-16.json").read_text()) if (state / "done" / "ACM-16.json").exists() else {}
+    return {
+        "red e2e card reaches check with --red and e2e file": f"ARGS: --red {pkg} {spec}" in reason,
+        "red e2e retry command has --red and no --tests": f"`scripts/check --red {pkg} {spec}`" in reason,
+        "red e2e card with only package stamped still runs check": one_stamp.get("decision") == "block",
+        "red e2e card with red stamps on package and e2e file skips check": both_stamps == {},
+        "card with no check targets marks done without running check": no_targets == {} and no_targets_marker.get("outcome") == "done" and no_targets_marker.get("checked") is False,
+    }
+
+
+def check_card_done_check(tmp: Path) -> bool:
+    root = done_check_root(tmp)
+    _, state = start_card(tmp, "dc")
+    (state / "agents").mkdir(exist_ok=True)
+    (state / "agents" / "Ag1XyzAbc9").write_text("ACM-12\n")
+    failing, passing, nothing = (fake_check(tmp, n, c) for n, c in (("dc-fail", 1), ("dc-pass", 0), ("dc-none", 2)))
+    blocked = done_check(root, state, failing)
+    reason = blocked.get("reason", "")
+    handback = tmp / "dc-transcript.jsonl"
+    handback.write_text(json.dumps({"type": "assistant", "message": {"content": [
+        {"type": "tool_use", "name": "SubagentHandback", "input": {"message": "CARD GAP ACM-12: x"}}]}}) + "\n")
+    (state / "agents" / "Ag2Subtest").write_text("ACM-13\n")
+    (state / "cards" / "ACM-13.json").write_text(json.dumps(
+        {"key": "ACM-13", "package": "services/core/tests/meter", "files": [], "tests": ["TestX/web search turn bills"]}))
+    spaced = done_check(root, state, failing, agent_id="Ag2Subtest")
+    results = {
+        "subtest name with spaces reaches check": "ARGS: --tests TestX/web search turn bills "
+                                                                  "services/core/tests/meter" in spaced.get("reason", ""),
+        "subtest name with spaces is quoted in the retry command": "--tests 'TestX/web search turn bills' "
+                                                                   "services/core/tests/meter`" in spaced.get("reason", ""),
+        "failing check blocks": blocked.get("decision") == "block",
+        "reason has failing lines": "FAIL store TestX" in reason,
+        "args carry tests and package": "--tests TestInsertEventJudgement_storesEveryColumn,TestListJudgements/empty "
+                                        "services/core/internal/infra/store" in reason,
+        "isolated BUILDER_ID": "BUILDER_ID=ag1xyzab" in reason,
+        "passing check allows": done_check(root, state, passing) == {},
+        "exit 2 allows": done_check(root, state, nothing) == {},
+        "stop_hook_active allows": done_check(root, state, failing, stop_hook_active=True) == {},
+        "CARD GAP allows": done_check(root, state, failing, last_assistant_message="CARD GAP ACM-12: no file") == {},
+        "FAILED allows": done_check(root, state, failing, last_assistant_message="FAILED ACM-12: x") == {},
+        "handback CARD GAP allows": done_check(root, state, failing, last_assistant_message="",
+                                               agent_transcript_path=str(handback)) == {},
+        "no card allows": done_check(root, state, failing, agent_id="other") == {},
+        "missing check script allows": done_check(root, state, tmp / "does-not-exist") == {},
+    }
+    marker = state / "done" / "ACM-12.json"
+
+    def outcome(**kw):
+        if marker.exists():
+            marker.unlink()
+        done_check(root, state, kw.pop("cmd"), **kw)
+        return json.loads(marker.read_text()) if marker.exists() else {}
+
+    blocked_marker = outcome(cmd=failing)
+    passed = outcome(cmd=passing, last_assistant_message="DONE ACM-12")
+    gap = outcome(cmd=failing, last_assistant_message="CARD GAP ACM-12: no file")
+    failed = outcome(cmd=failing, last_assistant_message="FAILED ACM-12: x")
+    retried = outcome(cmd=failing, stop_hook_active=True, last_assistant_message="DONE ACM-12")
+    retried_green = outcome(cmd=passing, stop_hook_active=True, last_assistant_message="DONE ACM-12")
+    results.update({
+        "done marker: none while blocked": blocked_marker == {},
+        "done marker: passing check": passed.get("outcome") == "done" and passed.get("checked") is True
+                                      and passed.get("agent_id") == "Ag1XyzAbc9" and passed.get("key") == "ACM-12",
+        "done marker: CARD GAP": gap.get("outcome") == "card_gap" and gap.get("checked") is False,
+        "done marker: FAILED": failed.get("outcome") == "failed",
+        "done marker: a red second stop is failed": retried.get("outcome") == "failed",
+        "done marker: a green second stop is done": retried_green.get("outcome") == "done"
+                                                    and retried_green.get("checked") is True,
+    })
+    results.update(stamp_cases(root, state, failing))
+    results.update(multi_package_cases(root, state, failing))
+    results.update(e2e_red_cases(root, state, failing))
+    for name, ok in results.items():
+        if not ok:
+            print("FAIL card-done-check:", name)
+    return all(results.values())
+
+
+def check_builder_worktree_cd(tmp: Path) -> bool:
+    main_repo = tmp / "wt-main"
+    wt_repo = tmp / "wt-linked"
+    wt_link = tmp / "wt-symlink"
+    outside = tmp / "wt-outside"
+    outside.mkdir(parents=True)
+
+    (main_repo / ".claude" / "hooks" / "builder").mkdir(parents=True)
+    (main_repo / ".claude" / "hooks" / "guards").mkdir(parents=True)
+    (main_repo / ".claude" / "hooks" / "ledger").mkdir(parents=True)
+    (main_repo / "scripts" / "lib").mkdir(parents=True)
+    (main_repo / PACKAGE).mkdir(parents=True)
+    (main_repo / PACKAGE / "judgement.go").write_text("package store\n")
+    shutil.copy(BUILDER_GUARD, main_repo / ".claude" / "hooks" / "builder")
+    shutil.copy(DONE_CHECK, main_repo / ".claude" / "hooks" / "builder")
+    shutil.copy(WRITE_GUARD, main_repo / ".claude" / "hooks" / "guards")
+    shutil.copy(HOOKS / "ledger" / "event-ledger.py", main_repo / ".claude" / "hooks" / "ledger")
+    shutil.copy(HOOKS / "ledger" / "model-prices.json", main_repo / ".claude" / "hooks" / "ledger")
+    shutil.copy(CARD_START, main_repo / "scripts")
+    shutil.copy(ROOT / "scripts" / "lib" / "ticket_corpus.py", main_repo / "scripts" / "lib")
+    shutil.copy(ROOT / "scripts" / "lib" / "check_stamp.py", main_repo / "scripts" / "lib")
+    shutil.copy(CARD_SCOPE_LIB, main_repo / "scripts" / "lib")
+
+    git = ["git", "-C", str(main_repo), "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]
+    subprocess.run(["git", "init", "-q", str(main_repo)], check=True)
+    subprocess.run([*git, "add", "-A"], check=True)
+    subprocess.run([*git, "commit", "-q", "-m", "init"], check=True)
+    subprocess.run([*git, "worktree", "add", "-q", "-b", "wt-branch", str(wt_repo)], check=True)
+    (wt_repo / "sub").mkdir()
+    wt_link.symlink_to(wt_repo)
+
+    wt_real = os.path.realpath(wt_repo)
+    bg_hook = main_repo / ".claude" / "hooks" / "builder" / "builder-bash-guard.py"
+    wg_hook = main_repo / ".claude" / "hooks" / "guards" / "write-scope-guard.py"
+    dc_hook = main_repo / ".claude" / "hooks" / "builder" / "card-done-check.py"
+
+    def run_bg(command: str, agent_id: str = "ag-wt") -> str:
+        payload = {"tool_input": {"command": command}, "agent_id": agent_id, "cwd": str(main_repo)}
+        return decision(run_hook(bg_hook, payload, HARNESS_STATE_DIR=""))
+
+    results = {
+        "allow cd wt_repo && card-start": run_bg(f"cd {wt_repo} && scripts/card-start AGW-1", "ag-wt") == "allow",
+        "allow cd wt_link && check": run_bg(f"cd {wt_link} && scripts/check services/core/pkg", "ag-wt2") == "allow",
+        "allow cd wt_repo/sub && git status": run_bg(f"cd {wt_repo}/sub && git status", "ag-wt2") == "allow",
+        "allow cd wt_repo && abs wt check": run_bg(f"cd {wt_repo} && {wt_repo}/scripts/check pkg", "ag-wt2") == "allow",
+        "allow cd wt_repo/sub && abs wt check": run_bg(f"cd {wt_repo}/sub && {wt_repo}/scripts/check pkg", "ag-wt2") == "allow",
+        "allow cd services/core && go generate": run_bg("cd services/core && go generate ./...", "ag-wt2") == "allow",
+        "allow cd main_repo && abs main check": run_bg(f"cd {main_repo} && {main_repo}/scripts/check pkg", "ag-wt2") == "allow",
+        "deny cd services/core && scripts/check": run_bg("cd services/core && scripts/check x", "ag-bad") == "deny",
+        "deny cd wt_repo/.claude && scripts/check": run_bg(f"cd {wt_repo}/.claude && scripts/check x", "ag-bad") == "deny",
+        "deny cd wt_repo && main_repo card-start": run_bg(
+            f"cd {wt_repo} && {main_repo}/scripts/card-start AGW-1", "ag-bad") == "deny",
+        "deny cd main_repo/.git && ls": run_bg(f"cd {main_repo}/.git && ls", "ag-bad") == "deny",
+        "deny cd outside && card-start": run_bg(f"cd {outside} && scripts/card-start AGW-1", "ag-bad") == "deny",
+        "deny cd ../.. && ls": run_bg("cd ../.. && ls", "ag-bad") == "deny",
+        "deny cd - && ls": run_bg("cd - && ls", "ag-bad") == "deny",
+        "deny cd $HOME && ls": run_bg("cd $HOME && ls", "ag-bad") == "deny",
+    }
+
+    main_agent_file = main_repo / ".claude" / "state" / "agents" / "ag-wt"
+    wt_agent_file = wt_repo / ".claude" / "state" / "agents" / "ag-wt"
+    results["records AGW-1 + realpath(wt_repo) in main_repo"] = (
+        main_agent_file.exists() and main_agent_file.read_text() == f"AGW-1\n{wt_real}\n"
+    )
+    results["mirrors agent binding into wt_repo"] = (
+        wt_agent_file.exists() and wt_agent_file.read_text() == f"AGW-1\n{wt_real}\n"
+    )
+    results["denied cd does not record binding"] = not (main_repo / ".claude" / "state" / "agents" / "ag-bad").exists()
+
+    pkg = tmp / "wt-card.md"
+    pkg.write_text(CARD_BODY)
+    cs_env = dict(os.environ, CARD_START_PACKAGE_FILE=str(pkg))
+    cs_env.pop("HARNESS_STATE_DIR", None)
+    cs_out = subprocess.run([sys.executable, str(wt_repo / "scripts" / "card-start"), "AGW-1"],
+                            cwd=wt_repo, capture_output=True, text=True, env=cs_env)
+    results["card-start exits 0"] = cs_out.returncode == 0
+    results["card-start prints Worktree header"] = cs_out.stdout.startswith(
+        f"Worktree: {wt_real}\nUse repo-relative paths or paths under {wt_real}.\n\n"
+    )
+    results["card-start writes wt_repo card json"] = (wt_repo / ".claude" / "state" / "cards" / "AGW-1.json").exists()
+
+    card_rel = f"{PACKAGE}/judgement.go"
+
+    def run_wg(path: str, agent_id: str = "ag-wt") -> dict:
+        payload = {"tool_name": "Edit", "tool_input": {"file_path": path}, "cwd": str(main_repo), "agent_id": agent_id}
+        return run_hook(wg_hook, payload, *CARD_SCOPE, HARNESS_STATE_DIR="")
+
+    wrong_checkout = run_wg(str(main_repo / card_rel))
+    wrong_reason = wrong_checkout.get("hookSpecificOutput", {}).get("permissionDecisionReason", "")
+    results["write-scope allows wt_repo card file"] = decision(run_wg(str(wt_repo / card_rel))) == "allow"
+    results["write-scope denies main_repo card file"] = (
+        decision(wrong_checkout) == "deny" and wt_real in wrong_reason
+        and os.path.realpath(main_repo) in wrong_reason and "main checkout" not in wrong_reason
+    )
+    results["write-scope denies wt_repo unlisted file"] = decision(run_wg(str(wt_repo / "other.go"))) == "deny"
+
+    # Bound to wt_repo, but card-start ran from main_repo: the card json sits only in main_repo's state.
+    main_state = main_repo / ".claude" / "state"
+    (main_state / "cards").mkdir(parents=True, exist_ok=True)
+    (main_state / "cards" / "AGW-2.json").write_text(json.dumps(
+        {"key": "AGW-2", "files": [card_rel], "packages": [PACKAGE], "tests": ["TestA"]}))
+    (main_state / "agents" / "ag-fb").write_text(f"AGW-2\n{wt_real}\n")
+    (main_state / "agents" / "ag-none").write_text(f"AGW-404\n{wt_real}\n")
+    results["write-scope falls back to main_repo card json: listed"] = (
+        decision(run_wg(str(wt_repo / card_rel), "ag-fb")) == "allow")
+    results["write-scope falls back to main_repo card json: unlisted"] = (
+        decision(run_wg(str(wt_repo / "other.go"), "ag-fb")) == "deny")
+    results["write-scope fails open when no card json exists"] = (
+        decision(run_wg(str(wt_repo / "other.go"), "ag-none")) == "allow")
+
+    cwd_log = tmp / "dc-wt-cwd.txt"
+    cwd_check = tmp / "dc-wt-check.sh"
+    cwd_check.write_text(f'#!/bin/sh\npwd -P > "{cwd_log}"\nexit 0\n')
+    cwd_check.chmod(0o755)
+    dc_payload = {"hook_event_name": "SubagentStop", "agent_id": "ag-wt", "stop_hook_active": False,
+                  "last_assistant_message": "DONE AGW-1"}
+    dc_out = run_hook(dc_hook, dc_payload, HARNESS_STATE_DIR="", CARD_CHECK_CMD=str(cwd_check))
+    results["card-done-check runs in wt_repo"] = (
+        dc_out == {} and cwd_log.exists() and os.path.realpath(cwd_log.read_text().strip()) == wt_real
+    )
+    fail_check = tmp / "dc-wt-fail.sh"
+    fail_check.write_text("#!/bin/sh\necho 'FAIL TestA'\nexit 1\n")
+    fail_check.chmod(0o755)
+    fb_out = run_hook(dc_hook, dict(dc_payload, agent_id="ag-fb", last_assistant_message="DONE AGW-2"),
+                      HARNESS_STATE_DIR="", CARD_CHECK_CMD=str(fail_check))
+    results["card-done-check falls back to main_repo card json"] = (
+        fb_out.get("decision") == "block" and "AGW-2" in fb_out.get("reason", ""))
+    none_out = run_hook(dc_hook, dict(dc_payload, agent_id="ag-none", last_assistant_message="DONE AGW-404"),
+                        HARNESS_STATE_DIR="", CARD_CHECK_CMD=str(fail_check))
+    results["card-done-check fails open when no card json exists"] = none_out == {}
+
+    wt_transcript = tmp / "wt-ledger.jsonl"
+    write_transcript(wt_transcript, [tool_record(("Bash", {"command": "git status"}))])
+    ledger_payload = {
+        "hook_event_name": "SubagentStop",
+        "session_id": "s-wt",
+        "agent_type": "backend-builder",
+        "agent_id": "ag-wt",
+        "agent_transcript_path": str(wt_transcript),
+        "last_assistant_message": "DONE AGW-1",
+    }
+    fire_ledger(main_repo, ledger_payload, dead_url())
+    wt_rec = (ledger_lines(main_repo, "subagents.jsonl") or [{}])[0]
+    results["event-ledger reads 2-line binding and wt_repo card shape"] = (
+        wt_rec.get("card") == "AGW-1" and wt_rec.get("shape") == "store"
+    )
+
+    for name, ok in results.items():
+        if not ok:
+            print("FAIL builder-worktree-cd:", name)
+    return all(results.values())
+
+
+def check_ledger_agent_type_and_arm(tmp: Path) -> bool:
+    root = ledger_copy(tmp, "arm")
+    session = tmp / "arm-projects" / "sess1"
+    subs = session / "subagents"
+    subs.mkdir(parents=True)
+    (subs / "agent-abc.meta.json").write_text(json.dumps({"agentType": "backend-builder"}))
+    write_transcript(subs / "agent-abc.jsonl", [usage_record("m1", "claude-sonnet-5-5", output_tokens=5)])
+    main_transcript = tmp / "arm-projects" / "sess1.jsonl"
+    main_transcript.write_text("")
+    env = dict(HARNESS_ARM="")
+    payload = {"hook_event_name": "SubagentStop", "agent_type": "", "agent_id": "abc", "session_id": "sess1",
+               "transcript_path": str(main_transcript)}
+    fire_ledger(root, payload, dead_url(), **env)
+    (root / ".claude" / "harness-arm").write_text("B\n")
+    fire_ledger(root, dict(payload, agent_id="zzz"), dead_url(), **env)
+    fire_ledger(root, dict(payload, agent_type="plan-critic"), dead_url(), **dict(env, HARNESS_ARM="A"))
+    from_meta, unknown, explicit = ledger_lines(root, "subagents.jsonl")
+    return (from_meta["agent_type"] == "backend-builder" and from_meta["model"] == "claude-sonnet-5-5"
+            and "duration_s" in from_meta or from_meta.get("model") == "claude-sonnet-5-5") and (
+        from_meta["arm"] == "" and unknown["agent_type"] == "unknown" and unknown["arm"] == "B"
+        and explicit["agent_type"] == "plan-critic" and explicit["arm"] == "A")
+
+
+def tool_record(*calls) -> dict:
+    blocks = [{"type": "tool_use", "name": name, "input": args} for name, args in calls]
+    return {"type": "assistant", "timestamp": "2026-10-20T10:00:00.000Z", "message": {"id": "t", "content": blocks}}
+
+
+def check_ledger_builder_fields(tmp: Path) -> bool:
+    root = ledger_copy(tmp, "bld")
+    state = root / ".claude" / "state"
+    (state / "cards").mkdir(parents=True)
+    (state / "agents").mkdir()
+    (state / "cards" / "ACM-12.json").write_text(json.dumps({"key": "ACM-12", "shape": "store"}))
+    (state / "agents" / "viastate").write_text("ACM-12\n")
+    bash = lambda command: ("Bash", {"command": command})  # noqa: E731
+    transcript = tmp / "bld-agent.jsonl"
+    write_transcript(transcript, [
+        tool_record(bash("scripts/card-start ACM-12")),
+        tool_record(bash("cd services/core && grep -rn Foo internal | head -20"), bash("rg -n 'x' services/core"),
+                    bash("ls services/core"), bash("go generate ./... && find . -name '*.go'")),
+        tool_record(bash("scripts/check --tests TestA services/core/internal/infra/store"), bash("scripts/check services/core/x"),
+                    bash("git status"), ("LSP", {"operation": "hover"}), ("LSP", {"operation": "goToDefinition"})),
+        tool_record(("SubagentHandback", {"message": "DONE ACM-12 two files"})),
+    ])
+    base = {"hook_event_name": "SubagentStop", "session_id": "s", "agent_type": "backend-builder", "agent_transcript_path": str(transcript)}
+    fire_ledger(root, dict(base, agent_id="a1", last_assistant_message=""), dead_url())
+    quiet = tmp / "bld-quiet.jsonl"
+    write_transcript(quiet, [tool_record(bash("go build ./..."))])
+    for outcome, text in (("card_gap", "CARD GAP ACM-12: no signature"), ("failed", "FAILED ACM-12: red"), ("unknown", "I am done")):
+        fire_ledger(root, dict(base, agent_id="viastate", agent_transcript_path=str(quiet), last_assistant_message=text),
+                    dead_url())
+    fire_ledger(root, dict(base, agent_id="crit", agent_type="plan-critic"), dead_url())
+    done, gap, failed, unknown, critic = ledger_lines(root, "subagents.jsonl")
+    return (done["card"] == "ACM-12" and done["shape"] == "store" and done["searches"] == 6 and done["lsp_calls"] == 2
+            and done["check_runs"] == 2 and done["outcome"] == "done"
+            and gap["card"] == "ACM-12" and gap["searches"] == 0 and gap["check_runs"] == 0 and gap["outcome"] == "card_gap"
+            and failed["outcome"] == "failed" and unknown["outcome"] == "unknown" and "card" not in critic)
+
+
+def check_session_start_toolchain(tmp: Path) -> bool:
+    repo = tmp / "toolchain-repo"
+    (repo / "services" / "core").mkdir(parents=True)
+    (repo / "services" / "core" / "go.mod").write_text("module acme/services/core\n\ngo 1.25.0\n")
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "core.hooksPath", ".githooks"], check=True)
+    subprocess.run(["git", "-C", str(repo), "checkout", "-q", "-B", "feature"], check=True)
+
+    def run_with(tools: dict, config: Path | None = None) -> str:
+        bin_dir = tmp / f"toolchain-bin-{len(tools)}-{tools.get('go', '')}-{tools.get('python3', '')}"
+        bin_dir.mkdir(exist_ok=True)
+        if "python3" not in tools and not (bin_dir / "python3").exists():
+            # /usr/bin/python3 is too old on macOS; the hook must see the interpreter running this.
+            (bin_dir / "python3").symlink_to(sys.executable)
+        for name, body in tools.items():
+            exe = bin_dir / name
+            exe.write_text(f"#!/bin/sh\n{body}\n")
+            exe.chmod(0o755)
+        env = dict(os.environ, PATH=f"{bin_dir}:/usr/bin:/bin", CLAUDE_CONFIG_DIR=str(config or tmp / "no-config"))
+        out = subprocess.run(["sh", str(HOOKS / "session" / "session-start-check.sh")], cwd=repo, capture_output=True,
+                             text=True, env=env)
+        return json.loads(out.stdout)["hookSpecificOutput"]["additionalContext"] if out.stdout.strip() else ""
+
+    lsp = {"gopls": "exit 0"}
+    old = run_with(dict(lsp, go="echo go1.22.1"))
+    bare = run_with({"go": "echo go1.25.3"})
+    same = run_with(dict(lsp, go="echo go1.25.0"))
+    newer = run_with(dict(lsp, go="echo go1.26.1"))
+    broken = run_with(dict(lsp, go="exit 1"))
+    old_python = run_with(dict(lsp, go="echo go1.25.0", python3="echo 3.9; exit 1"))
+    (repo / ".claude").mkdir(exist_ok=True)
+    (repo / ".claude" / "settings.json").write_text(json.dumps({"enabledPlugins": {"a@m": True, "b@m": True, "c@m": False}}))
+    config = tmp / "plugin-config"
+    (config / "plugins").mkdir(parents=True, exist_ok=True)
+    (config / "plugins" / "installed_plugins.json").write_text(json.dumps({"plugins": {"a@m": [{}]}}))
+    one_missing = run_with(dict(lsp, go="echo go1.26.1"), config)
+    (config / "plugins" / "installed_plugins.json").write_text(json.dumps({"plugins": {"a@m": [{}], "b@m": [{}]}}))
+    all_installed = run_with(dict(lsp, go="echo go1.26.1"), config)
+    (repo / ".claude" / "settings.json").unlink()
+    return ("python3 on PATH is 3.9, older than the 3.15" in old_python and "Go" not in old_python
+            and "python3" not in old + bare and "older than the go 1.25.0" in old and "Go 1.22.1" in old and "is not on PATH" not in old
+            and "gopls is not on PATH" in bare and "typescript-language-server" not in bare and "older than" not in bare
+            and "not installed, so they do not load: b@m." in one_missing and "a@m" not in one_missing and "c@m" not in one_missing
+            and all_installed == "" and same == "" and newer == "" and broken == "")
+
+
+def check_session_start_stale_worktrees(tmp: Path) -> bool:
+    """More than 5 clean worktrees merged into origin/main and idle past the grace window give a note."""
+    env_git = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t", GIT_COMMITTER_NAME="t",
+                   GIT_COMMITTER_EMAIL="t@t")
+
+    def git(*args, cwd):
+        return subprocess.run(["git", *args], cwd=cwd, env=env_git, check=True, capture_output=True,
+                              text=True).stdout.strip()
+
+    origin, repo = tmp / "stale-origin.git", tmp / "stale-repo"
+    repo.mkdir()
+    git("init", "-q", "--bare", "-b", "main", str(origin), cwd=tmp)
+    git("init", "-q", "-b", "main", cwd=repo)
+    (repo / "scripts" / "harness").mkdir(parents=True)
+    shutil.copy(ROOT / "scripts" / "harness" / "prune-worktrees", repo / "scripts" / "harness")
+    git("add", "-A", cwd=repo)
+    git("commit", "-q", "-m", "init", cwd=repo)
+    git("remote", "add", "origin", str(origin), cwd=repo)
+    git("push", "-q", "-u", "origin", "main", cwd=repo)
+    git("checkout", "-q", "-b", "feature", cwd=repo)
+    bin_dir = tmp / "stale-bin"
+    bin_dir.mkdir()
+    (bin_dir / "python3").symlink_to(sys.executable)
+    env = dict(os.environ, PATH=f"{bin_dir}:{os.environ['PATH']}")
+    old = time.time() - 48 * 3600
+
+    def add_old_worktree(n: int) -> None:
+        wt = tmp / f"stale-wt-{n}"
+        git("worktree", "add", "-q", "-b", f"worktree-agent-{n}", str(wt), "origin/main", cwd=repo)
+        admin = Path(git("rev-parse", "--absolute-git-dir", cwd=wt))
+        for name in ("HEAD", "index", "logs/HEAD"):
+            if (admin / name).exists():
+                os.utime(admin / name, (old, old))
+
+    def context() -> str:
+        out = subprocess.run(["sh", str(HOOKS / "session" / "session-start-check.sh")], cwd=repo,
+                             capture_output=True, text=True, env=env, timeout=60)
+        return json.loads(out.stdout)["hookSpecificOutput"]["additionalContext"] if out.stdout.strip() else ""
+
+    for n in range(5):
+        add_old_worktree(n)
+    five = context()
+    add_old_worktree(5)
+    git("worktree", "add", "-q", "-b", "fresh", str(tmp / "stale-wt-fresh"), cwd=repo)
+    six = context()
+    return "worktrees are merged" not in five and "6 worktrees are merged and unused" in six
+
+
+POLL_DENY = [
+    "until grep -q PASS /tmp/gate.log; do sleep 10; done",
+    "while pgrep -f 'go test' >/dev/null; do sleep 5; done; tail -5 /tmp/gate.log",
+    "for i in $(seq 1 30); do\n  [ -f done.txt ] && break\n  sleep 2\ndone",
+    "while true; do /bin/sleep 1; done",
+    "while sleep 5; do pgrep go || break; done",
+    "bash -c 'until [ -f x ]; do sleep 1; done'",
+    "until grep -q PASS /tmp/gate.log; do env sleep 10; done",
+    "while pgrep go; do nohup sleep 5; done",
+]
+POLL_ALLOW = [
+    "sleep 5",
+    "sleep 2 && curl -s localhost:8080/health",
+    "sleep 2 && curl http://localhost:8080/health",
+    "for f in *.go; do gofmt -l \"$f\"; done; sleep 1",
+    "git commit -m 'while loop: do not sleep; done'",
+    "for f in sleep wake; do echo \"$f\"; done",
+    "cat <<'EOF' > /tmp/x.sh\nwhile true; do sleep 1; done\nEOF",
+    "while 'unbalanced; do sleep",
+    "",
+]
+POLL_MONITOR_DENY = [
+    "sleep 1700; echo tick",
+    "sleep 60",
+    "sh -c 'sleep 60'",
+    "env sleep 60",
+    "VAR=1 sleep 60",
+    "nohup sleep 9",
+    "command sleep 5",
+    "exec sleep 5",
+    "timeout 100 sleep 60",
+    "python3 -c 'import time; time.sleep(1700)'",
+    "while true; do echo tick; done",
+    "while true; do sleep 30; echo tick; done",
+    "while :; do echo tick; sleep 5; done",
+    "until false; do sleep 5; done",
+    "for i in 1 2 3; do sleep 60; done",
+    "bash -c 'while true; do echo x; done'",
+]
+POLL_MONITOR_ALLOW = [
+    "tail -f /tmp/build.log",
+    "tail -f /tmp/build.log | grep --line-buffered ERR",
+    "tail -f /tmp/build.log | while read l; do echo \"$l\"; done",
+    "until gh pr view 7 --json state | grep -q MERGED; do sleep 30; done",
+    "until [ -s /tmp/x ]; do sleep 10; done",
+    "while ! test -f /tmp/done; do sleep 5; done",
+    "bash -c 'until grep -q DONE /tmp/job.log; do sleep 5; done'",
+    "python3 -c 'import os, time\nwhile not os.path.exists(\"x\"): time.sleep(1)'",
+    "",
+]
+
+
+def poll_guard(payload) -> str:
+    out = run_hook(HOOKS / "guards" / "poll-guard.py", payload)
+    got = decision(out)
+    if got == "deny" and "run_in_background" not in out["hookSpecificOutput"].get("permissionDecisionReason", ""):
+        return "no-hint"
+    return got
+
+
+def check_poll_guard() -> int:
+    failures = 0
+    cases = [({"tool_name": "Bash", "tool_input": {"command": c}}, "deny") for c in POLL_DENY]
+    cases += [({"tool_name": "Bash", "tool_input": {"command": c}}, "allow") for c in POLL_ALLOW]
+    cases += [({"tool_name": "Monitor", "tool_input": {"command": c}}, "deny") for c in POLL_MONITOR_DENY]
+    cases += [({"tool_name": "Monitor", "tool_input": {"command": c}}, "allow") for c in POLL_MONITOR_ALLOW]
+    cases += [
+        ("not json", "allow"),
+        ({"tool_name": "Bash", "tool_input": None}, "allow"),
+        ({"tool_name": "Monitor", "tool_input": None}, "allow"),
+    ]
+    for payload, want in cases:
+        got = poll_guard(payload)
+        failures += got != want
+        label = payload if not isinstance(payload, dict) else f"{payload.get('tool_name')}:{(payload.get('tool_input') or {}).get('command')!r}"
+        print(f"{'ok  ' if got == want else 'FAIL'} poll-guard {want:5} {label}" + ("" if got == want else f" -> {got}"))
+    settings = json.loads((ROOT / ".claude" / "settings.base.json").read_text())
+    monitor_hooks = [
+        h for g in settings["hooks"]["PreToolUse"] if g.get("matcher") == "Monitor"
+        for h in g.get("hooks", []) if "poll-guard.py" in h.get("command", "")
+    ]
+    ok = len(monitor_hooks) == 1 and "if" not in monitor_hooks[0]
+    failures += not ok
+    print(f"{'ok  ' if ok else 'FAIL'} poll-guard settings.base.json wires Monitor without if filter")
+    return failures
+
+
+def check_bash_guard_raw_go_test(repo: Path) -> bool:
+    cwd = str(repo)
+    cases = [
+        ("go test ./internal/foo", ("--block-raw-go-test",), "deny"),
+        ("cd services/core && go test -v ./...", ("--block-raw-go-test",), "deny"),
+        ("CGO_ENABLED=0 go test ./...", ("--block-raw-go-test",), "deny"),
+        ("scripts/gate --changed --integ", ("--block-raw-go-test",), "allow"),
+        ("go generate ./internal/foo", ("--block-raw-go-test",), "allow"),
+        ("go -C x test ./...", ("--block-raw-go-test",), "deny"),
+        ("env go test ./...", ("--block-raw-go-test",), "deny"),
+        ("time go test ./...", ("--block-raw-go-test",), "deny"),
+        ("nohup go test ./... 2>&1 | tail -5", ("--block-raw-go-test",), "deny"),
+        ("(cd services/core && go test ./...)", ("--block-raw-go-test",), "deny"),
+        ('bash -c "go test ./..."', ("--block-raw-go-test",), "deny"),
+        ("gotestsum ./...", ("--block-raw-go-test",), "deny"),
+        ("go vet ./...", ("--block-raw-go-test",), "allow"),
+        ("go build ./...", ("--block-raw-go-test",), "allow"),
+        ("go -C services/core generate ./...", ("--block-raw-go-test",), "allow"),
+        ("scripts/check services/core/a", ("--block-raw-go-test",), "allow"),
+        ('git commit -m "go test"', ("--block-raw-go-test",), "allow"),
+        ("go test ./...", (), "allow"),
+        ("npx playwright test e2e/a.spec.ts", ("--block-browser-tests",), "deny"),
+        ("cd webapp && ./node_modules/.bin/playwright test", ("--block-browser-tests",), "deny"),
+        ("npm run test", ("--block-browser-tests",), "deny"),
+        ("npm --prefix webapp test", ("--block-browser-tests",), "deny"),
+        ("npm run e2e:ui", ("--block-browser-tests",), "deny"),
+        ('sh -c "npx playwright test"', ("--block-browser-tests",), "deny"),
+        ("scripts/gate frontend", ("--block-browser-tests",), "allow"),
+        ("npm run lint:scss", ("--block-browser-tests",), "allow"),
+        ("./node_modules/.bin/playwright test --list", ("--block-browser-tests",), "deny"),
+        ("npx playwright test", (), "allow"),
+        # regression: scoped package, value flags, exec/dlx, flags after `run`
+        ("npx @playwright/test test", ("--block-browser-tests",), "deny"),
+        ("npx -y @playwright/test test", ("--block-browser-tests",), "deny"),
+        ("pnpm -F webapp test", ("--block-browser-tests",), "deny"),
+        ("pnpm --filter webapp test", ("--block-browser-tests",), "deny"),
+        ("yarn --cwd webapp test", ("--block-browser-tests",), "deny"),
+        ("npm exec playwright test", ("--block-browser-tests",), "deny"),
+        ("npm exec -- playwright test", ("--block-browser-tests",), "deny"),
+        ("pnpm exec playwright test", ("--block-browser-tests",), "deny"),
+        ("pnpm dlx @playwright/test test", ("--block-browser-tests",), "deny"),
+        ("npm run -s test", ("--block-browser-tests",), "deny"),
+        ("npm run --silent e2e:ui", ("--block-browser-tests",), "deny"),
+        ("pnpm -F webapp run -s e2e", ("--block-browser-tests",), "deny"),
+        ("pnpm exec tsc --noEmit", ("--block-browser-tests",), "allow"),
+        ("npm run -s lint:scss", ("--block-browser-tests",), "allow"),
+        ("pnpm --filter webapp build", ("--block-browser-tests",), "allow"),
+    ]
+    ok = True
+    for command, flags, want in cases:
+        got = run_guard(command, cwd, *flags)
+        if got != want:
+            ok = False
+            print(f"FAIL bash-write-guard {flags} {want} {command!r} -> {got}")
+    return ok
+
+
+def check_bash_guard_search_cap(repo: Path) -> bool:
+    cwd = str(repo)
+    cases = [
+        ('rg "Handler" services/', "deny"),
+        ('grep -rn "Store" services/core', "deny"),
+        ('find services/ -name "*.go"', "deny"),
+        ('rg -g*.toml "Handler" services/', "deny"),
+        ('rg "Handler" services/ && echo ok | head -1', "deny"),
+        ('find services/ -name "*.go" | grep -l foo', "deny"),
+        ('rg -n "Handler" services/ | head -n 80', "allow"),
+        ('rg -n -m 20 "Handler" services/', "allow"),
+        ('rg -n -m20 "Handler" services/', "allow"),
+        ('rg --max-count=20 "Handler" services/', "allow"),
+        ('grep -rn -l "Store" services/', "allow"),
+        ('grep -rnlm 10 "Store" services/', "allow"),
+        ('grep -c "Store" services/core/a.go', "allow"),
+        ('find services/ -maxdepth 3 -name "*.go" | head -40', "allow"),
+        ('find services/ -maxdepth 2 | wc -l', "allow"),
+        ('scripts/tickets show AGW-1 AGW-2', "allow"),
+        ('{ grep -rn foo .; }', "deny"),
+        ('( grep -rn foo . )', "deny"),
+        ('for f in a; do grep -rn x "$f"; done', "deny"),
+        ('if true; then rg foo .; else rg bar .; fi', "deny"),
+        ('! grep -rn foo .', "deny"),
+        ('time rg foo .', "deny"),
+        ('env LC_ALL=C grep -rn foo .', "deny"),
+        ('LC_ALL=C grep -rn foo .', "deny"),
+        ('command grep -rn foo .', "deny"),
+        ('nohup rg foo .', "deny"),
+        ('ls | xargs -n 1 grep foo', "deny"),
+        ('sh -c "grep -rn foo ."', "deny"),
+        ("bash -c 'rg foo .'", "deny"),
+        ('git grep foo', "deny"),
+        ('git -C services grep foo', "deny"),
+        ('git grep -l foo', "allow"),
+        ('git grep foo | head -20', "allow"),
+        ('time rg foo . | head -20', "allow"),
+        ('sh -c "grep -rn foo ." | head -20', "allow"),
+        ('ls | xargs grep -l foo', "allow"),
+        ('grep -rn x . | head -n 80 | cat', "allow"),
+        ('grep -rn foo . | sort | head', "allow"),
+        ('git log --oneline | head', "allow"),
+    ]
+    ok = True
+    for command, want in cases:
+        got = run_guard(command, cwd, "--require-search-cap")
+        if got != want:
+            ok = False
+            print(f"FAIL bash-write-guard --require-search-cap {want} {command!r} -> {got}")
+    for command, want in (
+        ("SHIP_SKIP_STAMPS=1 scripts/ship 7", "deny"),
+        ("env SHIP_SKIP_STAMPS=1 scripts/ship 7", "deny"),
+        ("export SHIP_SKIP_STAMPS=1; scripts/ship 7", "deny"),
+        ("export SHIP_SKIP_STAMPS", "deny"),
+        ("cd /tmp && SHIP_SKIP_STAMPS=1 python3 x.py", "deny"),
+        ("sh -c 'SHIP_SKIP_STAMPS=1 scripts/ship 7'", "deny"),
+        ("scripts/ship 7", "allow"),
+        ("python3 scripts/selftest/ship-selftest", "allow"),
+        ("grep -rn SHIP_SKIP_STAMPS scripts/ship", "allow"),
+        ('git commit -m "SHIP_SKIP_STAMPS=1 is for selftests"', "allow"),
+        ('scripts/ship --revert-reason "prod 500s on login" 7', "allow"),
+        ("scripts/ship --revert-reason 'p99 > 2s; rollback' 7", "allow"),
+        ('cd /tmp && scripts/ship --revert-reason="main is down" 7', "allow"),
+    ):
+        got = run_guard(command, cwd)
+        if got != want:
+            ok = False
+            print(f"FAIL bash-write-guard SHIP_SKIP_STAMPS {want} {command!r} -> {got}")
+    # Default (without flag) still allows uncapped searches.
+    default_got = run_guard('rg "Handler" services/', cwd)
+    if default_got != "allow":
+        ok = False
+        print(f"FAIL bash-write-guard default allow uncapped rg -> {default_got}")
+    return ok
+
+
+LSP_HINT = HOOKS / "hints" / "lsp-hint.py"
+
+# Each row is a real transcript grep, renamed: the silent rows are false positives of the old
+# deny-guard, the hint rows its false negatives.
+LSP_SILENT = [
+    'grep -n "blueprint" src/design/themes/themes.ts',
+    'grep -n -A 15 "ember" src/design/themes/themes.ts',
+    'grep -n "avatars\\|templates\\|Consumer" internal/infra/api/api.go',
+    'grep -n "CostCents\\|Cents\\|cost" internal/jobs/providers/imagegen.go',
+    'grep -n "upgrade\\|accent" web/src/design/showcase/Compositions.tsx',
+    'grep -n "avatars" web/src/routeTree.gen.ts',
+    'grep -n "status\\|thumbnailUrl" web/src/types/template.ts',
+    'grep -n "FooBarBaz" docs/TRACKER.md',
+    'grep -rn "colorAccentBg" web/src/design/tokens/_colors.scss',
+    'grep -c "GetActiveAssetForBeat" server/internal/beat/store.go',
+    'grep -v "GetActiveAssetForBeat" server/internal/beat/store.go',
+    'grep -rn "GetActiveAssetForBeat" docs/',
+    'grep -n "for consistency\\|render inline" server/internal/beat/store.go',
+    "echo hi",
+]
+LSP_HINTED = [
+    'grep -n "func New\\|scriptmodel.Config\\|type Config" internal/jobs/scriptmodel/*.go',
+    "grep -n 'imagegen.New(' internal/jobs/providers/imagegen_test.go",
+    'grep -n "export interface CardProps" -A 20 src/design/components/Card/Card.tsx',
+    'grep -nE "func \\(h \\*Handler\\)" server/internal/beat/handler/handler.go',
+    'grep -n "export type BadgeVariant" -A 3 src/design/components/Badge/Badge.types.ts',
+    'grep -rn "GetActiveAssetForBeat" server/internal/',
+    "grep -rn 'getAccountID' server/internal/",
+    'grep -n "jobProcessor\\." internal/jobs/worker/render.go',
+    'grep -rn "func.*CheckBalance\\|func.*DebitCredits" internal/usage/processor/*.go',
+    'grep -n "type Beat struct\\|some prose here" server/internal/beat/store.go',
+    'grep -n "^func Test\\|^}" server/internal/beat/store_test.go',
+    "find . -name '*.go'",
+    'ps aux | grep "go test" | grep -v grep',
+]
+
+
+def lsp_hint(payload, state: Path) -> str:
+    out = run_hook(LSP_HINT, payload, state=state)
+    if "exit" in out:
+        return f"exit {out['exit']}"
+    if not out:
+        return "silent"
+    hso = out.get("hookSpecificOutput", {})
+    if "permissionDecision" in hso or out.get("continue") is False:
+        return "block"
+    return "hint" if "[lsp-hint]" in hso.get("additionalContext", "") else "no-marker"
+
+
+def check_lsp_hint() -> int:
+    failures = 0
+    with tempfile.TemporaryDirectory() as tmp:
+        t = Path(tmp)
+        state = t / "state"
+        (t / "server" / "internal" / "beat").mkdir(parents=True)
+        (t / "server" / "internal" / "beat" / "store.go").write_text("package beat\n")
+        (t / "docs").mkdir()
+        (t / "docs" / "notes.md").write_text("# notes\n")
+        big, small, md = t / "big.go", t / "small.go", t / "notes.md"
+        big.write_text("package x\n" * 400)
+        small.write_text("package x\n" * 10)
+        md.write_text("# x\n" * 400)
+        session = iter(range(10_000))
+
+        def bash(command, cwd=tmp):
+            return {"tool_name": "Bash", "session_id": f"s{next(session)}", "cwd": cwd,
+                    "tool_input": {"command": command}}
+
+        def read(path, **extra):
+            return {"tool_name": "Read", "session_id": f"s{next(session)}",
+                    "tool_input": {"file_path": str(path), **extra}}
+
+        def grep(**tool_input):
+            return {"tool_name": "Grep", "session_id": f"s{next(session)}", "cwd": tmp,
+                    "tool_input": tool_input}
+
+        cases = [(c, bash(c), "silent") for c in LSP_SILENT]
+        cases += [(c, bash(c), "hint") for c in LSP_HINTED]
+        cases += [
+            ("grep after cd resolves against cwd",
+             bash('grep -rn "GetActiveAssetForBeat" internal/', cwd=str(t / "server")), "hint"),
+            ("Grep tool on a go path", grep(pattern="type JobGraphEdge struct", path="server/internal", type="go"), "hint"),
+            ("Grep tool on a markdown glob", grep(pattern="GetActiveAssetForBeat", glob="*.md"), "silent"),
+            ("Grep tool on a folder with no code", grep(pattern="GetActiveAssetForBeat", path="docs"), "silent"),
+            ("Read of a large .go file", read(big), "hint"),
+            ("Read of a small .go file", read(small), "silent"),
+            ("Read of a large .md file", read(md), "silent"),
+            ("ranged Read", read(big, offset=100, limit=40), "silent"),
+            ("Read of a missing file", read(t / "gone.go"), "silent"),
+            ("cat of a large code file", bash(f"cat {big}"), "hint"),
+            ("cat -n of a large code file", bash(f"cat -n {big}"), "hint"),
+            ("cat > is a write", bash(f"cat > {big}"), "silent"),
+            ("cat heredoc is a write", bash(f"cat > {big} <<'EOF'\npackage x\nEOF"), "silent"),
+            ("cat of a small code file", bash(f"cat {small}"), "silent"),
+            ("cat of a non-code file", bash(f"cat {md}"), "silent"),
+            ("malformed stdin", "not json at all", "silent"),
+            ("top-level list", "[]", "silent"),
+            ("missing tool_input", '{"tool_name": "Bash"}', "silent"),
+            ("null tool_input", '{"tool_name": "Bash", "tool_input": null}', "silent"),
+            ("unhandled tool", '{"tool_name": "Edit", "tool_input": {"file_path": "x.go"}}', "silent"),
+            ("missing tool_name", '{"tool_input": {"command": "grep -rn Foo server/"}}', "silent"),
+        ]
+        for name, payload, want in cases:
+            got = lsp_hint(payload, state)
+            failures += got != want
+            print(f"{'ok  ' if got == want else 'FAIL'} lsp-hint {want:6} {name!r}" + ("" if got == want else f" -> {got}"))
+
+        # The glob hint's suggested command must pass bash-write-guard --require-search-cap.
+        out = run_hook(LSP_HINT, bash("find . -name '*.capcheck'"), state=state)
+        ctx = out.get("hookSpecificOutput", {}).get("additionalContext", "")
+        suggested = next((l.strip() for l in ctx.splitlines() if l.strip().startswith("rg --files")), "")
+        verdict = run_guard(suggested, tmp, "--require-search-cap") if suggested else "no rg line"
+        ok = verdict == "allow"
+        failures += not ok
+        print(f"{'ok  ' if ok else 'FAIL'} lsp-hint glob suggestion passes --require-search-cap"
+              + ("" if ok else f" -> {suggested!r}: {verdict}"))
+
+        repeat = read(big)
+        first, second = lsp_hint(repeat, state), lsp_hint(repeat, state)
+        ok = (first, second) == ("hint", "silent")
+        failures += not ok
+        print(f"{'ok  ' if ok else 'FAIL'} lsp-hint hints once per subject per session" + ("" if ok else f" -> {first}, {second}"))
+
+        hinted = 0
+        for i in range(17):
+            f = t / f"f{i}.go"
+            f.write_text("package x\n" * 400)
+            hinted += lsp_hint({"tool_name": "Read", "session_id": "cap", "tool_input": {"file_path": str(f)}}, state) == "hint"
+        ok = hinted == 12
+        failures += not ok
+        print(f"{'ok  ' if ok else 'FAIL'} lsp-hint stops at 12 hints per session" + ("" if ok else f" -> {hinted}"))
+
+        # A file in another checkout than the start folder of the session gets the mcp__lsp__* tools.
+        start, other = t / "wt" / "main", t / "wt" / "main" / ".claude" / "worktrees" / "a"
+        for d in (start, other):
+            (d / "svc").mkdir(parents=True)
+            (d / "svc" / "big.go").write_text("package x\n" * 400)
+            (d / "ios").mkdir()
+            (d / "ios" / "Big.swift").write_text("// x\n" * 400)
+        (start / ".git").mkdir()
+        (other / ".git").write_text("gitdir: /nowhere\n")
+
+        def hint_text(payload, session, project=start, runtime="") -> str:
+            payload = dict(payload, session_id=session)
+            out = run_hook(LSP_HINT, payload, state=state, CLAUDE_PROJECT_DIR=str(project),
+                           FOUNDRY_HOOK_RUNTIME=runtime)
+            return out.get("hookSpecificOutput", {}).get("additionalContext", "")
+
+        def rd(path):
+            return {"tool_name": "Read", "tool_input": {"file_path": str(path)}}
+
+        def sh(command, cwd=start):
+            return {"tool_name": "Bash", "cwd": str(cwd), "tool_input": {"command": command}}
+
+        cases = [
+            ("a Read in another worktree", rd(other / "svc" / "big.go"), "mcp__lsp__lsp_document_symbols", True),
+            ("a Read in the start checkout", rd(start / "svc" / "big.go"), "LSP documentSymbol", False),
+            ("a Swift Read in another worktree", rd(other / "ios" / "Big.swift"), "LSP documentSymbol", False),
+            ("a grep after cd into another worktree", sh(f'cd {other} && grep -rn "CheckBalance" svc/'),
+             "mcp__lsp__lsp_references", True),
+            ("a grep on an absolute path in another worktree", sh(f'grep -rn "DebitCredits" {other}/svc/big.go'),
+             "mcp__lsp__lsp_references", True),
+            ("a grep with another worktree as cwd", sh('grep -rn "RefundCredits" svc/', cwd=other),
+             "mcp__lsp__lsp_references", True),
+            ("a grep in the start checkout", sh('grep -rn "HoldCredits" svc/'), "LSP findReferences", False),
+            ("a Grep tool call in another worktree",
+             {"tool_name": "Grep", "tool_input": {"pattern": "ReleaseCredits", "path": str(other / "svc")}},
+             "mcp__lsp__lsp_references", True),
+        ]
+        for i, (label, payload, want, mcp) in enumerate(cases):
+            text = hint_text(payload, f"wt{i}")
+            ok = want in text and ("mcp__lsp__" in text) == mcp
+            failures += not ok
+            print(f"{'ok  ' if ok else 'FAIL'} lsp-hint {label} names {'mcp__lsp__*' if mcp else 'LSP'}"
+                  + ("" if ok else f" -> {text!r}"))
+        text = hint_text(rd(other / "svc" / "big.go"), "wt-same", project=other)
+        ok = "LSP documentSymbol" in text and "mcp__lsp__" not in text
+        failures += not ok
+        print(f"{'ok  ' if ok else 'FAIL'} lsp-hint a session that starts in the worktree names LSP" + ("" if ok else f" -> {text!r}"))
+
+        text = hint_text(rd(other / "svc" / "big.go"), "wt-agy", runtime="agy")
+        ok = "lsp_document_symbols" in text and "lsp-go and lsp-ts MCP tools" in text and "mcp__lsp__" not in text
+        failures += not ok
+        print(f"{'ok  ' if ok else 'FAIL'} lsp-hint in agy, another worktree names the lsp-go and lsp-ts tools" + ("" if ok else f" -> {text!r}"))
+
+        settings = json.loads((ROOT / ".claude" / "settings.base.json").read_text())
+        launcher = next(h["command"] for g in settings["hooks"]["PreToolUse"] if g["matcher"] == "Bash|Grep|Read"
+                        for h in g["hooks"] if "lsp-hint.py" in h["command"])
+        bare = t / "bare"
+        bare.mkdir()
+        subprocess.run(["git", "init", "-q", str(bare)], check=True)
+        absent = subprocess.run(["sh", "-c", launcher], input=json.dumps(bash("echo hi")),
+                                text=True, capture_output=True, cwd=bare)
+        ok = absent.returncode == 0 and not absent.stdout.strip()
+        failures += not ok
+        print(f"{'ok  ' if ok else 'FAIL'} lsp-hint launcher exits 0 when the hook is absent" + ("" if ok else f" -> {absent.returncode}"))
+    return failures
+
+
+FAIL_CLOSED_GUARDS = ("bash-write-guard.py", "write-scope-guard.py", "agent-routing-guard.py")
+
+
+def guard_handlers(root: Path = ROOT) -> list[tuple[str, str, str | None]]:
+    """Every handler that runs a fail-closed guard: (where, command, onFailure). Reads
+    settings.base.json and each agent's front matter, where the command is a block scalar
+    (`>-`, `|-` and the like) or a single-line value."""
+    found = []
+    settings = json.loads((root / ".claude" / "settings.base.json").read_text())
+    for group in settings.get("hooks", {}).get("PreToolUse", []):
+        for hook in group.get("hooks", []):
+            if any(g in hook.get("command", "") for g in FAIL_CLOSED_GUARDS):
+                found.append(("settings.base.json", hook["command"], hook.get("onFailure")))
+    for path in sorted((root / ".claude" / "agents").rglob("*.md")) + sorted(
+            (root / "templates" / ".claude" / "agents").rglob("*.md")):
+        lines = path.read_text().split("\n")
+        if not lines or lines[0] != "---":
+            continue
+        end = lines.index("---", 1)
+        i = 1
+        while i < end:
+            m = re.match(r"^(\s*)(?:- )?command:\s*(.*?)\s*$", lines[i])
+            if not m:
+                i += 1
+                continue
+            indent = len(m.group(1)) + (2 if lines[i].lstrip().startswith("- ") else 0)
+            value, i = m.group(2), i + 1
+            if re.fullmatch(r"[>|][+-]?\d*", value):
+                parts = []
+                while i < end and (not lines[i].strip() or len(lines[i]) - len(lines[i].lstrip()) > indent):
+                    parts.append(lines[i].strip())
+                    i += 1
+                command = " ".join(p for p in parts if p)
+            else:
+                command = value[1:-1] if len(value) > 1 and value[0] == value[-1] and value[0] in "'\"" else value
+            on_failure = None
+            j = i
+            while j < end and len(lines[j]) - len(lines[j].lstrip()) == indent and not lines[j].lstrip().startswith("- "):
+                key = re.match(r"\s*onFailure:\s*(\S+)", lines[j])
+                on_failure = key.group(1) if key else on_failure
+                j += 1
+            if any(g in command for g in FAIL_CLOSED_GUARDS):
+                found.append((str(path.relative_to(root)), command, on_failure))
+    return found
+
+
+def check_guard_handlers_parse(tmp: Path) -> bool:
+    """guard_handlers finds a guard in a folded, a literal and a single-line command."""
+    root = tmp / "handlers-parse"
+    (root / ".claude" / "agents").mkdir(parents=True)
+    (root / ".claude" / "settings.base.json").write_text("{}")
+    hook = "        - type: command\n          command: %s\n          onFailure: block\n"
+    cmd = 'sh -c \'exec python3 "$r/.claude/hooks/guards/bash-write-guard.py"\''
+    (root / ".claude" / "agents" / "a.md").write_text(
+        "---\nname: a\nhooks:\n  PreToolUse:\n    - matcher: Bash\n      hooks:\n"
+        + hook % (">-\n            " + cmd) + hook % ("|-\n            " + cmd) + hook % cmd
+        + hook % ('"%s"' % cmd.replace('"', "'")) + "---\nBody.\n")
+    found = guard_handlers(root)
+    ok = len(found) == 4 and all(on == "block" and "bash-write-guard.py" in c for _, c, on in found)
+    if not ok:
+        print("  guard_handlers parsed:", found)
+    return ok
+
+
+def check_guard_wiring(tmp: Path) -> bool:
+    """Each fail-closed guard handler blocks when the guard cannot run, and passes a clean call."""
+    handlers = guard_handlers()
+    ok = len(handlers) >= 30
+    if not ok:
+        print(f"  expected at least 30 guard handlers, found {len(handlers)}")
+    for where, command, on_failure in handlers:
+        if on_failure != "block" or "|| exit 0" in command:
+            print(f"  {where}: onFailure={on_failure!r}, has '|| exit 0': {'|| exit 0' in command}")
+            ok = False
+    # Run each distinct command form once per (script, args) shape.
+    ran = set()
+    for where, command, on_failure in handlers:
+        script = re.search(r"\$r/([^\"'\s;]+\.py)", command) or re.search(r"/(\.claude/hooks/guards/[\w-]+\.py)", command)
+        script = script.group(1) if script else ""
+        if not script or command in ran:
+            continue
+        ran.add(command)
+        repo = tmp / f"wiring-{len(ran)}"
+        (repo / ".claude" / "hooks" / "guards").mkdir(parents=True)
+        subprocess.run(["git", "init", "-q", str(repo)], check=True)
+        env = dict(os.environ, CLAUDE_PROJECT_DIR=str(repo))
+        env.pop("HARNESS_STATE_DIR", None)
+
+        def run(payload: str):
+            return subprocess.run(["bash", "-c", command], input=payload, capture_output=True,
+                                  text=True, cwd=repo, env=env, timeout=60)
+
+        payload = json.dumps({"tool_name": "Bash", "tool_input": {"command": "ls"}, "cwd": str(repo)})
+        missing = run(payload)
+        if missing.returncode != 2 or "harness guard missing" not in missing.stderr:
+            print(f"  {where}: missing script gave exit {missing.returncode}, stderr {missing.stderr!r}")
+            ok = False
+        target = repo / script
+        target.write_text("import sys\nsys.exit(1)\n")
+        crash = run(payload)
+        if crash.returncode != 1:
+            print(f"  {where}: crashing script gave exit {crash.returncode}")
+            ok = False
+        shutil.rmtree(repo / ".claude" / "hooks")
+        shutil.copytree(HOOKS, repo / ".claude" / "hooks", ignore=shutil.ignore_patterns("__pycache__"))
+        (repo / "scripts" / "lib").mkdir(parents=True, exist_ok=True)
+        shutil.copy(CARD_SCOPE_LIB, repo / "scripts" / "lib")
+        if "write-scope-guard" in script:
+            scope = (re.search(r"--scope (\S+?)'?$", command) or [None, ""])[1]
+            first_allow = re.search(r'--allow "([^"]+)"', command)
+            if scope == "paths" and first_allow:
+                allowed = first_allow.group(1).replace("*", "x")
+            else:
+                allowed = {"fragments": "docs/plans/.fragments/x/db.md",
+                           "meta-rewrite": ".claude/agents/x.md"}.get(scope, "src/a.go")
+            payload_ok = json.dumps({"tool_name": "Write", "cwd": str(repo),
+                                     "tool_input": {"file_path": str(repo / allowed)}})
+        elif "agent-routing-guard" in script:
+            payload_ok = json.dumps({"tool_name": "Agent", "cwd": str(repo),
+                                     "tool_input": {"subagent_type": "Explore", "prompt": "x"}})
+        else:
+            payload_ok = payload
+        good = run(payload_ok)
+        if good.returncode != 0 or "deny" in good.stdout:
+            print(f"  {where}: real guard gave exit {good.returncode}, stdout {good.stdout!r}, stderr {good.stderr!r}")
+            ok = False
+        # The cwd is inside another git repo (a nested clone): the handler finds the guard
+        # through CLAUDE_PROJECT_DIR and runs it.
+        nested = repo / "nested"
+        nested.mkdir()
+        subprocess.run(["git", "init", "-q", str(nested)], check=True)
+        inner = subprocess.run(["bash", "-c", command], input=payload_ok, capture_output=True,
+                               text=True, cwd=nested, env=env, timeout=60)
+        if inner.returncode != 0 or "deny" in inner.stdout:
+            print(f"  {where}: guard from a nested repo gave exit {inner.returncode}, stderr {inner.stderr!r}")
+            ok = False
+        if "write-scope-guard" in script:
+            # A partial sync without scripts/lib/card_scope.py blocks, and says how to fix it.
+            (repo / "scripts" / "lib" / "card_scope.py").unlink()
+            nolib = run(payload_ok)
+            if (nolib.returncode != 2 or "card_scope.py" not in nolib.stderr
+                    or "harness-sync" not in nolib.stderr):
+                print(f"  {where}: guard without card_scope.py gave exit {nolib.returncode}, stderr {nolib.stderr!r}")
+                ok = False
+    return ok
+
+
+def main() -> int:
+    failures = 0
+    failures += check_poll_guard()
+    failures += check_lsp_hint()
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = Path(tmp) / "repo"
+        (repo / "src").mkdir(parents=True)
+        (repo / "src" / "a.go").write_text("package a\n")
+        subprocess.run(["git", "init", "-q", str(repo)], check=True)
+        for expected, cases in (("deny", DENY), ("allow", ALLOW)):
+            for command in cases:
+                got = run_guard(command, str(repo))
+                ok = got == expected
+                failures += not ok
+                print(f"{'ok  ' if ok else 'FAIL'} {expected:5} {command!r}" + ("" if ok else f" -> {got}"))
+
+        outside = run_guard("echo x > probe.txt", tmp)
+        failures += outside != "allow"
+        print(f"{'ok  ' if outside == 'allow' else 'FAIL'} allow outside any repo -> {outside}")
+
+        fail_open = run_hook(GUARD, "not json") == {}
+        failures += not fail_open
+        print(f"{'ok  ' if fail_open else 'FAIL'} fails open on a malformed payload")
+
+        t = Path(tmp)
+        checks = [
+            ("guard_handlers reads folded, literal and single-line commands",
+             lambda: check_guard_handlers_parse(t)),
+            ("agy bridge maps agy calls to Claude hooks and their answers back, and fails open",
+             lambda: check_agy_bridge(t)),
+            ("session-start-check warns on main without git hooks",
+             lambda: check_session_start(repo)),
+            ("session-start-check warns on a missing gopls, an older Go or a declared plugin that is not installed, and is silent otherwise",
+             lambda: check_session_start_toolchain(t)),
+            ("session-start-check counts merged, idle worktrees with prune-worktrees --count",
+             lambda: check_session_start_stale_worktrees(t)),
+            ("event-ledger adds card, shape, searches, check runs and outcome to builder rows only",
+             lambda: check_ledger_builder_fields(t)),
+            ("agent-routing-guard denies general-purpose and claude on owned paths, allows fork, exempt and ROUTING-OK",
+             lambda: check_routing_guard(t)),
+            ("agent-routing-guard degrades to the fixed fallback without a readable routing.yml",
+             lambda: check_routing_guard_degraded(t)),
+            ("commit-msg requires a ticket key in the subject and rejects a malformed Ticket: trailer",
+             lambda: check_commit_msg(t)),
+            ("compact-state reports branch and in-progress Aijira tickets, not epics",
+             lambda: check_compact_state(repo)),
+            ("compact-state prints no Aijira section when it is unreachable",
+             lambda: check_compact_state_offline(repo)),
+            ("event-ledger records SubagentStop",
+             lambda: check_ledger(t)),
+            ("event-ledger writes a linked worktree's row to the main checkout's logs",
+             lambda: check_ledger_worktree(t)),
+            ("post-edit-format formats an agent's edits at its stop, not after each edit, and does nothing under agy",
+             lambda: check_format(repo)),
+            ("session-size adds a fresh-session note at the prompt or context cap, then every 10 prompts",
+             lambda: check_session_size(t)),
+            ("write-scope-guard fragments allows a fragment write",
+             lambda: check_fragment(repo, "docs/plans/.fragments/x/db.md") == "allow"),
+            ("write-scope-guard fragments denies a source write",
+             lambda: check_fragment(repo, "src/a.go") == "deny"),
+            ("write-scope-guard fragments denies the assembled plan",
+             lambda: check_fragment(repo, "docs/plans/2026-01-01-x.md") == "deny"),
+            ("write-scope-guard meta-rewrite allows an agent file",
+             lambda: check_meta_rewrite(repo, ".claude/agents/qa/x.md") == "allow"),
+            ("write-scope-guard meta-rewrite allows a template and an eval",
+             lambda: check_meta_rewrite(repo, "templates/CLAUDE.md") == "allow"
+             and check_meta_rewrite(repo, "evals/agents/x/evals.json") == "allow"),
+            ("write-scope-guard meta-rewrite denies a script and a doc",
+             lambda: check_meta_rewrite(repo, "scripts/ship") == "deny"
+             and check_meta_rewrite(repo, "README.md") == "deny"),
+            ("write-scope-guard meta-rewrite denies the vendored specs",
+             lambda: check_meta_rewrite(
+                 repo, ".claude/skills/meta-harness-authoring/references/vendor/agentskills/home.md") == "deny"),
+            ("write-scope-guard meta-rewrite allows a temp report and denies a home file",
+             lambda: check_meta_rewrite(repo, os.path.join(tempfile.gettempdir(), "mh-report.md")) == "allow"
+             and check_meta_rewrite(repo, "/tmp/mh-report.md") == "allow"
+             and check_meta_rewrite(repo, os.path.expanduser("~/x.md")) == "deny"),
+            ("write-scope-guard meta-rewrite fails closed on a bad payload",
+             lambda: check_meta_rewrite(repo, "", raw="not json") == "deny"),
+            ("write-scope-guard paths allows a matching file and denies another",
+             lambda: check_paths_scope(repo, "ios/AITravel/Models/Trip.swift", "ios/*/Models/*") == "allow"
+             and check_paths_scope(repo, "ios/AITravel/Store/AppStore.swift", "ios/*/Models/*") == "deny"),
+            ("write-scope-guard paths matches an exact file among several patterns",
+             lambda: check_paths_scope(repo, "docs/decisions.md", "v2/mockups/*", "docs/decisions.md") == "allow"
+             and check_paths_scope(repo, "docs/other.md", "v2/mockups/*", "docs/decisions.md") == "deny"),
+            ("write-scope-guard paths matches inside a nested worktree",
+             lambda: check_paths_worktree(repo)),
+            ("write-scope-guard paths allows a temp file and denies a home file",
+             lambda: check_paths_scope(repo, os.path.join(tempfile.gettempdir(), "ios-log.txt"), "ios/*/Models/*") == "allow"
+             and check_paths_scope(repo, os.path.expanduser("~/x.swift"), "ios/*/Models/*") == "deny"),
+            ("write-scope-guard paths allows /tmp when TMPDIR points elsewhere (/tmp is /private/tmp on macOS)",
+             lambda: check_paths_scope(repo, "/tmp/ios-log.txt", "ios/*/Models/*",
+                                       TMPDIR="/nonexistent-tmpdir") == "allow"),
+            ("write-scope-guard paths fails closed with no pattern or a bad payload",
+             lambda: check_paths_scope(repo, "ios/AITravel/Models/Trip.swift") == "deny"
+             and check_paths_scope(repo, "", "ios/*/Models/*", raw="not json") == "deny"),
+            ("event-ledger records SubagentStop duration",
+             lambda: check_ledger_duration(t)),
+            ("event-ledger sums tokens once per message, skips sidechain on SessionEnd, prices the model",
+             lambda: check_ledger_tokens(t)),
+            ("event-ledger counts a subagent's own sidechain records",
+             lambda: check_ledger_subagent_counts_its_own_sidechain(t)),
+            ("event-ledger flags an unpriced model and prices it 0",
+             lambda: check_ledger_unpriced(t)),
+            ("event-ledger fills agent_type from the meta file, records model and arm",
+             lambda: check_ledger_agent_type_and_arm(t)),
+            ("builder-bash-guard allows the card toolchain and denies everything else",
+             lambda: check_builder_bash_guard(t)),
+            ("builder-bash-guard records agent_id -> card KEY on card-start",
+             lambda: check_builder_bash_guard_records(t)),
+            ("builder-bash-guard fails open on a malformed payload",
+             lambda: check_builder_bash_guard_fails_open()),
+            ("card-start prints the package and writes the card json, accepts a lean card without Files, rejects a missing Package",
+             lambda: check_card_start(t)),
+            ("card-start reads the card uncached and retries once when Aijira is unreachable",
+             lambda: check_card_start_fetch(t)),
+            ("write-scope-guard card scope allows files in the card's packages, listed and extra files, renumbered migrations",
+             lambda: check_card_write_guard(t)),
+            ("card-done-check blocks a failing check once and allows give-ups",
+             lambda: check_card_done_check(t)),
+            ("builder worktree cd, worktree-aware state, and card-start header",
+             lambda: check_builder_worktree_cd(t)),
+            ("every fail-closed guard handler sets onFailure block, has no '|| exit 0', blocks on a missing script and passes a crash exit code",
+             lambda: check_guard_wiring(t)),
+            ("bash-write-guard --block-raw-go-test denies raw go test only when enabled",
+             lambda: check_bash_guard_raw_go_test(repo)),
+            ("bash-write-guard --require-search-cap requires output caps on rg/grep/find; SHIP_SKIP_STAMPS is denied",
+             lambda: check_bash_guard_search_cap(repo)),
+        ]
+        for name, run in checks:
+            try:
+                ok = run()
+            except Exception:
+                ok = False
+                traceback.print_exc()
+            failures += not ok
+            print(f"{'ok  ' if ok else 'FAIL'} {name}")
+
+    print(f"\n{failures} failure(s)")
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

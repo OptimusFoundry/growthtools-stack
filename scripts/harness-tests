@@ -1,0 +1,166 @@
+#!/usr/bin/env python3
+"""Run every harness selftest and check on the python3 on PATH, which must be 3.15 or newer.
+
+    scripts/harness-tests
+
+Suites run in parallel. Each prints one line, in a fixed order: `ok`, `skip` or `FAIL`, the suite
+and its duration. A failing suite also shows the tail of its output. A suite that exits 0 with a
+last line holding `skipped: <why>` lacks a product input (this harness repo has no services/ or
+ios/) and shows as `skip` with that reason. The product adds its own checks in .harness/tests.json:
+
+    {"checks": [{"name": "money-boundary --selftest", "run": ["{py}", "scripts/ci/money-boundary", "--selftest"]}]}
+
+`run` is an argv from the repo root; "{py}" stands for the interpreter. A check with
+"full_history": true is skipped, with a note, in a shallow checkout. gate-sync-check runs only when
+.harness/gate.json exists. Exit 0 when every suite passes, 1 when any fails, 2 when python3 is
+missing or older than 3.15, or .harness/tests.json is not valid. Stdlib only.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+SCRIPTS = ROOT / "scripts"
+MIN_PYTHON = (3, 15)
+SUITE_TIMEOUT_S = 900
+TAIL_LINES = 15
+SKIPPED = re.compile(r"(?:^|\s)skipped: (.+)$")
+
+# (name, script path, args); each runs through the interpreter.
+CHECKS = [
+    ("agents-frontmatter-check", "harness/agents-frontmatter-check", []),
+    ("skill-pointer-check", "harness/skill-pointer-check", []),
+    ("prompt-names-check", "harness/prompt-names-check", []),
+    ("gate-sync-check --selftest", "ci/gate-sync-check", ["--selftest"]),
+    ("integration-test-lint --selftest", "ci/integration-test-lint", ["--selftest"]),
+]
+PRODUCT_TESTS = ROOT / ".harness" / "tests.json"
+
+
+def interpreter() -> tuple:
+    """(path, version) of the python3 on PATH; exits 2 when it is missing or older than MIN_PYTHON."""
+    path = shutil.which("python3")
+    if not path:
+        print("harness-tests: no python3 on PATH", file=sys.stderr)
+        sys.exit(2)
+    proc = subprocess.run([path, "-c", "import sys,platform;print(*sys.version_info[:2], platform.python_version())"],
+                          capture_output=True, text=True)
+    parts = proc.stdout.split()
+    have = tuple(int(x) for x in parts[:2]) if len(parts) == 3 else ()
+    if have < MIN_PYTHON:
+        print("harness-tests: python3 at %s is %s; the harness needs %d.%d or newer"
+              % (path, ".".join(map(str, have)) or "?", MIN_PYTHON[0], MIN_PYTHON[1]), file=sys.stderr)
+        sys.exit(2)
+    return path, parts[2]
+
+
+def has_full_history() -> bool:
+    proc = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "--is-shallow-repository"],
+                          capture_output=True, text=True)
+    return proc.returncode == 0 and proc.stdout.strip() == "false"
+
+
+def product_checks() -> list:
+    try:
+        data = json.loads(PRODUCT_TESTS.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return []
+    except ValueError as exc:
+        print("harness-tests: %s is not valid JSON: %s" % (PRODUCT_TESTS, exc), file=sys.stderr)
+        sys.exit(2)
+    out = []
+    for check in data.get("checks", []):
+        if not isinstance(check.get("name"), str) or not isinstance(check.get("run"), list) or not check["run"]:
+            print("harness-tests: each check in %s needs a name and a non-empty run list" % PRODUCT_TESTS,
+                  file=sys.stderr)
+            sys.exit(2)
+        out.append((check["name"], [str(a) for a in check["run"]], bool(check.get("full_history"))))
+    return out
+
+
+def suites() -> list:
+    """[(name, argv template, needs full history)]; `{py}` stands for the interpreter."""
+    out = []
+    for path in sorted((SCRIPTS / "selftest").glob("*-selftest")):
+        out.append((path.name, ["{py}", str(path)], False))
+    for name, rel, args in CHECKS:
+        out.append((name, ["{py}", str(SCRIPTS / rel)] + args, False))
+    meta = ROOT / ".claude" / "skills" / "meta-harness-authoring"
+    if meta.is_dir():  # harness repo only: sync ignores meta-harness paths
+        m = str(meta / "scripts" / "measure")
+        out.append(("meta-harness measure --strict",
+                    ["{py}", m, "--strict", str(meta), str(ROOT / ".claude" / "agents" / "meta-harness")], False))
+        out.append(("meta-harness measure --coverage", ["{py}", m, "--coverage"], False))
+        out.append(("meta-harness measure --selftest", ["{py}", m, "--selftest"], False))
+    if (ROOT / ".harness" / "gate.json").exists():
+        out.append(("gate-sync-check", ["{py}", str(SCRIPTS / "ci" / "gate-sync-check")], False))
+    out += product_checks()
+    if (ROOT / ".claude" / "settings.json").exists():
+        out.append(("settings.json parses", ["{py}", "-m", "json.tool", str(ROOT / ".claude" / "settings.json")], False))
+    return out
+
+
+def run_suite(argv: list) -> tuple:
+    start = time.monotonic()
+    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
+    try:
+        proc = subprocess.run(argv, cwd=str(ROOT), capture_output=True, text=True, env=env,
+                              timeout=SUITE_TIMEOUT_S)
+        ok, output = proc.returncode == 0, proc.stdout + proc.stderr
+    except subprocess.TimeoutExpired:
+        ok, output = False, "timed out after %ds" % SUITE_TIMEOUT_S
+    except OSError as exc:
+        ok, output = False, str(exc)
+    return ok, time.monotonic() - start, output
+
+
+def skip_reason(output: str) -> str | None:
+    lines = output.rstrip().splitlines()
+    m = SKIPPED.search(lines[-1]) if lines else None
+    return m.group(1) if m else None
+
+
+def main(argv: list) -> int:
+    if argv:
+        print("usage: scripts/harness-tests", file=sys.stderr)
+        return 2
+    python, version = interpreter()
+    print("== python %s (%s)" % (version, python), flush=True)
+    start = time.monotonic()
+    history_ok = has_full_history()
+    plan = suites()
+    with ThreadPoolExecutor(max_workers=min(len(plan), os.cpu_count() or 4) or 1) as pool:
+        futures = [None if needs_history and not history_ok
+                   else pool.submit(run_suite, [python if part == "{py}" else part for part in template])
+                   for _name, template, needs_history in plan]
+        failed = 0
+        # Results print in suite order, each as soon as it and every suite before it are done.
+        for (name, _t, _h), future in zip(plan, futures):
+            if future is None:
+                print("skip  %-34s shallow checkout" % name, flush=True)
+                continue
+            ok, seconds, output = future.result()
+            reason = skip_reason(output) if ok else None
+            if reason:
+                print("skip  %-34s %6.1fs  %s" % (name, seconds, reason), flush=True)
+                continue
+            print("%-5s %-34s %6.1fs" % ("ok" if ok else "FAIL", name, seconds), flush=True)
+            if not ok:
+                failed += 1
+                for line in output.rstrip().splitlines()[-TAIL_LINES:]:
+                    print("      | " + line)
+    print("%s in %.1fs" % ("%d suite(s) failed" % failed if failed else "all suites passed", time.monotonic() - start))
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

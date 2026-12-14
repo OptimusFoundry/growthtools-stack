@@ -1,0 +1,383 @@
+#!/usr/bin/env python3
+"""Selftest for scripts/slice-commit: one layer per commit, safe with a second committer."""
+
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+SLICE_COMMIT = os.path.join(os.path.dirname(HERE), "slice-commit")
+
+
+def git(repo, *args):
+    return subprocess.run(["git", "-C", repo, *args], check=True, capture_output=True, text=True).stdout.strip()
+
+
+class RepoCase(unittest.TestCase):
+    """A temp repo with one backend, one frontend and one docs file."""
+
+    def setUp(self):
+        self.repo = os.path.realpath(tempfile.mkdtemp(prefix="slice-commit-"))
+        self.addCleanup(shutil.rmtree, self.repo, True)
+        git(self.repo, "init", "-q", "-b", "main")
+        git(self.repo, "config", "user.email", "t@example.com")
+        git(self.repo, "config", "user.name", "t")
+        self.write("services/core/a.go", "package core\n")
+        self.write("webapp/src/a.ts", "export const a = 1;\n")
+        self.write("docs/a.md", "# a\n")
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "init")
+
+    def write(self, rel, text):
+        full = os.path.join(self.repo, rel)
+        os.makedirs(os.path.dirname(full), exist_ok=True)
+        with open(full, "w") as f:
+            f.write(text)
+
+    def run_sc(self, *args, cwd=None):
+        env = dict(os.environ)
+        env.pop("HARNESS_STATE_DIR", None)
+        return subprocess.run([sys.executable, SLICE_COMMIT, *args], cwd=cwd or self.repo,
+                              capture_output=True, text=True, timeout=120, env=env)
+
+    def committed(self, rev="HEAD"):
+        return set(git(self.repo, "show", "--name-only", "--format=", rev).split())
+
+
+class SliceCommitTest(RepoCase):
+
+    def test_commits_only_its_layer_and_leaves_the_other_staged(self):
+        self.write("services/core/b.go", "package core\n")
+        self.write("webapp/src/b.ts", "export const b = 1;\n")
+        self.write("docs/b.md", "# b\n")
+        git(self.repo, "add", "webapp/")  # the frontend supervisor staged first
+        cards = os.path.join(self.repo, ".claude", "state", "cards")
+        os.makedirs(cards)
+        with open(os.path.join(cards, "ABC-1.json"), "w") as f:
+            json.dump({"key": "ABC-1", "files": ["services/core/b.go"], "packages": ["services/core"]}, f)
+        p = self.run_sc("--layer", "backend", "-m", "feat(ABC-1): add b", "-m", "Ticket: ABC-1")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(self.committed(), {"services/core/b.go"})
+        self.assertIn("Ticket: ABC-1", git(self.repo, "log", "-1", "--format=%B"))
+        self.assertEqual(git(self.repo, "diff", "--cached", "--name-only"), "webapp/src/b.ts")
+        p = self.run_sc("--no-cards", "--layer", "frontend", "-m", "feat(ABC-2): add b ui")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(self.committed(), {"webapp/src/b.ts"})
+        self.assertIn("docs/b.md", git(self.repo, "status", "--porcelain"))
+
+    def test_nothing_to_commit_exits_1(self):
+        self.write("webapp/src/c.ts", "export const c = 1;\n")
+        p = self.run_sc("--no-cards", "--layer", "backend", "-m", "feat(ABC-1): x")
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("no backend changes", p.stderr)
+
+    def test_deletion_is_committed(self):
+        os.remove(os.path.join(self.repo, "services/core/a.go"))
+        p = self.run_sc("--no-cards", "--layer", "backend", "-m", "refactor(ABC-1): drop a")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(self.committed(), {"services/core/a.go"})
+
+    def test_deleted_layer_file_at_top_level_is_committed(self):
+        self.write("go.work.sum", "x\n")
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "add sum")
+        os.remove(os.path.join(self.repo, "go.work.sum"))
+        p = self.run_sc("--no-cards", "--layer", "backend", "-m", "chore(ABC-1): drop sum")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(self.committed(), {"go.work.sum"})
+
+    def test_deleted_whole_layer_folder_is_committed(self):
+        shutil.rmtree(os.path.join(self.repo, "services"))
+        p = self.run_sc("--no-cards", "--layer", "backend", "-m", "refactor(ABC-1): drop services")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(self.committed(), {"services/core/a.go"})
+
+    def test_extra_paths_are_committed_and_leftovers_warn(self):
+        self.write("services/core/c.go", "package core\n")
+        self.write("Makefile", "all:\n")
+        self.write("scripts/tool", "#!/bin/sh\n")
+        p = self.run_sc("--no-cards", "--layer", "backend", "--extra", "Makefile", "-m", "feat(ABC-1): c")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(self.committed(), {"services/core/c.go", "Makefile"})
+        self.assertIn("scripts/tool", p.stderr)
+        self.assertIn("--extra", p.stderr)
+
+    def test_extra_outside_the_checkout_is_refused(self):
+        self.assertEqual(self.run_sc("--no-cards", "--layer", "backend", "--extra", "../x", "-m", "x").returncode, 2)
+
+    def test_extra_repo_root_or_other_layer_is_refused(self):
+        self.write("webapp/src/z.ts", "export {};\n")
+        for bad in (".", "./", "..", "webapp", "webapp/src"):
+            p = self.run_sc("--no-cards", "--layer", "backend", "--extra", bad, "-m", "x")
+            self.assertEqual(p.returncode, 2, (bad, p.stderr))
+        self.assertIn("webapp/src/z.ts", git(self.repo, "status", "--porcelain"))
+
+    def test_extra_name_starting_with_two_dots_is_allowed(self):
+        self.write("..notes", "x\n")
+        self.write("services/core/d.go", "package core\n")
+        p = self.run_sc("--no-cards", "--layer", "backend", "--extra", "..notes", "-m", "feat(ABC-1): d")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(self.committed(), {"services/core/d.go", "..notes"})
+
+    def test_needs_a_message(self):
+        self.assertEqual(self.run_sc("--no-cards", "--layer", "backend").returncode, 2)
+
+    def test_two_layers_committing_at_once_both_land(self):
+        for i in range(5):
+            self.write(f"services/core/p{i}.go", "package core\n")
+            self.write(f"webapp/src/p{i}.ts", "export {};\n")
+        procs = [subprocess.Popen([sys.executable, SLICE_COMMIT, "--no-cards", "--layer", layer, "-m", f"feat(ABC-1): {layer}"],
+                                  cwd=self.repo, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                 for layer in ("backend", "frontend")]
+        for p in procs:
+            _out, err = p.communicate(timeout=120)
+            self.assertEqual(p.returncode, 0, err)
+        last_two = self.committed("HEAD") | self.committed("HEAD~1")
+        self.assertEqual(len(last_two), 10)
+        for rev in ("HEAD", "HEAD~1"):
+            tops = {path.split("/")[0] for path in self.committed(rev)}
+            self.assertEqual(len(tops), 1, (rev, tops))  # each commit holds one layer
+        self.assertEqual(git(self.repo, "status", "--porcelain"), "")
+
+
+class CardCheckTest(RepoCase):
+    """Without --no-cards, each changed layer path must be in a card of the commit's Ticket trailers."""
+
+    def setUp(self):
+        super().setUp()
+        for rel in ("services/a/x.go", "services/a/y.go", "services/b/w.go"):
+            self.write(rel, "package a\n")
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "add a")
+        self.card(self.repo, "ABC-1", ["services/a/x.go"])
+        self.card(self.repo, "ABC-2", ["services/a/y.go"])
+        self.head = git(self.repo, "rev-parse", "HEAD")
+
+    def card(self, root, key, files, packages=("services/a",)):
+        path = os.path.join(root, ".claude", "state", "cards", f"{key}.json")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            json.dump({"key": key, "files": files, "packages": list(packages)}, f)
+
+    def commit(self, *extra, cwd=None, tickets=("ABC-1", "ABC-2")):
+        trailers = "\n".join(f"Ticket: {k}" for k in tickets)
+        args = ["--layer", "backend", *extra, "-m", "feat(ABC-1): a"]
+        if trailers:
+            args += ["-m", trailers]
+        return self.run_sc(*args, cwd=cwd)
+
+    def assert_refused(self, p, *named):
+        self.assertEqual(p.returncode, 1, p.stderr)
+        for rel in named:
+            self.assertIn(rel, p.stderr)
+        self.assertEqual(git(self.repo, "rev-parse", "HEAD"), self.head)
+        self.assertEqual(git(self.repo, "diff", "--cached", "--name-only"), "")
+
+    def test_path_outside_every_card_is_refused(self):
+        self.write("services/a/x.go", "package a // x\n")
+        self.write("services/a/y.go", "package a // y\n")
+        self.write("services/b/z.go", "package b\n")
+        p = self.commit()
+        self.assert_refused(p, "services/b/z.go")
+        self.assertNotIn("services/a/x.go", p.stderr)
+
+    def test_extra_allows_a_path_outside_the_cards(self):
+        self.write("services/a/x.go", "package a // x\n")
+        self.write("services/b/z.go", "package b\n")
+        p = self.commit("--extra", "services/b/z.go")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(self.committed(), {"services/a/x.go", "services/b/z.go"})
+
+    def test_package_tests_and_testdata_are_allowed(self):
+        self.write("services/a/x_test.go", "package a\n")
+        self.write("services/a/testdata/f.json", "{}\n")
+        p = self.commit()
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(self.committed(), {"services/a/x_test.go", "services/a/testdata/f.json"})
+
+    def test_unlisted_file_in_a_card_package_is_allowed(self):
+        self.write("services/a/z.go", "package a\n")
+        p = self.commit()
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(self.committed(), {"services/a/z.go"})
+
+    def test_deleted_unlisted_file_is_refused(self):
+        os.remove(os.path.join(self.repo, "services/b/w.go"))
+        self.assert_refused(self.commit(), "services/b/w.go")
+
+    def test_staged_rename_to_unlisted_path_names_the_new_path(self):
+        os.makedirs(os.path.join(self.repo, "services/b"), exist_ok=True)
+        git(self.repo, "mv", "services/a/x.go", "services/b/n.go")
+        p = self.commit()
+        self.assertEqual(p.returncode, 1, p.stderr)
+        self.assertIn("services/b/n.go", p.stderr)
+        self.assertEqual(git(self.repo, "rev-parse", "HEAD"), self.head)
+
+    def test_unstaged_rename_to_unlisted_path_names_the_new_path(self):
+        os.rename(os.path.join(self.repo, "services/a/x.go"), os.path.join(self.repo, "services/b/n.go"))
+        self.assert_refused(self.commit(), "services/b/n.go")
+
+    def test_staged_rename_from_unlisted_path_names_the_source(self):
+        self.card(self.repo, "ABC-2", ["services/a/y.go", "services/a/n.go"])
+        git(self.repo, "mv", "services/b/w.go", "services/a/n.go")
+        self.assert_refused_keep_index(self.commit(), "services/b/w.go")
+
+    def assert_refused_keep_index(self, p, *named):
+        self.assertEqual(p.returncode, 1, p.stderr)
+        for rel in named:
+            self.assertIn(rel, p.stderr)
+        self.assertEqual(git(self.repo, "rev-parse", "HEAD"), self.head)
+
+    def test_card_json_that_is_not_an_object_is_unreadable(self):
+        for raw in ("[]", "null"):
+            with open(os.path.join(self.repo, ".claude/state/cards/ABC-2.json"), "w") as f:
+                f.write(raw)
+            self.write("services/a/x.go", "package a // x\n")
+            p = self.commit()
+            self.assert_refused(p, "ABC-2", "not an object")
+            self.assertNotIn("no card json", p.stderr)
+
+    def test_a_file_written_while_waiting_for_the_lock_is_checked(self):
+        self.write("services/a/x.go", "package a // x\n")
+        git_dir = git(self.repo, "rev-parse", "--absolute-git-dir")
+        with open(os.path.join(git_dir, "harness-slice-commit.lock"), "w") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            env = dict(os.environ)
+            env.pop("HARNESS_STATE_DIR", None)
+            proc = subprocess.Popen([sys.executable, SLICE_COMMIT, "--layer", "backend", "-m", "feat(ABC-1): a",
+                                     "-m", "Ticket: ABC-1"], cwd=self.repo, env=env,
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            time.sleep(1.5)  # slice-commit now waits for the lock
+            self.write("services/b/z.go", "package b\n")
+            fcntl.flock(held, fcntl.LOCK_UN)
+        _out, err = proc.communicate(timeout=120)
+        self.assertEqual(proc.returncode, 1, err)
+        self.assertIn("services/b/z.go", err)
+        self.assertEqual(git(self.repo, "rev-parse", "HEAD"), self.head)
+
+    def test_more_than_eight_paths_are_cut_short(self):
+        for i in range(10):
+            self.write(f"services/b/z{i}.go", "package b\n")
+        p = self.commit()
+        self.assert_refused(p, "services/b/z0.go", "2 more")
+        self.assertNotIn("services/b/z9.go", p.stderr)
+
+    def test_card_in_a_linked_worktree_is_found(self):
+        wt = os.path.realpath(tempfile.mkdtemp(prefix="slice-commit-wt-"))
+        self.addCleanup(shutil.rmtree, wt, True)
+        os.rmdir(wt)
+        git(self.repo, "worktree", "add", "-q", "-b", "wt", wt)
+        self.card(wt, "WT-1", ["services/a/q.go"])
+        self.write("services/a/q.go", "package a\n")
+        p = self.commit(tickets=("WT-1",))
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(self.committed(), {"services/a/q.go"})
+        # The other way: commit in the linked worktree with the card in the main checkout.
+        self.card(self.repo, "MAIN-1", ["services/a/r.go"])
+        with open(os.path.join(wt, "services/a/r.go"), "w") as f:
+            f.write("package a\n")
+        p = self.commit(cwd=wt, tickets=("MAIN-1",))
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(set(git(wt, "show", "--name-only", "--format=", "HEAD").split()), {"services/a/r.go"})
+
+    def test_missing_card_json_names_the_key(self):
+        self.write("services/a/x.go", "package a // x\n")
+        p = self.commit(tickets=("ABC-1", "ABC-9"))
+        self.assert_refused(p, "ABC-9")
+
+    def test_unreadable_card_json_names_the_key(self):
+        with open(os.path.join(self.repo, ".claude/state/cards/ABC-2.json"), "w") as f:
+            f.write("{not json")
+        self.write("services/a/x.go", "package a // x\n")
+        self.assert_refused(self.commit(), "ABC-2")
+
+    def test_no_ticket_trailer_exits_2(self):
+        self.write("services/a/x.go", "package a // x\n")
+        p = self.commit(tickets=())
+        self.assertEqual(p.returncode, 2, p.stderr)
+        self.assertIn("give Ticket trailers or --no-cards", p.stderr)
+        self.assertEqual(git(self.repo, "rev-parse", "HEAD"), self.head)
+
+    def test_no_cards_with_a_ticket_line_exits_2(self):
+        self.write("services/a/z.go", "package a\n")
+        p = self.commit("--no-cards")
+        self.assertEqual(p.returncode, 2, p.stderr)
+        self.assertIn("completes no ticket", p.stderr)
+        self.assertEqual(git(self.repo, "rev-parse", "HEAD"), self.head)
+        self.assertEqual(git(self.repo, "diff", "--cached", "--name-only"), "")
+
+    def test_go_sum_files_need_no_card(self):
+        self.write("services/a/x.go", "package a // x\n")
+        self.write("go.work.sum", "x\n")
+        self.write("services/x/go.sum", "x\n")
+        git(self.repo, "add", "go.work.sum", "services/x/go.sum")
+        p = self.commit()
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(self.committed(), {"services/a/x.go", "go.work.sum", "services/x/go.sum"})
+
+    def test_missing_card_advice_keeps_the_ticket_line(self):
+        self.write("services/a/x.go", "package a // x\n")
+        p = self.commit(tickets=("ABC-9",))
+        self.assertIn("scripts/card-start ABC-9", p.stderr)
+        self.assertNotIn("remove its Ticket line", p.stderr)
+
+    def test_no_cards_commits_without_trailers(self):
+        self.write("services/a/z.go", "package a\n")
+        p = self.commit("--no-cards", tickets=())
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(self.committed(), {"services/a/z.go"})
+
+
+class CardScopeLibTest(unittest.TestCase):
+    def setUp(self):
+        sys.path.insert(0, os.path.join(os.path.dirname(HERE), "lib"))
+        import card_scope
+        self.cs = card_scope
+
+    def test_ticket_keys_in_order_without_duplicates(self):
+        msgs = ["feat(ABC-1): x\nTicket: ABC-9", "Ticket: ABC-1\nTicket: ABC-9\n  Ticket: NO-1\nticket: NO-2"]
+        self.assertEqual(self.cs.ticket_keys(msgs), ["ABC-9", "ABC-1"])
+
+    def test_root_package_tests_and_testdata_are_in_scope(self):
+        cards = [{"files": ["main.go"], "packages": ["."]}]
+        paths = ["main.go", "foo_test.go", "other.go", "testdata/a.json", "sub/x_test.go", "sub/other.go"]
+        self.assertEqual(self.cs.outside(paths, cards), ["sub/x_test.go", "sub/other.go"])
+
+    def test_changed_paths_is_none_when_git_status_fails(self):
+        import importlib.util
+        from importlib.machinery import SourceFileLoader
+        loader = SourceFileLoader("slice_commit", SLICE_COMMIT)
+        mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("slice_commit", loader))
+        loader.exec_module(mod)
+        bare = tempfile.mkdtemp(prefix="slice-commit-bare-")
+        self.addCleanup(shutil.rmtree, bare, True)
+        self.assertIsNone(mod.changed_paths(bare, ["services"]))
+
+    def test_outside_uses_each_card(self):
+        cards = [{"files": ["database/migrations/V0043__add_w.sql"], "package": "database/migrations"},
+                 {"files": ["services/a/x.go"], "packages": ["services/a"]}]
+        paths = ["database/migrations/V0044__add_w.sql", "database/migrations/m_test.go",
+                 "database/migrations/V0050__other.sql",
+                 "services/a/x.go", "services/a/z.go", "services/a/sub/x_test.go", "services/b/x.go"]
+        self.assertEqual(self.cs.outside(paths, cards),
+                         ["database/migrations/V0050__other.sql", "services/a/sub/x_test.go", "services/b/x.go"])
+
+    def test_extra_files_and_webapp_subtree_are_in_scope(self):
+        cards = [{"files": [], "extra_files": ["webapp/src/routes/w.tsx"],
+                  "packages": ["webapp/src/features/w"]}]
+        paths = ["webapp/src/routes/w.tsx", "webapp/src/features/w/parts/Row.tsx",
+                 "webapp/src/features/other/Row.tsx", "webapp/src/routes/other.tsx"]
+        self.assertEqual(self.cs.outside(paths, cards),
+                         ["webapp/src/features/other/Row.tsx", "webapp/src/routes/other.tsx"])
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=1)

@@ -27,7 +27,7 @@ services:
       db:
         condition: service_healthy
     volumes:
-      - ./base-server/migrations:/flyway/sql
+      - ./database/migrations:/flyway/sql
     environment:
       FLYWAY_URL: jdbc:postgresql://db:5432/base_db
       FLYWAY_USER: base_user

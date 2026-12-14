@@ -1,0 +1,11 @@
+# Local-only override for docker-compose.test.yml. CI keeps cp-kafka.
+# kafka-native is the same Apache Kafka broker without a JVM, so each worktree's stack needs less memory.
+services:
+  kafka:
+    image: apache/kafka-native:3.9.0
+    # Apache's image rejects the CONTROLLER://0.0.0.0 listener that cp-kafka accepts.
+    environment:
+      KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:${AGENTWORKS_TEST_KAFKA_PORT:-9192},CONTROLLER://localhost:9094
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9094
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z localhost ${AGENTWORKS_TEST_KAFKA_PORT:-9192}"]

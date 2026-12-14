@@ -9,7 +9,8 @@ on:
   push:
     branches: [ "main" ]
     paths:
-      - 'base-server/**'
+      - 'services/**'
+      - 'database/**'
       - 'docker-compose.yml'
       - '.github/workflows/meerkat-server.yml'
 
@@ -45,7 +46,7 @@ jobs:
     runs-on: ubuntu-latest
     defaults:
       run:
-        working-directory: base-server
+        working-directory: services/core
     steps:
       - uses: actions/checkout@v5
       - name: Set up Go
@@ -53,7 +54,7 @@ jobs:
         with:
           go-version: '1.25'
           cache: true
-          cache-dependency-path: base-server/go.sum
+          cache-dependency-path: services/core/go.sum
       - name: Install dependencies
         run: go mod download
       - name: Unit tests + race detector
@@ -64,7 +65,7 @@ jobs:
     runs-on: ubuntu-latest
     defaults:
       run:
-        working-directory: base-server
+        working-directory: services/core
     steps:
       - uses: actions/checkout@v5
 
@@ -73,7 +74,7 @@ jobs:
         with:
           go-version: '1.25'
           cache: true
-          cache-dependency-path: base-server/go.sum
+          cache-dependency-path: services/core/go.sum
 
       # Cache the compose base images (postgres / kafka / flyway) as a tarball.
       # Key is the hash of docker-compose.test.yml — invalidates only when a
@@ -84,7 +85,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: /tmp/compose-images.tar
-          key: compose-base-images-${{ hashFiles('base-server/docker-compose.test.yml') }}
+          key: compose-base-images-${{ hashFiles('services/core/docker-compose.test.yml') }}
 
       - name: Pull + save compose base images (cache miss)
         if: steps.compose-cache.outputs.cache-hit != 'true'
@@ -128,7 +129,7 @@ jobs:
     needs: [unit-race, integ-tests]
     defaults:
       run:
-        working-directory: base-server
+        working-directory: services/core
     steps:
       - uses: actions/checkout@v5
 
@@ -180,6 +181,7 @@ jobs:
             .
 
       - name: Build and push migrator image
+        working-directory: database
         env:
           REGISTRY: ${{ steps.login-ecr.outputs.registry }}
         run: |

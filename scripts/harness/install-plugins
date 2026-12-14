@@ -1,0 +1,101 @@
+#!/usr/bin/env python3
+"""Install the Claude Code plugins this repo declares, so they load here.
+
+    scripts/harness/install-plugins [--dry-run]
+
+Claude Code does not install a plugin that only project settings enable. This script installs
+each plugin that .claude/settings.json enables and this machine lacks. It installs at user
+scope, then disables the plugin at user scope: the project setting turns it back on, so the
+plugin loads only in repos that declare it.
+
+A marketplace from extraKnownMarketplaces is registered when you trust the repo in Claude
+Code. If one is still unknown, open Claude Code in the repo once, then run this again.
+
+If agy is on PATH, it also installs the agy plugin that scripts/lib/agy-plugins.json maps each
+declared plugin to. agy has no project plugin setting, so an agy plugin loads in every repo.
+"""
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+OFFICIAL = "claude-plugins-official"
+PLUGIN_MAP = Path(__file__).resolve().parents[1] / "lib" / "agy-plugins.json"
+
+
+def load(path: Path) -> dict:
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def agy_commands(wanted: list[str]) -> list[list[str]]:
+    if not shutil.which("agy"):
+        return []
+    plugin_map = load(PLUGIN_MAP)
+    listed = subprocess.run(["agy", "plugin", "list", "--json"], capture_output=True, text=True)
+    try:
+        have = {p.get("name") if isinstance(p, dict) else p for p in json.loads(listed.stdout or "[]")}
+    except ValueError:
+        have = set()
+    out = []
+    for plugin in wanted:
+        entry = plugin_map.get(plugin, {})
+        if entry.get("install") and entry.get("name") not in have:
+            out.append(["agy", "plugin", "install", entry["install"]])
+    return out
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--dry-run", action="store_true", help="print the commands, run nothing")
+    args = ap.parse_args()
+
+    top = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True)
+    root = Path(top.stdout.strip() or os.getcwd())
+    home = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
+    settings = load(root / ".claude" / "settings.json")
+    installed = load(home / "plugins" / "installed_plugins.json").get("plugins", {})
+    known = load(home / "plugins" / "known_marketplaces.json")
+
+    wanted = [k for k, v in settings.get("enabledPlugins", {}).items() if v is True]
+    missing = [k for k in wanted if k not in installed]
+    commands: list[list[str]] = []
+    unknown: set[str] = set()
+    for plugin in missing:
+        market = plugin.rpartition("@")[2]
+        if market not in known:
+            if market != OFFICIAL:
+                unknown.add(market)
+                continue
+            if ["claude", "plugin", "marketplace", "add", "anthropics/claude-plugins-official"] not in commands:
+                commands.append(["claude", "plugin", "marketplace", "add", "anthropics/claude-plugins-official"])
+        commands.append(["claude", "plugin", "install", plugin, "--scope", "user"])
+        commands.append(["claude", "plugin", "disable", plugin, "--scope", "user"])
+    commands += agy_commands(wanted)
+    if not commands and not unknown:
+        print("install-plugins: every declared plugin is installed")
+        return 0
+
+    failed = 0
+    for cmd in commands:
+        print("$", " ".join(cmd))
+        if not args.dry_run and subprocess.run(cmd, cwd=root).returncode != 0:
+            failed += 1
+            print(f"install-plugins: failed: {' '.join(cmd)}", file=sys.stderr)
+    for market in sorted(unknown):
+        print(f"install-plugins: marketplace {market} is not registered. Open Claude Code in {root}, "
+              "trust the folder, then run this again.", file=sys.stderr)
+    if not failed and not unknown and not args.dry_run:
+        print("install-plugins: done. Restart Claude Code to load the plugins.")
+    return 1 if failed or unknown else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

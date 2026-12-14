@@ -1,0 +1,1178 @@
+#!/usr/bin/env python3
+"""lanes — the relay of a backend slice build. The supervisor runs `step` and does what it prints.
+
+    scripts/lanes start [--layer backend|frontend] [--name NAME] [--force] [--no-audit] KEY [KEY ...]
+    scripts/lanes start [--layer backend|frontend] [--name NAME] [--force] [--no-audit] --epic EPIC_KEY [--slice SLICE]
+    scripts/lanes step [--name NAME] [--timeout SECONDS] [--max N]
+    scripts/lanes report [--name NAME] LANE DONE|GAP|FAILED [agent=ID] [TEXT ...]
+    scripts/lanes retry [--name NAME] LANE
+    scripts/lanes reaudit [--name NAME] LANE
+    scripts/lanes contracts-ok [--name NAME]
+    scripts/lanes probe-failed [--name NAME] LANE [TEXT ...]
+    scripts/lanes stamp [--name NAME] [--range START..END]
+    scripts/lanes status [--name NAME] [--json]
+
+A lane is the set of cards of a slice that can write the same file: cards that share a package
+or a listed file (the conflict rule of scripts/swarm). One agent at a time owns a lane, so two
+lanes never write the same file. Contract cards (shape `migration` or `contract`) form their own
+lanes. Lanes that depend on each other in a circle are joined into one lane, because neither could
+start. Inside a lane the cards are in dependency order. A lane is named `L1`, `L2`, ... and its
+key is `NAME.L1`. The key works where a card key works: `scripts/card-start NAME.L1` prints every
+card of the lane.
+
+A lane moves through these stages:
+
+    pending -> red -> red_done -> build -> built -> audit -> clean
+                                             ^        |
+                                             +-- fix <+
+
+- `red`: a `backend-test-writer` writes the stubs and the failing tests of every card of the lane.
+  A lane with no test names, and a contract lane, skips this stage.
+- `build`: a `backend-builder` makes the tests pass.
+- `audit`: `test-auditor` and `code-reviewer` write their findings to the review ledger of
+  the lane (scripts/ledger). A contract lane, and a slice started with `--no-audit`, skips it.
+- `fix`: the same builder fixes the critical rows of the ledger, or disputes a row with a reason.
+  Then the auditors of those rows check them again, and only them. If a test file changed in the
+  fix, `test-auditor` also reads that file.
+A lane ends as `clean`, `failed` or `gap`.
+
+When a lane can start: the contracts are recorded (`contracts-ok`), or the lane is a contract
+lane. Each card it depends on, in another lane, is far enough: if both cards have a code shape
+(`store`, `processor`, `handler`, `worker`, `client`) the other lane needs its stubs (`red_done`),
+else the other lane needs to be `built`. A wiring card (shape `wiring`, `fe-wiring`,
+`integration-tests`) that names no dependency waits for every lane that holds no wiring card.
+
+`step` does every decision of the build:
+1. It reads what finished: the done marker of a lane agent (.claude/state/done/KEY.json, written
+   by card-done-check.py), a `report`, or the signatures in a review ledger.
+2. It runs `scripts/card-verify KEY` for a lane whose agent stopped without a check, records the
+   hashes of the test files after `red`, and compares them after `build`.
+3. It prints one line for each action that the supervisor must take:
+
+       dispatch AGENT key=KEY [name=value ...]     start a new agent with this line as its brief
+       resume AGENT key=KEY agent=ID name=value    send this line to the agent with that ID
+       probe lanes=KEY,KEY                         run contract-probe, commit, then contracts-ok;
+                                                   if the probe fails, run probe-failed for a lane
+       note TEXT                                   information for the final report
+       finished                                    every lane ended; the totals follow
+       wait                                        agents are running; run step again
+
+If nothing is ready, `step` waits up to --timeout seconds (default 100) for an agent to finish.
+In a runtime without agent hooks, no done marker appears: when an agent reports, run
+`report LANE DONE|GAP|FAILED [agent=ID] [text]` and then `step`.
+`retry LANE` sets a `gap` or `failed` lane back to pending, after its card is fixed.
+`probe-failed LANE [TEXT]` sends a contract lane back to its builder with the probe output.
+`reaudit LANE` sends the auditors that did not sign one more time; `step` does the same by itself
+after LANES_AUDIT_TIMEOUT_S seconds (default 900). A second miss fails the lane.
+
+`stamp` records the lane audits as the review of the slice commit (default range HEAD~1..HEAD),
+through `scripts/review-stamp --range`, so that the pre-ship review skips that commit. It writes
+the stamp only when each product file of the range is in a lane that the auditors made clean,
+with the same content as at the end of that audit. Else it prints each file with the reason and
+exits 1; the pre-ship review then covers the commit. A contract lane has no audit, so the
+contracts commit never gets this stamp.
+
+`--max N` (default 6) limits the agents that run at one time, auditors included. A lane agent
+starts before a waiting audit. The hashes of the test files are taken from `gofmt` output, so a
+format change by `scripts/check` is not a changed test.
+
+Exit 0 ok; 1 a lane can never run (a dependency cycle at `start`, or it waits on a lane that
+failed); 2 usage, state or fetch error; 3 `step` timed out with agents still running.
+State: .claude/state/lanes/NAME.json. Ledgers: .claude/state/review/NAME/L1.md.
+Env HARNESS_STATE_DIR overrides .claude/state. SWARM_CARDS_FILE reads the cards from a JSON file
+and CARD_VERIFY_CMD replaces scripts/card-verify (selftests). LANES_ROOT replaces the checkout.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+try:
+    import fcntl
+except ImportError:  # not POSIX: no lock
+    fcntl = None
+
+HERE = Path(__file__).resolve().parent
+ROOT = Path(os.environ.get("LANES_ROOT") or HERE.parent)
+sys.path.insert(0, str(HERE / "lib"))
+import review_ledger as rl  # noqa: E402
+
+NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
+LANE = re.compile(r"^(?:.*\.)?(L\d+)$")
+CONTRACT_SHAPES = ("migration", "contract")
+WIRING_SHAPES = ("wiring", "fe-wiring", "integration-tests")
+LAYER_CONFIG = {
+    "backend": {
+        "code_shapes": ("store", "processor", "handler", "worker", "client"),
+        "e2e_only_shapes": (),
+        "test_writer": "backend-test-writer",
+        "builder": "backend-builder",
+        "auditors": ("test-auditor", "code-reviewer"),
+        "stamp_reviewers": ("code-reviewer", "test-auditor"),
+    },
+    "frontend": {
+        "code_shapes": ("hook", "component", "page", "edit-existing"),
+        "e2e_only_shapes": ("e2e",),
+        "test_writer": "frontend-test-writer",
+        "builder": "frontend-builder",
+        "auditors": ("test-auditor", "frontend-code-reviewer"),
+        "stamp_reviewers": ("code-reviewer", "test-auditor"),
+    },
+}
+CODE_SHAPES = LAYER_CONFIG["backend"]["code_shapes"]
+AGENT_STAGES = ("red", "build", "fix")
+ENDED = ("clean", "failed", "gap")
+AUDIT_TIMEOUT_S = float(os.environ.get("LANES_AUDIT_TIMEOUT_S", "900"))
+MAX_AUDIT_TRIES = 2
+RANK = {"pending": 0, "red": 1, "red_done": 2, "build": 3, "built": 4, "audit": 4, "fix": 4, "clean": 5}
+AUDITORS = LAYER_CONFIG["backend"]["auditors"]
+MAX_RUNNING = 6
+MAX_RETRIES = 2
+POLL_S = float(os.environ.get("SWARM_POLL_S", "5"))
+VERIFY_TIMEOUT_S = 1000
+USAGE = __doc__.split("\n\n")[1]
+
+
+class UsageError(Exception):
+    pass
+
+
+def load_script(name: str):
+    """A sibling script without a .py suffix, loaded by path."""
+    loader = importlib.machinery.SourceFileLoader(f"{name}_script", str(HERE / name))
+    spec = importlib.util.spec_from_loader(f"{name}_script", loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+def state_dir() -> Path:
+    return Path(os.environ.get("HARNESS_STATE_DIR") or ROOT / ".claude" / "state")
+
+
+def state_path(name: str) -> Path:
+    return state_dir() / "lanes" / f"{name}.json"
+
+
+def ledger_path(name: str, lane_id: str) -> Path:
+    return state_dir() / "review" / name / f"{lane_id}.md"
+
+
+def layer_of(state: dict) -> str:
+    return state.get("layer", "backend")
+
+
+def layer_cfg(state: dict) -> dict:
+    return LAYER_CONFIG[layer_of(state)]
+
+
+def is_e2e_only(state: dict, lane: dict) -> bool:
+    e2e_shapes = layer_cfg(state)["e2e_only_shapes"]
+    return bool(lane["cards"]) and all(state["cards"][k]["shape"] in e2e_shapes for k in lane["cards"])
+
+
+def lane_key(state: dict, lane_id: str) -> str:
+    return f"{state['name']}.{lane_id}"
+
+
+def load(name: str) -> dict:
+    path = state_path(name)
+    try:
+        return json.loads(path.read_text())
+    except FileNotFoundError:
+        raise UsageError(f"no lanes named {name!r}; run `scripts/lanes start --name {name} KEY ...` first")
+    except ValueError as exc:
+        raise UsageError(f"{path} is not valid JSON: {exc}")
+
+
+@contextlib.contextmanager
+def locked(name: str):
+    """The exclusive lock of one lanes state: `report` and `step` must not lose each other's change."""
+    path = state_path(name)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path.with_name(f".{path.name}.lock"), "w") as fh:
+        if fcntl:
+            fcntl.flock(fh, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            if fcntl:
+                fcntl.flock(fh, fcntl.LOCK_UN)
+
+
+def save(state: dict) -> None:
+    path = state_path(state["name"])
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(state, indent=2) + "\n")
+    os.replace(tmp, path)
+
+
+# ---------- start ----------
+
+def card_tests(item: dict) -> list:
+    """The test names of a card: the first column of its `Key tests` or `Tests` table."""
+    if isinstance(item.get("tests"), list):
+        return [str(t) for t in item["tests"]]
+    body = item.get("body") or ""
+    if not body:
+        return []
+    import ticket_corpus  # noqa: E402
+    sections = ticket_corpus.parse_card(body)["sections"]
+    for name in ("Key tests", "Tests"):
+        table = ticket_corpus.table_first_column(sections.get(name, ""))
+        if table and table[0].lower() == "name":
+            return [c.strip("`").strip() for c in table[1] if c.strip("`").strip()]
+    return []
+
+
+class LaneCycle(Exception):
+    pass
+
+
+def topo(keys: list, cards: dict) -> list:
+    """The keys in dependency order; the input order breaks a tie."""
+    left, out = list(keys), []
+    while left:
+        ready = [k for k in left if not any(d in left for d in cards[k]["deps"])]
+        if not ready:  # a card cycle; cmd_start reports it
+            return out + left
+        out.append(ready[0])
+        left.remove(ready[0])
+    return out
+
+
+def lane_edges(groups: list, cards: dict) -> dict:
+    """index -> the indexes of the groups that the group waits on (the rule of waits_on)."""
+    where = {k: i for i, keys in enumerate(groups) for k in keys}
+    wiring = [any(cards[k]["shape"] in WIRING_SHAPES for k in keys) for keys in groups]
+    edges = {i: set() for i in range(len(groups))}
+    for i, keys in enumerate(groups):
+        for key in keys:
+            edges[i] |= {where[d] for d in cards[key]["deps"] if where[d] != i}
+            if cards[key]["shape"] in WIRING_SHAPES and not cards[key]["deps"]:
+                edges[i] |= {j for j in range(len(groups)) if j != i and not wiring[j]}
+    return edges
+
+
+def build_lanes(cards: dict, order: list, swarm) -> tuple[dict, list, list]:
+    """Group the cards into lanes: cards that conflict share a lane; contract cards stay apart.
+    Lanes that wait on each other in a circle are joined. Returns (lanes, lane order, joined)."""
+    parent = {k: k for k in order}
+
+    def find(k):
+        while parent[k] != k:
+            parent[k] = parent[parent[k]]
+            k = parent[k]
+        return k
+
+    def contract(k):
+        return cards[k]["shape"] in CONTRACT_SHAPES
+
+    for i, a in enumerate(order):
+        for b in order[i + 1:]:
+            if contract(a) == contract(b) and swarm.conflict(cards[a], cards[b]):
+                parent[find(b)] = find(a)
+    joined = []
+    while True:
+        by_root: dict = {}
+        for key in order:
+            by_root.setdefault(find(key), []).append(key)
+        groups = list(by_root.values())
+        edges = lane_edges(groups, cards)
+        reach = {i: set(e) for i, e in edges.items()}
+        changed = True
+        while changed:
+            changed = False
+            for i in reach:
+                more = set().union(*(reach[j] for j in reach[i])) - reach[i] if reach[i] else set()
+                if more:
+                    reach[i] |= more
+                    changed = True
+        pair = next(((i, j) for i in reach for j in reach[i] if j != i and i in reach[j]), None)
+        if pair is None:
+            break
+        a, b = groups[pair[0]], groups[pair[1]]
+        if contract(a[0]) != contract(b[0]):
+            raise LaneCycle(f"a contract lane and another lane wait on each other: {' '.join(a)} and {' '.join(b)}")
+        joined.append(sorted(a + b, key=order.index))
+        parent[find(b[0])] = find(a[0])
+    lanes, lane_order = {}, []
+    for n, keys in enumerate(groups, start=1):
+        keys = topo(keys, cards)
+        lane_id = f"L{n}"
+        packages, files, tests = [], [], []
+        for key in keys:
+            packages += [p for p in cards[key]["packages"] if p not in packages]
+            files += [f for f in cards[key]["files"] if f not in files]
+            tests += [t for t in cards[key]["tests"] if t not in tests]
+            cards[key]["lane"] = lane_id
+        lanes[lane_id] = {"cards": keys, "packages": packages, "files": files, "tests": tests,
+                          "contract": contract(keys[0]), "stage": "pending",
+                          "round": 0, "retries": 0, "agents": {}, "started_at": 0, "waits": [],
+                          "blocked_on": [], "notes": []}
+        lane_order.append(lane_id)
+    return lanes, lane_order, joined
+
+
+def cmd_start(name: str, args: list) -> int:
+    force, audit, layer = False, True, "backend"
+    rest = []
+    idx = 0
+    while idx < len(args):
+        if args[idx] == "--force":
+            force = True
+            idx += 1
+        elif args[idx] == "--no-audit":
+            audit = False
+            idx += 1
+        elif args[idx] == "--layer":
+            if idx + 1 >= len(args) or args[idx + 1] not in LAYER_CONFIG:
+                raise UsageError(f"--layer takes one of {', '.join(LAYER_CONFIG)}")
+            layer = args[idx + 1]
+            idx += 2
+        else:
+            rest.append(args[idx])
+            idx += 1
+    args = rest
+    swarm = load_script("swarm")
+    epic = slice_name = None
+    keys: list = []
+    if args and args[0] == "--epic":
+        if len(args) == 2 and swarm.KEY.match(args[1]):
+            epic = args[1]
+        elif len(args) == 4 and swarm.KEY.match(args[1]) and args[2] == "--slice" and args[3].strip():
+            epic, slice_name = args[1], args[3].strip()
+        else:
+            raise UsageError("start --epic EPIC_KEY [--slice SLICE]")
+    elif args and all(swarm.KEY.match(a) for a in args):
+        keys = list(dict.fromkeys(args))
+    else:
+        raise UsageError("start needs card keys or --epic EPIC_KEY")
+    if state_path(name).exists() and not force:
+        state = load(name)
+        lost = []
+        for lane_id in state["lane_order"]:
+            lane = state["lanes"][lane_id]
+            if lane["stage"] in AGENT_STAGES and not fresh_marker(state, lane_id) and not lane.get("reported"):
+                # The agent stopped with the old supervisor. Send the lane through its stage again.
+                lane["stage"] = {"red": "pending", "build": "red_done", "fix": "built"}[lane["stage"]]
+                if lane["stage"] == "built":
+                    lane["stage"], lane["refix"] = "audit", True
+                lost.append(lane_id)
+            elif lane["stage"] == "audit" and lane.get("waits"):
+                # The auditors stopped with the old supervisor too. step sends the unsigned ones again.
+                lane["reaudit"] = True
+                lost.append(lane_id)
+        save(state)
+        print(f"lanes {name}: resumed ({counts(state)}); `start --force` starts over")
+        if lost:
+            print(f"lanes {name}: sent again, their agents stopped with the old supervisor: {' '.join(lost)}")
+        return 0
+    try:
+        pairs = swarm.fetch(keys, epic, slice_name)
+    except Exception as exc:  # aijira_client.ApiError, OSError, ValueError
+        print(f"lanes: could not read the cards: {exc}", file=sys.stderr)
+        return 2
+    base = swarm.build_state(pairs)
+    cards, order = base["cards"], base["order"]
+    items = dict(pairs)
+    for key in order:
+        cards[key]["tests"] = card_tests(items[key])
+        cards[key].pop("status", None)
+    stuck = swarm.cycle(base)
+    if stuck:
+        print(f"lanes: dependency cycle; these cards can never run: {' '.join(stuck)}", file=sys.stderr)
+        return 1
+    try:
+        lanes, lane_order, joined = build_lanes(cards, order, swarm)
+    except LaneCycle as exc:
+        print(f"lanes: dependency cycle between lanes; {exc}", file=sys.stderr)
+        return 1
+    state = {"version": 1, "name": name, "layer": layer, "order": order, "cards": cards, "lanes": lanes,
+             "lane_order": lane_order, "contracts_ok": not any(l["contract"] for l in lanes.values()),
+             "max": MAX_RUNNING, "audit": audit}
+    if not cards:
+        print(f"lanes {name}: no open cards")
+        save(state)
+        return 0
+    save(state)
+    print(f"lanes {name}: {len(cards)} cards in {len(lanes)} lanes")
+    for keys in joined:
+        print(f"  joined into one lane, because their lanes waited on each other: {' '.join(keys)}")
+    for lane_id in lane_order:
+        lane = lanes[lane_id]
+        kind = "contract" if lane["contract"] else "e2e" if is_e2e_only(state, lane) else \
+            "no tests" if not lane["tests"] else f"{len(lane['tests'])} tests"
+        print(f"  {lane_key(state, lane_id)}  {' '.join(lane['cards'])}  [{kind}]  {','.join(lane['packages']) or '-'}")
+    return 0
+
+
+# ---------- readiness ----------
+
+def counts(state: dict) -> str:
+    tally: dict = {}
+    for lane in state["lanes"].values():
+        tally[lane["stage"]] = tally.get(lane["stage"], 0) + 1
+    order = ("pending", "red", "red_done", "build", "built", "audit", "fix", "clean", "gap", "failed")
+    return " ".join(f"{s}={tally[s]}" for s in order if tally.get(s))
+
+
+def has_wiring(state: dict, lane: dict) -> bool:
+    return any(state["cards"][k]["shape"] in WIRING_SHAPES for k in lane["cards"])
+
+
+def stubs_ready(state: dict, lane: dict) -> bool:
+    """The lane's stubs exist: its red stage is done. A lane with no tests has stubs only when built."""
+    rank = RANK.get(lane["stage"], -1)
+    needs_built = lane["contract"] or (not lane["tests"] and not is_e2e_only(state, lane))
+    return rank >= RANK["built"] if needs_built else rank >= RANK["red_done"]
+
+
+def waits_on(state: dict, lane_id: str) -> list:
+    """The lanes that this lane still waits on, each with the stage it needs."""
+    lanes, cards = state["lanes"], state["cards"]
+    lane = lanes[lane_id]
+    code_shapes = layer_cfg(state)["code_shapes"]
+    out = []
+    for key in lane["cards"]:
+        card = cards[key]
+        for dep in card["deps"]:
+            other_id = cards[dep]["lane"]
+            if other_id == lane_id:
+                continue
+            other = lanes[other_id]
+            both_code = card["shape"] in code_shapes and cards[dep]["shape"] in code_shapes
+            met = stubs_ready(state, other) if both_code else RANK.get(other["stage"], -1) >= RANK["built"]
+            if not met and other_id not in [o for o, _ in out]:
+                out.append((other_id, "red_done" if both_code else "built"))
+        if card["shape"] in WIRING_SHAPES and not card["deps"]:
+            for other_id in state["lane_order"]:
+                other = lanes[other_id]
+                if other_id != lane_id and not has_wiring(state, other) and RANK.get(other["stage"], -1) < RANK["built"]:
+                    if other_id not in [o for o, _ in out]:
+                        out.append((other_id, "built"))
+    for other_id in lane.get("blocked_on") or []:
+        if RANK.get(lanes[other_id]["stage"], -1) < RANK["built"] and other_id not in [o for o, _ in out]:
+            out.append((other_id, "built"))
+    return out
+
+
+def never_runs(state: dict) -> list:
+    """Lanes that wait, directly or through another lane, on a lane that failed."""
+    bad = {i for i, l in state["lanes"].items() if l["stage"] in ("failed", "gap")}
+    changed = True
+    while changed:
+        changed = False
+        for lane_id, lane in state["lanes"].items():
+            if lane_id in bad or lane["stage"] in ENDED:
+                continue
+            contract_bad = any(i in bad for i, l in state["lanes"].items() if l["contract"])
+            if any(o in bad for o, _ in waits_on(state, lane_id)) or \
+                    (contract_bad and not state["contracts_ok"] and not lane["contract"]):
+                bad.add(lane_id)
+                changed = True
+    return [i for i in state["lane_order"] if i in bad and state["lanes"][i]["stage"] not in ENDED]
+
+
+# ---------- card json, hashes, verify ----------
+
+def write_lane_card(state: dict, lane_id: str, red: bool) -> None:
+    """The card json of the lane key, which the builder hooks, card-verify and slice-commit read."""
+    lane = state["lanes"][lane_id]
+    key = lane_key(state, lane_id)
+    card = {"key": key, "packages": lane["packages"], "package": lane["packages"][0] if lane["packages"] else "",
+            "files": lane["files"], "extra_files": [], "tests": lane["tests"], "shape": "lane",
+            "cards": lane["cards"], "red": red}
+    folder = state_dir() / "cards"
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / f"{key}.json").write_text(json.dumps(card, indent=2) + "\n")
+
+
+def formatted(path: Path) -> bytes:
+    """The file as gofmt prints it, so that a format change is not a content change."""
+    return formatted_bytes(path.read_bytes())
+
+
+def formatted_bytes(raw: bytes) -> bytes:
+    try:
+        proc = subprocess.run(["gofmt"], input=raw, capture_output=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return raw
+    return proc.stdout if proc.returncode == 0 and proc.stdout else raw
+
+
+def formatted_biome(rel: str, raw: bytes) -> bytes:
+    """The file as Biome prints it, falling back to raw bytes when Biome is unavailable."""
+    web = ROOT / "webapp"
+    if not (web / "node_modules" / ".bin" / "biome").exists():
+        return raw
+    sub = os.path.relpath(ROOT / rel, web).replace(os.sep, "/")
+    try:
+        proc = subprocess.run(["npx", "--no-install", "biome", "format", "--stdin-file-path", sub],
+                              input=raw, capture_output=True, timeout=30, cwd=str(web))
+    except (OSError, subprocess.TimeoutExpired):
+        return raw
+    return proc.stdout if proc.returncode == 0 and proc.stdout else raw
+
+
+def test_hashes(state: dict, lane: dict) -> dict:
+    out = {}
+    if layer_of(state) == "frontend":
+        paths = set()
+        for pkg in lane["packages"]:
+            folder = ROOT / pkg
+            if not folder.is_dir():
+                continue
+            if pkg == "webapp/e2e" or pkg.startswith("webapp/e2e/"):
+                paths |= {p for p in folder.rglob("*") if p.is_file()}
+            else:
+                for pat in ("*.spec.ts", "*.handlers.ts"):
+                    paths |= {p for p in folder.rglob(pat) if p.is_file()}
+        for f in lane["files"]:
+            if f.startswith("webapp/e2e/") or f.endswith((".spec.ts", ".handlers.ts")):
+                path = ROOT / f
+                if path.is_file():
+                    paths.add(path)
+        for path in sorted(paths):
+            rel = str(path.relative_to(ROOT))
+            out[rel] = hashlib.sha256(formatted_biome(rel, path.read_bytes())).hexdigest()
+        return out
+    for pkg in lane["packages"]:
+        folder = ROOT / pkg
+        if not folder.is_dir():
+            continue
+        for path in sorted(folder.glob("*_test.go")):
+            out[str(path.relative_to(ROOT))] = hashlib.sha256(formatted(path)).hexdigest()
+    return out
+
+
+def content_hash(rel: str, raw: bytes) -> str:
+    return hashlib.sha256(formatted_bytes(raw) if rel.endswith(".go") else raw).hexdigest()
+
+
+def scope_hashes(state: dict, lane: dict) -> dict:
+    """path -> hash of each file that the auditors of the lane could read: the files of its
+    packages (whole subtree for frontend, direct files with testdata for backend) and its listed files."""
+    frontend = layer_of(state) == "frontend"
+    paths = set()
+    for pkg in lane["packages"]:
+        folder = ROOT / pkg
+        if folder.is_dir():
+            if frontend or pkg.startswith("webapp/"):
+                paths |= {f for f in folder.rglob("*") if f.is_file()}
+            else:
+                paths |= {f for f in folder.iterdir() if f.is_file()}
+                paths |= {f for f in (folder / "testdata").rglob("*") if f.is_file()}
+    paths |= {ROOT / f for f in lane["files"] if (ROOT / f).is_file()}
+    out = {}
+    for path in sorted(paths):
+        rel = str(path.relative_to(ROOT))
+        out[rel] = content_hash(rel, path.read_bytes())
+    return out
+
+
+def extra_audit_files(state: dict, lane: dict) -> list[str]:
+    """Listed lane files outside its packages (e.g. webapp/e2e/*.spec.ts)."""
+    frontend = layer_of(state) == "frontend"
+    pkgs = [p.strip("/") for p in lane["packages"] if p]
+    out = []
+    for raw in lane["files"]:
+        f = raw.strip("/")
+        if not f:
+            continue
+        in_pkg = False
+        for p in pkgs:
+            if frontend or p.startswith("webapp/"):
+                if f.startswith(p + "/"):
+                    in_pkg = True
+                    break
+            else:
+                if os.path.dirname(f) == p or f.startswith(p + "/testdata/"):
+                    in_pkg = True
+                    break
+        if not in_pkg and f not in out:
+            out.append(f)
+    return out
+
+
+def verify(state: dict, lane_id: str) -> tuple[bool, list]:
+    """Run scripts/card-verify on the lane key. (passed, output lines)."""
+    lane = state["lanes"][lane_id]
+    cmd = os.environ.get("CARD_VERIFY_CMD") or str(ROOT / "scripts" / "card-verify")
+    try:
+        proc = subprocess.run([cmd, lane_key(state, lane_id)], capture_output=True, text=True,
+                              timeout=VERIFY_TIMEOUT_S, cwd=str(ROOT))
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return False, [f"lanes: card-verify did not run: {exc}"]
+    lines = (proc.stdout + proc.stderr).strip().splitlines()
+    if layer_of(state) == "backend" and proc.returncode != 0 and not lane["tests"] and any("NOTHING RAN" in line for line in lines):
+        # A lane with no Go package and no test names, such as a module scaffold. The gate checks it.
+        lane["notes"].append("no check ran: the lane has no Go package to check")
+        return True, lines
+    return proc.returncode == 0, lines
+
+
+def fresh_marker(state: dict, lane_id: str) -> dict | None:
+    """The done marker of the lane agent, if it was written after the lane's latest start."""
+    path = state_dir() / "done" / f"{lane_key(state, lane_id)}.json"
+    try:
+        if path.stat().st_mtime < state["lanes"][lane_id].get("started_at", 0):
+            return None
+        return json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+
+
+# ---------- step ----------
+
+class Step:
+    def __init__(self, state: dict, limit: int = MAX_RUNNING):
+        self.state = state
+        self.limit = limit
+        self.lines: list = []
+
+    def emit(self, line: str) -> None:
+        self.lines.append(line)
+
+    def key(self, lane_id: str) -> str:
+        return lane_key(self.state, lane_id)
+
+    def load(self) -> int:
+        """The agents that run now: one for each lane in an agent stage, plus each auditor that has not signed."""
+        lanes = self.state["lanes"].values()
+        return sum(1 for l in lanes if l["stage"] in AGENT_STAGES) + \
+            sum(len(l.get("waits") or []) for l in lanes if l["stage"] == "audit")
+
+    def begin(self, lane_id: str, stage: str) -> None:
+        lane = self.state["lanes"][lane_id]
+        lane["stage"], lane["started_at"] = stage, time.time()
+        lane.pop("reported", None)
+        try:
+            (state_dir() / "done" / f"{self.key(lane_id)}.json").unlink()
+        except FileNotFoundError:
+            pass
+        write_lane_card(self.state, lane_id, red=stage == "red")
+
+    def role_for(self, lane_id: str, stage: str) -> str:
+        lane = self.state["lanes"][lane_id]
+        cfg = layer_cfg(self.state)
+        if stage == "red" or (stage == "fix" and is_e2e_only(self.state, lane)):
+            return cfg["test_writer"]
+        return cfg["builder"]
+
+    def dispatch_agent(self, lane_id: str, stage: str) -> None:
+        lane = self.state["lanes"][lane_id]
+        role = self.role_for(lane_id, stage)
+        self.begin(lane_id, stage)
+        self.emit(f"dispatch {role} key={self.key(lane_id)} cards={','.join(lane['cards'])}")
+
+    def resume_agent(self, lane_id: str, stage: str, extra: str) -> None:
+        lane = self.state["lanes"][lane_id]
+        role = self.role_for(lane_id, stage)
+        agent = lane["agents"].get(role, "")
+        self.begin(lane_id, stage)
+        verb = f"resume {role} key={self.key(lane_id)} agent={agent}" if agent else \
+            f"dispatch {role} key={self.key(lane_id)} cards={','.join(lane['cards'])}"
+        self.emit(f"{verb} {extra}")
+
+    def fail(self, lane_id: str, lines: list) -> None:
+        """A red check or a failed agent: one resume with the failing lines, then the lane fails."""
+        lane = self.state["lanes"][lane_id]
+        stage = lane["stage"]
+        lane["retries"] += 1
+        if lane["retries"] >= MAX_RETRIES:
+            lane["stage"] = "failed"
+            lane["notes"].append(f"failed in {stage} after {lane['retries']} tries")
+            self.emit(f"note {self.key(lane_id)} failed in {stage}: {(lines[-1] if lines else 'no output')[:200]}")
+            return
+        path = ledger_path(self.state["name"], lane_id).with_suffix(".failure.txt")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("\n".join(lines[-60:]) + "\n")
+        self.resume_agent(lane_id, stage, f"failure={path}")
+
+    def start_audit(self, lane_id: str, mode: str) -> None:
+        """Queue the audit of a built lane. `release` starts it when an agent slot is free."""
+        lane = self.state["lanes"][lane_id]
+        ledger = rl.load(str(ledger_path(self.state["name"], lane_id)))
+        auditors = layer_cfg(self.state)["auditors"]
+        if mode == "package":
+            names = list(auditors)
+        else:
+            names = {r["by"] for r in rl.to_verify(ledger)} & set(auditors)
+            if lane.get("tests_changed"):
+                names.add("test-auditor")  # a test file changed in the fix: its auditor reads it
+            names = sorted(names)
+        if not names:
+            self.finish_audit(lane_id, ledger)
+            return
+        lane["audit_pending"] = {"mode": mode, "names": names}
+
+    def launch_audit(self, lane_id: str) -> None:
+        lane = self.state["lanes"][lane_id]
+        pending = lane.pop("audit_pending")
+        path = ledger_path(self.state["name"], lane_id)
+        with rl.locked(str(path)):
+            ledger = rl.load(str(path))
+            if not ledger["key"]:
+                ledger["key"] = self.key(lane_id)
+                rl.save(str(path), ledger)
+        lane["round"] += 1
+        lane.update(stage="audit", waits=pending["names"], audit_mode=pending["mode"],
+                    audit_started=time.time(), audit_tries=1)
+        self.audit_lines(lane_id, pending["names"])
+
+    def audit_lines(self, lane_id: str, names: list) -> None:
+        lane = self.state["lanes"][lane_id]
+        mode = lane.get("audit_mode", "package")
+        changed = lane.get("tests_changed") or []
+        extra_files = extra_audit_files(self.state, lane)
+        for name in names:
+            line = (f"dispatch {name} key={self.key(lane_id)} mode={mode} round={lane['round']} "
+                    f"ledger={ledger_path(self.state['name'], lane_id)} packages={','.join(lane['packages'])}")
+            if extra_files:
+                line += f" files={','.join(extra_files)}"
+            if changed and (mode == "package" or name == "test-auditor"):
+                line += f" tests_changed={','.join(changed)}"
+            self.emit(line)
+
+    def audit_missed(self, lane_id: str, ledger: dict, count: bool) -> None:
+        """Auditors did not sign: send them one more time, then fail the lane."""
+        lane = self.state["lanes"][lane_id]
+        missing = [n for n in lane["waits"] if not rl.signed(ledger, n, lane["round"])]
+        if count and lane.get("audit_tries", 1) >= MAX_AUDIT_TRIES:
+            lane["stage"], lane["waits"] = "failed", []
+            lane["notes"].append(f"no signature from {', '.join(missing)} after {MAX_AUDIT_TRIES} tries")
+            self.emit(f"note {self.key(lane_id)} failed in review: {', '.join(missing)} did not sign round {lane['round']}")
+            return
+        if count:
+            lane["audit_tries"] = lane.get("audit_tries", 1) + 1
+        lane["audit_started"] = time.time()
+        self.audit_lines(lane_id, missing)
+
+    def finish_audit(self, lane_id: str, ledger: dict) -> None:
+        lane = self.state["lanes"][lane_id]
+        path = ledger_path(self.state["name"], lane_id)
+        stuck = rl.stuck(ledger)
+        if stuck:
+            lane["stage"] = "failed"
+            lane["notes"].append(f"review rows reopened twice: {' '.join(r['id'] for r in stuck)}")
+            self.emit(f"note {self.key(lane_id)} failed in review: rows {' '.join(r['id'] for r in stuck)} "
+                      f"were reopened twice; see {path}")
+        elif rl.to_fix(ledger):
+            ids = " ".join(r["id"] for r in rl.to_fix(ledger))
+            self.resume_agent(lane_id, "fix", f"ledger={path} rows={ids.replace(' ', ',')}")
+        elif rl.to_verify(ledger):
+            lane["stage"] = "failed"
+            lane["notes"].append("an auditor signed without a verdict on each fixed row")
+            self.emit(f"note {self.key(lane_id)} failed in review: fixed rows have no verdict; see {path}")
+        else:
+            lane["stage"] = "clean"
+            lane["audited"] = scope_hashes(self.state, lane)  # what the auditors approved; `stamp` compares it
+            self.emit(f"note {self.key(lane_id)} clean: {rl.summary(ledger)}")
+
+    def built(self, lane_id: str) -> None:
+        lane = self.state["lanes"][lane_id]
+        was_fix = lane["stage"] == "fix"
+        if was_fix:
+            left = rl.to_fix(rl.load(str(ledger_path(self.state["name"], lane_id))))
+            if left:
+                self.fail(lane_id, ["the builder left these ledger rows open: " + " ".join(r["id"] for r in left),
+                                    "fix each row, then run `scripts/ledger fixed <ledger> <ID> ...`"])
+                return
+        before, after = lane.get("test_hashes"), test_hashes(self.state, lane)
+        changed = sorted(f for f, h in (before or {}).items() if after.get(f) != h)
+        lane["test_hashes"] = after
+        if changed:
+            lane["tests_changed"] = changed
+            self.emit(f"note {self.key(lane_id)} the builder changed test files"
+                      f"{' in the fix' if was_fix else ''}: {', '.join(changed)}")
+        else:
+            lane.pop("tests_changed", None)
+        lane["stage"], lane["retries"] = "built", 0
+        if lane["contract"] or not self.state.get("audit", True):
+            lane["stage"] = "clean"
+            return
+        self.start_audit(lane_id, "ledger" if was_fix else "package")
+
+    def finished_agent(self, lane_id: str, outcome: str, agent: str, checked: bool, text: str) -> None:
+        lane = self.state["lanes"][lane_id]
+        stage = lane["stage"]
+        role = self.role_for(lane_id, stage)
+        if agent:
+            lane["agents"][role] = agent
+        if outcome == "card_gap":
+            lane["stage"] = "gap"
+            lane["notes"].append(f"gap in {stage}: {text[:300]}")
+            self.emit(f"note {self.key(lane_id)} gap in {stage}: {text[:300]}")
+            return
+        blocked = re.search(r"BLOCKED on\s+([^\s.;]+(?:\s*,\s*[^\s.;]+)*)", text)
+        if outcome == "failed" and blocked and stage == "build":
+            others = []
+            for pkg in re.split(r"\s*,\s*", blocked.group(1)):
+                pkg = pkg.strip("`").strip("/")
+                others += [i for i, l in self.state["lanes"].items() if pkg in l["packages"] and i != lane_id
+                           and RANK.get(l["stage"], -1) < RANK["built"]]  # a built lane cannot unblock
+            if others:
+                lane["stage"], lane["blocked_on"] = "red_done", sorted(set(others))
+                self.emit(f"note {self.key(lane_id)} waits for {', '.join(self.key(o) for o in lane['blocked_on'])} to be built")
+                return
+        if outcome == "failed":
+            self.fail(lane_id, text.splitlines() or [f"the agent reported FAILED in {stage}"])
+            return
+        if not checked:
+            write_lane_card(self.state, lane_id, red=stage == "red")
+            passed, lines = verify(self.state, lane_id)
+            if not passed:
+                self.fail(lane_id, lines)
+                return
+        if stage == "red":
+            if is_e2e_only(self.state, lane):
+                self.built(lane_id)
+            else:
+                lane["test_hashes"] = test_hashes(self.state, lane)
+                lane["stage"], lane["retries"] = "red_done", 0
+        else:
+            self.built(lane_id)
+
+    def collect(self) -> bool:
+        """Process each lane whose agent or auditors finished. True when a lane moved."""
+        moved = False
+        for lane_id in self.state["lane_order"]:
+            lane = self.state["lanes"][lane_id]
+            if lane["stage"] in AGENT_STAGES:
+                rep = lane.pop("reported", None)
+                marker = None if rep else fresh_marker(self.state, lane_id)
+                if rep:
+                    self.finished_agent(lane_id, rep["outcome"], rep.get("agent", ""), False, rep.get("text", ""))
+                elif marker is not None:
+                    outcome = marker.get("outcome") if marker.get("outcome") in ("done", "card_gap", "failed") else "done"
+                    self.finished_agent(lane_id, outcome, str(marker.get("agent_id") or ""),
+                                        bool(marker.get("checked")), str(marker.get("report") or ""))
+                else:
+                    continue
+                moved = True
+            elif lane["stage"] == "audit":
+                ledger = rl.load(str(ledger_path(self.state["name"], lane_id)))
+                if lane.pop("refix", False):
+                    self.finish_audit(lane_id, ledger)
+                    moved = True
+                elif all(rl.signed(ledger, name, lane["round"]) for name in lane["waits"]):
+                    lane["waits"] = []
+                    lane.pop("reaudit", None), lane.pop("audit_missed", None)
+                    self.finish_audit(lane_id, ledger)
+                    moved = True
+                elif lane.pop("reaudit", False):
+                    self.audit_missed(lane_id, ledger, count=False)  # the supervisor was restarted
+                    moved = True
+                elif lane.pop("audit_missed", False) or \
+                        time.time() - lane.get("audit_started", time.time()) > AUDIT_TIMEOUT_S:
+                    self.audit_missed(lane_id, ledger, count=True)
+                    moved = True
+        return moved
+
+    def release(self) -> None:
+        """Start each lane that can start now, then each waiting audit, while an agent slot is free."""
+        for lane_id in self.state["lane_order"]:
+            lane = self.state["lanes"][lane_id]
+            if lane["stage"] not in ("pending", "red_done"):
+                continue
+            if self.load() >= self.limit:
+                break
+            if not lane["contract"] and not self.state["contracts_ok"]:
+                continue
+            if waits_on(self.state, lane_id):
+                continue
+            if lane["stage"] == "pending" and (lane["tests"] or is_e2e_only(self.state, lane)) and not lane["contract"]:
+                self.dispatch_agent(lane_id, "red")
+            elif lane.get("probe_failure"):
+                self.resume_agent(lane_id, "build", f"failure={lane.pop('probe_failure')}")
+            elif lane.get("blocked_on"):
+                lane["blocked_on"] = []
+                self.resume_agent(lane_id, "build", "continue=the lanes that you waited for are built")
+            else:
+                self.dispatch_agent(lane_id, "build")
+        for lane_id in self.state["lane_order"]:
+            lane = self.state["lanes"][lane_id]
+            if lane.get("audit_pending") and lane["stage"] == "built":
+                load = self.load()
+                if load == 0 or load + len(lane["audit_pending"]["names"]) <= self.limit:
+                    self.launch_audit(lane_id)
+
+    def needs_probe(self) -> bool:
+        lanes = self.state["lanes"].values()
+        return (not self.state["contracts_ok"] and any(l["contract"] for l in lanes)
+                and all(l["stage"] == "clean" for l in lanes if l["contract"]))
+
+    def active(self) -> list:
+        return [i for i in self.state["lane_order"]
+                if self.state["lanes"][i]["stage"] in AGENT_STAGES + ("audit",)
+                or self.state["lanes"][i].get("audit_pending")]
+
+    def contract_keys(self) -> str:
+        return ",".join(self.key(i) for i in self.state["lane_order"] if self.state["lanes"][i]["contract"])
+
+
+def cmd_step(name: str, args: list) -> int:
+    timeout, limit = 100.0, None
+    while args:
+        if len(args) >= 2 and args[0] == "--timeout" and args[1].isdigit():
+            timeout, args = float(args[1]), args[2:]
+        elif len(args) >= 2 and args[0] == "--max" and args[1].isdigit() and int(args[1]) > 0:
+            limit, args = int(args[1]), args[2:]
+        else:
+            raise UsageError("step [--timeout SECONDS] [--max N]")
+    deadline = time.monotonic() + timeout
+    while True:
+        with locked(name):
+            state = load(name)
+            step = Step(state, limit or state.get("max", MAX_RUNNING))
+            moved = step.collect()
+            step.release()
+            if step.needs_probe():
+                step.emit(f"probe lanes={step.contract_keys()}")
+            save(state)
+        active = step.active()
+        if step.lines or moved:
+            if not step.lines and active:
+                step.emit("wait")
+            break
+        if not active:
+            break
+        if time.monotonic() >= deadline:
+            print(f"wait (still running: {' '.join(lane_key(state, i) for i in active)})")
+            print(f"lanes {name}: {counts(state)}")
+            return 3
+        time.sleep(POLL_S)
+    for line in step.lines:
+        print(line)
+    if not active and not any(l.startswith(("dispatch", "resume", "probe")) for l in step.lines):
+        open_lanes = [i for i in state["lane_order"] if state["lanes"][i]["stage"] not in ENDED]
+        if open_lanes:
+            stuck = never_runs(state) or open_lanes
+            print(f"lanes {name}: {counts(state)}")
+            print(f"lanes: these lanes wait on a lane that failed and can never run: "
+                  f"{' '.join(lane_key(state, i) for i in stuck)}", file=sys.stderr)
+            return 1
+        print("finished")
+    print(f"lanes {name}: {counts(state)}")
+    return 0
+
+
+# ---------- report, retry, contracts-ok, status ----------
+
+def lane_arg(state: dict, text: str) -> str:
+    m = LANE.match(text)
+    if not m or m.group(1) not in state["lanes"]:
+        raise UsageError(f"{text} is not a lane of {state['name']}")
+    return m.group(1)
+
+
+def cmd_report(name: str, args: list) -> int:
+    outcomes = {"DONE": "done", "GAP": "card_gap", "FAILED": "failed"}
+    if len(args) < 2 or args[1] not in outcomes:
+        raise UsageError("report LANE DONE|GAP|FAILED [agent=ID] [TEXT ...]")
+    state = load(name)
+    lane_id = lane_arg(state, args[0])
+    lane = state["lanes"][lane_id]
+    if lane["stage"] not in AGENT_STAGES:
+        raise UsageError(f"{args[0]} has no agent running (stage {lane['stage']})")
+    rest = args[2:]
+    agent = ""
+    if rest and rest[0].startswith("agent="):
+        agent, rest = rest[0][len("agent="):], rest[1:]
+    lane["reported"] = {"outcome": outcomes[args[1]], "agent": agent, "text": " ".join(rest)}
+    save(state)
+    print(f"lanes {name}: {lane_key(state, lane_id)} reported {args[1]}; run `scripts/lanes step --name {name}`")
+    return 0
+
+
+def cmd_retry(name: str, args: list) -> int:
+    if len(args) != 1:
+        raise UsageError("retry LANE")
+    state = load(name)
+    lane_id = lane_arg(state, args[0])
+    lane = state["lanes"][lane_id]
+    if lane["stage"] not in ("gap", "failed"):
+        raise UsageError(f"{args[0]} is {lane['stage']}; only a gap or failed lane can be sent again")
+    lane.update(stage="pending" if ("test_hashes" not in lane or is_e2e_only(state, lane)) else "red_done",
+                retries=0, blocked_on=[])
+    save(state)
+    print(f"lanes {name}: {lane_key(state, lane_id)} {lane['stage']}; {counts(state)}")
+    return 0
+
+
+def cmd_reaudit(name: str, args: list) -> int:
+    if len(args) != 1:
+        raise UsageError("reaudit LANE")
+    state = load(name)
+    lane_id = lane_arg(state, args[0])
+    lane = state["lanes"][lane_id]
+    if lane["stage"] != "audit":
+        raise UsageError(f"{args[0]} is {lane['stage']}; only a lane in audit can be audited again")
+    lane["audit_missed"] = True
+    save(state)
+    print(f"lanes {name}: {lane_key(state, lane_id)} gets its unsigned auditors again; run `scripts/lanes step --name {name}`")
+    return 0
+
+
+def cmd_probe_failed(name: str, args: list) -> int:
+    if not args:
+        raise UsageError("probe-failed LANE [TEXT ...]")
+    state = load(name)
+    lane_id = lane_arg(state, args[0])
+    lane = state["lanes"][lane_id]
+    if not lane["contract"] or lane["stage"] != "clean" or state["contracts_ok"]:
+        raise UsageError(f"{args[0]} is not a finished contract lane that waits for the probe")
+    lane["probe_tries"] = lane.get("probe_tries", 0) + 1
+    if lane["probe_tries"] >= MAX_RETRIES:
+        lane["stage"] = "failed"
+        lane["notes"].append(f"the contract probe failed {lane['probe_tries']} times")
+        save(state)
+        print(f"lanes {name}: {lane_key(state, lane_id)} failed: the contract probe failed {lane['probe_tries']} times")
+        return 1
+    path = ledger_path(name, lane_id).with_suffix(".failure.txt")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text((" ".join(args[1:]) or "scripts/contract-probe failed; run it and fix what it prints") + "\n")
+    lane.update(stage="red_done", probe_failure=str(path))
+    save(state)
+    print(f"lanes {name}: {lane_key(state, lane_id)} goes back to its builder; run `scripts/lanes step --name {name}`")
+    return 0
+
+
+def git_out(*args: str) -> tuple[int, bytes]:
+    proc = subprocess.run(["git", *args], capture_output=True, cwd=str(ROOT), timeout=60)
+    return proc.returncode, proc.stdout
+
+
+def cmd_stamp(name: str, args: list) -> int:
+    rng = "HEAD~1..HEAD"
+    if len(args) == 2 and args[0] == "--range":
+        rng = args[1]
+    elif args:
+        raise UsageError("stamp [--range START..END]")
+    start, sep, end = rng.partition("..")
+    if not sep or not start or not end or end.startswith("."):
+        raise UsageError(f"--range takes START..END, got {rng!r}")
+    state = load(name)
+    import ship_stamp  # noqa: E402
+    code, out = git_out("diff", "--name-only", "-z", start, end)
+    if code != 0:
+        print(f"lanes: cannot read the commit range {rng}", file=sys.stderr)
+        return 2
+    files = [f for f in out.decode("utf-8", "replace").split("\0") if f and ship_stamp.in_scope(f, "product")]
+    audited = [l for l in state["lanes"].values() if l["stage"] == "clean" and l.get("audited") is not None]
+    refused = []
+    for rel in files:
+        code, raw = git_out("show", f"{end}:{rel}")
+        owners = [l for l in audited if rel in l["audited"]
+                  or any(rel.startswith(p.rstrip("/") + "/") for p in l["packages"]) or rel in l["files"]]
+        if not owners:
+            refused.append((rel, "not in a lane that the auditors made clean"))
+        elif code != 0:
+            continue  # deleted in the range, inside an audited lane: the auditors saw the deletion
+        elif not any(l["audited"].get(rel) == content_hash(rel, raw) for l in owners):
+            refused.append((rel, "changed after the audit of its lane"))
+    if not files:
+        print(f"lanes {name}: no product file in {rng}; no stamp is needed")
+        return 0
+    if refused:
+        print(f"lanes {name}: no review stamp for {rng}; the pre-ship review covers this commit. Files:")
+        for rel, why in refused:
+            print(f"  {rel}: {why}")
+        return 1
+    cmd = os.environ.get("LANES_STAMP_CMD") or str(ROOT / "scripts" / "review-stamp")
+    reviewers = ",".join(layer_cfg(state)["stamp_reviewers"])
+    proc = subprocess.run([cmd, "--range", rng, "--reviewers", reviewers], cwd=str(ROOT),
+                          capture_output=True, text=True, timeout=120)
+    sys.stdout.write(proc.stdout)
+    sys.stderr.write(proc.stderr)
+    if proc.returncode != 0:
+        return 1
+    print(f"lanes {name}: the lane audits cover {len(files)} product file(s) of {rng}")
+    return 0
+
+
+def cmd_contracts_ok(name: str, args: list) -> int:
+    if args:
+        raise UsageError("contracts-ok takes no arguments")
+    state = load(name)
+    open_lanes = [i for i in state["lane_order"] if state["lanes"][i]["contract"] and state["lanes"][i]["stage"] != "clean"]
+    if open_lanes:
+        print(f"lanes: contract lanes not done: {' '.join(lane_key(state, i) for i in open_lanes)}", file=sys.stderr)
+        return 1
+    state["contracts_ok"] = True
+    save(state)
+    print(f"lanes {name}: contracts ok; other lanes released")
+    return 0
+
+
+def cmd_status(name: str, args: list) -> int:
+    state = load(name)
+    if args == ["--json"]:
+        print(json.dumps(state, indent=2))
+        return 0
+    if args:
+        raise UsageError("status [--json]")
+    for lane_id in state["lane_order"]:
+        lane = state["lanes"][lane_id]
+        waits = waits_on(state, lane_id) if lane["stage"] in ("pending", "red_done") else []
+        tail = f"  waits: {', '.join(f'{o} {need}' for o, need in waits)}" if waits else ""
+        print(f"{lane_key(state, lane_id)}  {lane['stage']}  {' '.join(lane['cards'])}  "
+              f"{','.join(lane['packages']) or '-'}{tail}")
+        for note in lane["notes"]:
+            print(f"    {note}")
+    print(f"lanes {name}: {counts(state)}; contracts_ok={'yes' if state['contracts_ok'] else 'no'}")
+    return 0
+
+
+COMMANDS = {"start": cmd_start, "step": cmd_step, "report": cmd_report, "retry": cmd_retry,
+            "reaudit": cmd_reaudit, "contracts-ok": cmd_contracts_ok, "probe-failed": cmd_probe_failed,
+            "stamp": cmd_stamp, "status": cmd_status}
+
+
+def main(argv: list) -> int:
+    if not argv or argv[0] not in COMMANDS:
+        print(USAGE, file=sys.stderr)
+        return 2
+    command, rest = argv[0], argv[1:]
+    name = "slice"
+    if len(rest) >= 2 and rest[0] == "--name":
+        name, rest = rest[1], rest[2:]
+    elif command == "start":
+        idx = 0
+        while idx < len(rest):
+            if rest[idx] == "--name" and idx + 1 < len(rest):
+                name = rest[idx + 1]
+                rest = rest[:idx] + rest[idx + 2:]
+                break
+            elif rest[idx] in ("--layer", "--epic", "--slice") and idx + 1 < len(rest):
+                idx += 2
+            elif rest[idx] in ("--force", "--no-audit"):
+                idx += 1
+            else:
+                break
+    try:
+        if not NAME.match(name):
+            raise UsageError(f"bad name {name!r}; use letters, digits, `-` and `_`")
+        if command in ("step", "status"):  # step takes the lock for each pass of its loop
+            return COMMANDS[command](name, rest)
+        with locked(name):
+            return COMMANDS[command](name, rest)
+    except UsageError as exc:
+        print(f"lanes: {exc}\n{USAGE}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -1,0 +1,903 @@
+#!/usr/bin/env python3
+"""Run the CI gate locally and report a verdict, not a firehose.
+
+Agents without a gate rebuild it from memory and page through raw build output to learn whether
+it passed. This runs the steps CI runs, and prints a verdict plus only the failing lines.
+
+The steps come from .harness/gate.json, which the product owns. Each scope there copies the
+`run:` steps of one CI workflow; scripts/ci/gate-sync-check fails when they drift apart.
+
+    scripts/gate                    # infer the scopes from this branch's changes
+    scripts/gate SCOPE [--full]     # one scope; --full adds the scopes marked "full_of": SCOPE
+    scripts/gate all [--full]       # every scope that is not a --full scope
+    scripts/gate SCOPE --raw        # full output, no summarising
+    scripts/gate SCOPE --race       # keep CI's -race flag
+    scripts/gate [SCOPE] --changed  # only the Go packages this branch's changes reach
+    scripts/gate --changed --integ  # also the affected services' tests/ and store packages
+    scripts/gate --changed --integ --go-only  # drop the inferred non-Go scopes (webapp)
+
+Locally the gate drops -race from full-module steps unless you pass --race. A narrowed --changed
+Go step keeps -race when it covers at most GATE_RACE_MAX_PKGS packages (default 40) and its env
+does not set CGO_ENABLED=0; otherwise it drops -race and prints a one-line note. The race
+detector costs 2-10x CPU, and parallel runs pushed a 10-CPU machine past load 70. CI still runs
+with -race.
+
+Ship stamps. On exit 0, a qualifying run writes content-fingerprinted pass stamps via
+scripts/lib/ship_stamp.py, and scripts/ship refuses a product PR without them. The diff base is
+--base REF, or origin/main (main if origin/main is missing); scripts/ship uses origin/<PR base>.
+Each stamp includes the merge-base commit, so it stops matching after a merge of the base into
+the branch or a rebase onto it.
+- frontend: every scope whose paths match a changed webapp/ file passed, and at least one of
+  their steps ran.
+- go: needs --integ or --full. Every scope a changed Go-scope file or affected module needs
+  passed, the affected services' store and integration tests ran (--integ, or a --full stack
+  scope), and at least one Go step ran and passed.
+- go with nothing affected: if no Go step ran because affected.py found no affected module,
+  the go stamp is written only with --integ, and only when no changed file is a .go file,
+  go.mod, go.sum, go.work, go.work.sum or under a migrations/ dir. Its meta says
+  `"affected": "none"`. A branch that changes only services/core/config.yaml ships this way.
+- Any error in the stamp code is a warning: no stamp, and the exit status stays the checks'.
+
+Scopes without a stack run in parallel, and so do the steps inside one, up to 4 at a time. A scope
+whose steps depend on their order sets "serial": true. The verdict lists steps in config order.
+
+--changed narrows each Go step to this branch's blast radius, from scripts/lib/affected.py. The
+diff is against `git merge-base HEAD origin/main` (or --base REF), plus untracked files. A Go
+step runs `go` from a Go module's dir.
+- A Go step in a module that no change reaches is skipped as "not affected".
+- A step in a module made full (its go.mod, go.work or a migration changed) runs unchanged.
+- In any other affected module, a `./...` argument becomes the affected packages. A step left
+  with no package is skipped.
+- Every other step (repo-wide lints, even when run from a module dir) and stack scopes run
+  unchanged.
+If every step is skipped as not affected, the gate exits 0: no Go package is affected.
+
+--go-only keeps only the Go scopes of the chosen or inferred set. backend-supervisor passes it, so
+its gate ignores webapp/ files that a frontend supervisor is still writing in the same worktree.
+
+--integ implies --changed. After the scopes it runs, per service, from the service module:
+- the store packages that affected.py picks (`integ:<svc>:store`), as `go test -p 1 -parallel 8
+  -timeout 5m` without -short. Store tests need the database and skip under -short, so the unit
+  steps never run them. A service owns a store under internal/infra/store/ or internal/store/.
+  Narrowed store packages keep -race on the narrowed-step rule above; whole store dirs drop it.
+- the tests/ packages that affected.py picks (`integ:<svc>`), as `go test -tags=integration -p 1
+  -parallel 8 -timeout 5m`.
+Both use the service's env.test overlaid with `scripts/test-stack-env --export`. With --full they
+cover every store and tests/ package of each affected service that no stack scope covers. Stubs from
+tests/testenv/cmd/buildstubs build once into ~/.cache/harness/stubs/ (HARNESS_CACHE_DIR replaces
+~/.cache/harness) and are reused while the stub sources stay the same. The test stack must be up:
+`cd services/core && make test-up`.
+
+A scope with a "stack" runs on a docker test stack: the gate tears this checkout's stack down,
+brings it up as CI does, runs the steps, and tears it down on success. On failure it leaves the
+stack up for inspection. Only one stack scope runs at a time on this machine, across every repo
+that takes ~/.cache/test-stack/full-gate.lock; four at once timed out every integration test.
+
+A step may run for 30 minutes. A top-level "timeout_minutes" in gate.json changes that limit for
+every step, the --integ steps included, and a step's own "timeout_minutes" beats it. The limit does
+not change the -timeout that go test gets.
+
+Exit status: 0 all passed, 1 something failed, 2 nothing ran or the config is missing.
+"""
+
+from __future__ import annotations
+
+import argparse
+import fcntl
+import json
+import os
+import re
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "scripts", "lib"))
+import gitutil  # noqa: E402
+import services  # noqa: E402
+import ship_stamp  # noqa: E402
+import stackenv  # noqa: E402
+import stubs  # noqa: E402
+
+CONFIG = os.path.join(".harness", "gate.json")
+FULL_GATE_LOCK = os.path.expanduser("~/.cache/test-stack/full-gate.lock")
+PLAYWRIGHT_LOCK = os.environ.get("GATE_PLAYWRIGHT_LOCK") or os.path.expanduser("~/.cache/test-stack/playwright.lock")
+GATE_E2E_TIMEOUT_ENV = os.environ.get("GATE_E2E_TIMEOUT")
+GATE_E2E_TIMEOUT = int(GATE_E2E_TIMEOUT_ENV) if GATE_E2E_TIMEOUT_ENV else 300
+GATE_E2E_MAX_TIMEOUT = 900
+RACE = False
+RACE_MAX_PKGS_DEFAULT = 40
+STEP_WORKERS = 4
+STEP_TIMEOUT_MINUTES = 30
+NOT_AFFECTED = "skipped — not affected by this branch's changes"
+NO_CHANGED_SPECS = "no changed spec files"
+STACK_UP = "cd services/core && make test-up"
+
+# Lines worth surfacing when a step fails. Everything else is noise the agent would page through.
+SIGNAL = re.compile(
+    r"^(?:\s*FAIL|\s*--- FAIL|\s*Error:|.*\berror\b.*:|.*\.(?:go|ts|tsx|js|py|scss|swift):\d+|"
+    r".*✖|.*✗|\s*×|npm ERR!|.*panic:)",
+    re.IGNORECASE,
+)
+# Highest-value lines first, so the cap never drops a test failure.
+PRIORITY = re.compile(r"^\s*(?:--- FAIL|FAIL|panic:|Error Trace:|Error:)|_test\.go:\d+", re.IGNORECASE)
+
+
+def load_config(root: str) -> dict:
+    path = os.path.join(root, CONFIG)
+    try:
+        with open(path, encoding="utf-8") as f:
+            config = json.load(f)
+    except OSError:
+        print(f"gate: {CONFIG} not found; the product defines its gate steps there", file=sys.stderr)
+        sys.exit(2)
+    except ValueError as exc:
+        print(f"gate: {CONFIG} is not valid JSON: {exc}", file=sys.stderr)
+        sys.exit(2)
+    if not config.get("scopes"):
+        print(f"gate: {CONFIG} defines no scopes", file=sys.stderr)
+        sys.exit(2)
+    limits = [("the top level", config)] + [(f"step {name}:{step.get('name')}", step)
+                                            for name, s in config["scopes"].items() for step in s.get("steps", [])]
+    for where, holder in limits:
+        value = holder.get("timeout_minutes", STEP_TIMEOUT_MINUTES)
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
+            print(f"gate: {CONFIG}: timeout_minutes of {where} is {value!r}; use a number above 0", file=sys.stderr)
+            sys.exit(2)
+    return config
+
+
+def base_scopes(config: dict) -> list[str]:
+    return [name for name, s in config["scopes"].items() if not s.get("full_of")]
+
+
+def scope_from_tree(config: dict, changed: list[str] | None) -> list[str]:
+    """The base scopes whose "paths" prefixes match a changed file; every base scope if none do."""
+    base = base_scopes(config)
+    if changed is None:
+        return base
+    picked = []
+    for name in base:
+        prefixes = tuple(config["scopes"][name].get("paths", []))
+        if prefixes and any(f.startswith(prefixes) for f in changed):
+            picked.append(name)
+    return picked or base
+
+
+def expand(config: dict, scopes: list[str], full: bool) -> list[str]:
+    if not full:
+        return scopes
+    out = []
+    for name in scopes:
+        out.append(name)
+        out += [n for n, s in config["scopes"].items() if s.get("full_of") == name and n not in scopes]
+    return out
+
+
+# CI installs dependencies first. Locally they may be missing, in a fresh worktree above all, and
+# the gate's first output is then a wall of "cannot find module" errors that reads as broken code.
+def precondition_failure(config: dict, cwd: str) -> str | None:
+    pre = config.get("preconditions", {}).get(cwd)
+    if pre and not os.path.exists(os.path.join(ROOT, cwd, pre["marker"])):
+        return f"skipped — {pre['why']}; run `cd {cwd} && {pre['fix']}`"
+    return None
+
+
+def docker_missing() -> str | None:
+    if not shutil.which("docker"):
+        return "skipped — docker not installed"
+    try:
+        ok = subprocess.run(["docker", "info"], capture_output=True, timeout=30).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        ok = False
+    return None if ok else "skipped — docker daemon not running"
+
+
+def stack_env(stack: dict) -> dict[str, str]:
+    """Per-checkout stack settings from the stack's env_script; empty (compose defaults) on failure."""
+    script = stack.get("env_script")
+    if not script:
+        return {}
+    return stackenv.script_env([os.path.join(ROOT, script)], timeout=30)[0]
+
+
+def take_lock(lock_path: str, label: str):
+    """Block until this process holds the machine-wide lock; the OS frees it when the process exits."""
+    parent = os.path.dirname(lock_path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    f = open(lock_path, "a+")
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        f.seek(0)
+        holder = f.read().strip() or "another gate"
+        print(f"gate: waiting for the {label} lock, held by {holder} ...", file=sys.stderr)
+        fcntl.flock(f, fcntl.LOCK_EX)
+    f.seek(0)
+    f.truncate()
+    f.write(f"{ROOT} (pid {os.getpid()}, since {time.strftime('%H:%M:%S')})\n")
+    f.flush()
+    return f
+
+
+def take_full_gate_lock():
+    return take_lock(FULL_GATE_LOCK, "full-gate")
+
+
+def reap_stale_stacks(own_project: str | None) -> None:
+    cmd = [os.path.join(ROOT, "scripts", "env", "test-stack-reap")]
+    if own_project:
+        cmd += ["--keep", own_project]
+    try:
+        subprocess.run(cmd, timeout=600)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def run_stack_scope(config: dict, scope: str, raw: bool) -> list:
+    spec = config["scopes"][scope]
+    stack = config["stacks"][spec["stack"]]
+    labels = [f"{scope}:{step['name']}" for step in spec["steps"]]
+    where = os.path.join(ROOT, stack["dir"])
+    skip = (None if os.path.isdir(where) else f"skipped — {stack['dir']}/ not present") \
+        or precondition_failure(config, stack["dir"]) or docker_missing()
+    if skip:
+        return [(l, None, skip) for l in labels]
+    lock = take_full_gate_lock()
+    try:
+        return run_stack_scope_locked(config, scope, stack, where, raw)
+    finally:
+        lock.close()
+
+
+def run_stack_scope_locked(config: dict, scope: str, stack: dict, where: str, raw: bool) -> list:
+    settings = stack_env(stack)
+    project_var = stack.get("project_var")
+    reap_stale_stacks(settings.get(project_var) if project_var else None)
+    env_file = os.path.join(where, stack["env_file"]) if stack.get("env_file") else None
+    file_env = stackenv.load_env_file(env_file) if env_file and os.path.exists(env_file) else {}
+    # The stack settings must beat the env file, which pins the main checkout's fixed ports.
+    env = {**os.environ, **file_env, **settings}
+    stack_only = {**os.environ, **settings}
+    shown = "".join(f" {k}={settings.get(k, 'default')}" for k in stack.get("show_vars", []))
+    print(f"gate: bringing up the test stack{shown} ...", file=sys.stderr)
+    compose = stack["compose"]
+    hint = f"`cd {stack['dir']} && {stack['down_hint']}`" if stack.get("down_hint") else "the stack's down command"
+    # A failed earlier run leaves the stack up and dirty; start from empty volumes.
+    try:
+        subprocess.run(compose + stack["down"], cwd=where, env=stack_only, capture_output=True, timeout=300)
+    except subprocess.TimeoutExpired:
+        pass
+    for args in stack["up"]:
+        cmd = compose + args
+        try:
+            p = subprocess.run(cmd, cwd=where, env=stack_only, capture_output=True, encoding="utf-8",
+                               errors="replace", timeout=600)
+        except subprocess.TimeoutExpired:
+            return [(f"{scope}:stack-up", False, f"    `{' '.join(cmd)}` timed out after 10m")]
+        if p.returncode != 0:
+            tail = "\n".join("    " + l.rstrip() for l in (p.stdout + p.stderr).splitlines()[-25:])
+            return [(f"{scope}:stack-up", False,
+                     f"    `{' '.join(cmd)}` failed\n{tail}\n    inspect, then {hint} (only this checkout's stack)")]
+    results = []
+    for step in config["scopes"][scope]["steps"]:
+        label = f"{scope}:{step['name']}"
+        print(f"gate: running {label} ...", file=sys.stderr)
+        results.append(run_step(config, label, step, raw, env))
+    if all(ok for _l, ok, _d in results):
+        down = compose + stack["down"]
+        try:
+            subprocess.run(down, cwd=where, env=stack_only, capture_output=True, timeout=300)
+        except subprocess.TimeoutExpired:
+            print(f"gate: the checks passed, but `{' '.join(down)}` timed out after 5m; "
+                  f"run {hint} to remove the stack.", file=sys.stderr)
+    else:
+        print(f"gate: test stack left running for inspection; run {hint} when done.", file=sys.stderr)
+    return results
+
+
+def _summarize_failure(combined: str) -> str:
+    blob = combined.splitlines()
+    hits = [l for l in blob if not l.lstrip().startswith("{") and SIGNAL.search(l)]
+    hits = [l for l in hits if PRIORITY.search(l)] + [l for l in hits if not PRIORITY.search(l)]
+    # A failure with no recognisable signal line is worse than a noisy one: fall back to the tail.
+    detail = hits[:40] if hits else blob[-25:]
+    return "\n".join("    " + l.rstrip() for l in detail)
+
+
+def run_step(config: dict, label: str, step: dict, raw: bool, env=None):
+    cmd, cwd = step["run"], step.get("dir", ".")
+    if not (RACE or step.get("_race")):
+        cmd = [a for a in cmd if a != "-race"]
+    where = os.path.join(ROOT, cwd)
+    if not os.path.isdir(where):
+        return label, None, f"skipped — {cwd}/ not present"
+    pre = precondition_failure(config, cwd)
+    if pre:
+        return label, None, pre
+    minutes = step.get("timeout_minutes", config.get("timeout_minutes", STEP_TIMEOUT_MINUTES))
+    try:
+        p = subprocess.run(cmd, cwd=where, env=env, capture_output=True, encoding="utf-8", errors="replace",
+                           timeout=minutes * 60)
+    except FileNotFoundError:
+        return label, None, f"skipped — {cmd[0]} not installed"
+    except subprocess.TimeoutExpired:
+        return label, False, f"    timed out after {minutes:g}m; timeout_minutes in {CONFIG} sets the limit"
+    if raw:
+        return label, p.returncode == 0, (p.stdout + p.stderr).rstrip()
+    if p.returncode == 0:
+        return label, True, ""
+    return label, False, _summarize_failure(p.stdout + p.stderr)
+
+
+def _e2e_timeout(spec_count: int) -> int:
+    if GATE_E2E_TIMEOUT_ENV:
+        return GATE_E2E_TIMEOUT
+    return min(GATE_E2E_MAX_TIMEOUT, max(GATE_E2E_TIMEOUT, 120 + 60 * spec_count))
+
+
+def _run_in_group(cmd: list[str], cwd: str, timeout: int, env: dict | None = None) -> tuple[int, str]:
+    """Run cmd in its own process group so timeout kills child servers and browsers too."""
+    proc = subprocess.Popen(
+        cmd,
+        cwd=cwd,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        encoding="utf-8",
+        errors="replace",
+        start_new_session=True,
+    )
+    try:
+        out, _ = proc.communicate(timeout=timeout)
+        return proc.returncode, out or ""
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        try:
+            proc.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            proc.communicate()
+        raise
+
+
+def run_e2e_changed(base: str | None, raw: bool) -> tuple[str, bool | None, str]:
+    """Run changed/added webapp/e2e/**/*.spec.ts files under PLAYWRIGHT_LOCK."""
+    label = "frontend:e2e-changed"
+    changed = gitutil.changed_files(ROOT, base=base, include_deleted=False)
+    if changed is None:
+        return label, False, "    git could not list changed files"
+    specs = [
+        f for f in changed
+        if f.startswith("webapp/e2e/") and f.endswith(".spec.ts") and os.path.isfile(os.path.join(ROOT, f))
+    ]
+    if not specs:
+        return label, None, NO_CHANGED_SPECS
+
+    web = os.path.join(ROOT, "webapp")
+    rel_specs = [f[len("webapp/"):] for f in specs]
+    timeout = _e2e_timeout(len(rel_specs))
+    lock = take_lock(PLAYWRIGHT_LOCK, "playwright")
+    try:
+        pkg_path = os.path.join(web, "package.json")
+        scripts: dict = {}
+        if os.path.isfile(pkg_path):
+            try:
+                with open(pkg_path, encoding="utf-8") as fh:
+                    scripts = json.load(fh).get("scripts") or {}
+            except (OSError, ValueError):
+                scripts = {}
+        if "e2e:gen-catalog" in scripts:
+            print(f"gate: running {label} (npm run e2e:gen-catalog) ...", file=sys.stderr)
+            try:
+                gen_rc, gen_out = _run_in_group(["npm", "run", "e2e:gen-catalog"], cwd=web, timeout=timeout)
+            except FileNotFoundError:
+                return label, False, "    npm not installed"
+            except subprocess.TimeoutExpired:
+                return label, False, f"    npm run e2e:gen-catalog timed out after {timeout}s"
+            if gen_rc != 0:
+                return label, False, gen_out.rstrip() if raw else _summarize_failure(gen_out)
+
+        pw = os.path.join(web, "node_modules", ".bin", "playwright")
+        print(f"gate: running {label} ({' '.join(rel_specs)}) ...", file=sys.stderr)
+        try:
+            rc, combined = _run_in_group(
+                [pw, "test", *rel_specs, "--reporter=line", "--forbid-only", "--retries=0"],
+                cwd=web,
+                timeout=timeout,
+            )
+        except FileNotFoundError:
+            return label, False, f"    {pw} not found; run `cd webapp && npm install`"
+        except subprocess.TimeoutExpired:
+            return label, False, f"    timed out after {timeout}s"
+
+        if rc == 0:
+            return label, True, combined.rstrip() if raw else ""
+        detail = combined.rstrip() if raw else _summarize_failure(combined)
+        if ("Executable doesn't exist" in combined
+                or "Please run the following command to download new browsers" in combined):
+            hint = "    Run: cd webapp && npx playwright install chromium"
+            detail = f"{detail}\n{hint}" if detail else hint
+        return label, False, detail
+    finally:
+        lock.close()
+
+
+def race_max_pkgs() -> int:
+    try:
+        return max(0, int(os.environ.get("GATE_RACE_MAX_PKGS", RACE_MAX_PKGS_DEFAULT)))
+    except ValueError:
+        return RACE_MAX_PKGS_DEFAULT
+
+
+def race_drop_reason(step: dict, env) -> str | None:
+    """Why a narrowed step runs without -race, or None to keep it."""
+    effective = env if env is not None else os.environ
+    if effective.get("CGO_ENABLED") == "0":
+        return "CGO_ENABLED=0, and the race detector needs cgo"
+    limit = race_max_pkgs()
+    if step.get("_pkgs", 0) > limit:
+        return f"{step['_pkgs']} packages, over GATE_RACE_MAX_PKGS={limit}"
+    return None
+
+
+def go_module(cwd: str) -> str | None:
+    """The repo-relative module dir when the step's dir holds a go.mod, else None."""
+    rel = os.path.normpath(cwd).replace(os.sep, "/")
+    return rel if os.path.isfile(os.path.join(ROOT, rel, "go.mod")) else None
+
+
+def narrow(step: dict, aff) -> tuple[dict | None, str | None, bool]:
+    """(step to run, skip reason, narrowed) under --changed. aff is an affected.Result."""
+    module = go_module(step.get("dir", "."))
+    # A lint script run from a module dir (money-boundary from services/core) is repo-wide.
+    if step["run"][:1] != ["go"] or module is None or module not in aff.modules:
+        return step, None, False
+    if module not in aff.affected_modules:
+        return None, NOT_AFFECTED, False
+    if module in aff.full_modules or "./..." not in step["run"]:
+        return step, None, False
+    pkgs = aff.unit_pkgs.get(module, [])
+    if not pkgs:
+        return None, NOT_AFFECTED, False
+    run = []
+    for a in step["run"]:
+        run += pkgs if a == "./..." else [a]
+    return {**step, "run": run, "_narrowed": True, "_pkgs": len(pkgs)}, None, True
+
+
+def db_reachable(env: dict) -> bool:
+    try:
+        with socket.create_connection((env.get("DB_HOST", "localhost"), int(env.get("DB_PORT", "0"))), timeout=3):
+            return True
+    except (OSError, ValueError):
+        return False
+
+
+def run_integ(config: dict, aff, full: bool, raw: bool, covered: frozenset = frozenset(),
+              only_dirs: frozenset | None = None) -> list:
+    """Per service, one result for its store packages and one for its tests/ packages, each only
+    when it has packages to run. A service whose dir is in `covered` is skipped: a stack scope in
+    this run already ran its store and integration tests. When `only_dirs` is set (an explicit
+    non-`all` scope was passed on the command line), only services in `only_dirs` run.
+
+    Store tests skip under -short, and the unit steps run with -short. So the store packages run
+    here without it, against the same database as the integration tests."""
+    try:
+        svcs = services.services(ROOT)
+    except services.LayoutError as err:
+        return [("integ", False, "\n".join("    " + p for p in err.problems))]
+    results = []
+    settings = None
+    for svc in svcs:
+        if svc.root in covered:
+            continue
+        if only_dirs is not None and svc.root not in only_dirs:
+            continue
+        label = f"integ:{svc.name}"
+        affected_svc = svc.name in aff.affected_services
+        if full:
+            whole = affected_svc and os.path.isdir(os.path.join(ROOT, svc.tests))
+            pkgs = ["./tests/..."] if whole else []
+            store_pkgs = [f"./{d}/..." for d in services.store_dirs(ROOT, svc.name)] if affected_svc else []
+        else:
+            pkgs = aff.integ_pkgs.get(svc.name, [])
+            store_pkgs = (getattr(aff, "store_pkgs", None) or {}).get(svc.name, [])
+        if not pkgs and not store_pkgs:
+            continue
+        if settings is None:
+            settings = stackenv.script_env([os.path.join(ROOT, "scripts", "test-stack-env"), "--export"])[0]
+        try:
+            file_env = stackenv.load_env_file(os.path.join(ROOT, svc.env_file))
+        except OSError:
+            file_env = {}
+        env = {**os.environ, **file_env, **settings}
+        if not db_reachable(env):
+            results.append((label, False, f"    test database not reachable at {env.get('DB_HOST', 'localhost')}:"
+                                          f"{env.get('DB_PORT')}\n    start the stack with `{STACK_UP}`, then run this again"))
+            continue
+        if store_pkgs:
+            store_label = f"{label}:store"
+            # Like CI's store step: no -short and no integration tag. Narrowed packages keep -race on
+            # the same rule as narrowed unit steps; whole store dirs (./x/...) drop it unless --race.
+            step = {"name": store_label, "dir": svc.root,
+                    "run": ["go", "test", "-race", "-p", "1", "-parallel", "8", "-timeout", "5m", *store_pkgs]}
+            if not RACE and not any(p.endswith("/...") for p in store_pkgs):
+                why = race_drop_reason({**step, "_pkgs": len(store_pkgs)}, env)
+                if why:
+                    print(f"gate: {store_label}: no -race ({why})", file=sys.stderr)
+                else:
+                    step["_race"] = True
+            print(f"gate: running {store_label} ({' '.join(store_pkgs)}) ...", file=sys.stderr)
+            results.append(run_step(config, store_label, step, raw, env))
+        if not pkgs:
+            continue
+        if svc.has_stubs(ROOT):
+            stub_dir, err = stubs.build(ROOT, svc.root, env)
+            if err:
+                results.append((label, False, "\n".join("    " + l for l in err)))
+                continue
+            env["TESTENV_STUB_DIR"] = stub_dir
+        # A whole tests/ tree runs every domain one package at a time (-p 1); 5m fits a few domains.
+        limit = "20m" if "./tests/..." in pkgs else "5m"
+        step = {"name": svc.name, "dir": svc.root,
+                "run": ["go", "test", "-tags=integration", "-p", "1", "-parallel", "8", "-timeout", limit, *pkgs]}
+        print(f"gate: running {label} ({' '.join(pkgs)}) ...", file=sys.stderr)
+        results.append(run_step(config, label, step, raw, env))
+    return results
+
+
+def _changed_files_for_stamp(root: str, base: str | None) -> list[str] | None:
+    """Changed files relative to the same merge-base ship_stamp uses; None on git error."""
+    try:
+        return ship_stamp.changed_paths(root, base)
+    except ship_stamp.StampError:
+        return None
+
+
+def _touches_go_code(path: str) -> bool:
+    """True for a change that affected.py would always count: Go source, module files, migrations."""
+    name = path.rsplit("/", 1)[-1]
+    return (path.endswith(".go") or name in ("go.mod", "go.sum", "go.work", "go.work.sum")
+            or "/migrations/" in "/" + path)
+
+
+def _go_step_labels(config: dict, scopes: list[str]) -> set[str]:
+    """Labels of steps that run Go: a `go` command, or a stack scope's step in a Go module."""
+    labels = set()
+    for s in scopes:
+        spec = config["scopes"][s]
+        for step in spec["steps"]:
+            if step.get("run", [])[:1] == ["go"] or (spec.get("stack") and go_module(step.get("dir", "."))):
+                labels.add(f"{s}:{step['name']}")
+    return labels
+
+
+def _matching_base_scopes(config: dict, files: list[str]) -> list[str]:
+    picked = []
+    for name in base_scopes(config):
+        prefixes = tuple(config["scopes"][name].get("paths", []))
+        if prefixes and any(f.startswith(prefixes) for f in files):
+            picked.append(name)
+    return picked
+
+
+def _scope_is_go(spec: dict) -> bool:
+    prefixes = spec.get("paths", [])
+    if any(ship_stamp.in_scope(p, "go") for p in prefixes):
+        return True
+    for step in spec.get("steps", []):
+        if step.get("run", [])[:1] == ["go"] or go_module(step.get("dir", ".")) is not None:
+            return True
+    return False
+
+
+def _scope_is_frontend(name: str, spec: dict) -> bool:
+    if name == "frontend":
+        return True
+    if _scope_is_go(spec):
+        return False
+    prefixes = spec.get("paths", [])
+    if any(ship_stamp.in_scope(p, "frontend") for p in prefixes):
+        return True
+    return any(
+        os.path.normpath(step.get("dir", ".")).replace(os.sep, "/").split("/")[0] == "webapp"
+        for step in spec.get("steps", [])
+    )
+
+
+def _affected_go_service_dirs(go_changed: list[str], aff) -> set[str] | None:
+    if aff is not None:
+        return {
+            f"services/{svc}"
+            for svc in aff.affected_services
+            if os.path.isdir(os.path.join(ROOT, "services", svc, "tests"))
+        }
+    try:
+        svcs = services.services(ROOT)
+    except services.LayoutError:
+        return None
+    with_tests = [svc for svc in svcs if os.path.isdir(os.path.join(ROOT, svc.tests))]
+    if not with_tests:
+        return set()
+    all_roots = tuple(f"{svc.root}/" for svc in svcs)
+    if any(not f.startswith(all_roots) for f in go_changed):
+        return {svc.root for svc in with_tests}
+    return {svc.root for svc in with_tests if any(f.startswith(f"{svc.root}/") for f in go_changed)}
+
+
+def record_stamps(config: dict, scopes: list[str], aff, args, results: list,
+                  covered_stack_dirs: frozenset[str]) -> None:
+    """Write content-fingerprinted go/frontend pass stamps when qualifying scopes passed."""
+    try:
+        fps = ship_stamp.fingerprints_working_tree(ROOT, args.base)
+    except (ship_stamp.StampError, OSError) as exc:
+        print(f"gate: warning: could not compute ship stamp fingerprints (base {args.base or 'origin/main'}): "
+              f"{exc}", file=sys.stderr)
+        return
+    if not fps.get("frontend") and not fps.get("go"):
+        return
+    changed = _changed_files_for_stamp(ROOT, args.base)
+    if changed is None:
+        print("gate: warning: could not list changed files for ship stamps", file=sys.stderr)
+        return
+
+    passed_scopes = {
+        s for s in scopes
+        if (items := [r for r in results if r[0].startswith(f"{s}:")])
+        and all(ok is True or (ok is None and detail in (NOT_AFFECTED, NO_CHANGED_SPECS))
+                for _l, ok, detail in items)
+    }
+
+    if fps.get("frontend"):
+        if getattr(args, "no_e2e", False):
+            print("gate: no frontend ship stamp: --no-e2e skipped changed Playwright specs", file=sys.stderr)
+        else:
+            fe_changed = [f for f in changed if ship_stamp.in_scope(f, "frontend")]
+            req_fe = _matching_base_scopes(config, fe_changed)
+            fe_scopes = set(req_fe) | ({"frontend"} if "frontend" in scopes else set())
+            fe_ran = any(ok is True and l.split(":", 1)[0] in fe_scopes for l, ok, _d in results)
+            fe_ok = fe_ran and (
+                ("frontend" in passed_scopes and all(s in passed_scopes for s in req_fe))
+                or (bool(req_fe) and all(s in passed_scopes for s in req_fe))
+            )
+            if fe_ok:
+                try:
+                    ship_stamp.write_stamp(ROOT, "frontend", fps["frontend"], {"scopes": list(scopes)})
+                    print(f"gate: wrote the frontend ship stamp {fps['frontend'][:12]}", file=sys.stderr)
+                except (ship_stamp.StampError, OSError) as exc:
+                    print(f"gate: warning: could not write frontend ship stamp: {exc}", file=sys.stderr)
+
+    if fps.get("go"):
+        go_changed = [f for f in changed if ship_stamp.in_scope(f, "go")]
+        base = base_scopes(config)
+        req_go: set[str] = set(_matching_base_scopes(config, go_changed))
+        all_base_prefixes = tuple(
+            p for name in base for p in config["scopes"][name].get("paths", [])
+        )
+        if not req_go or any(not f.startswith(all_base_prefixes) for f in go_changed):
+            req_go.update([n for n in base if _scope_is_go(config["scopes"][n])] or base)
+        if aff is not None and aff.affected_modules:
+            aff_mods = set(aff.affected_modules)
+            for name in base:
+                for step in config["scopes"][name].get("steps", []):
+                    if step.get("run", [])[:1] == ["go"] and go_module(step.get("dir", ".")) in aff_mods:
+                        req_go.add(name)
+                        break
+        go_labels = _go_step_labels(config, scopes)
+        go_ran = any(ok is True and (l in go_labels or l.startswith("integ:")) for l, ok, _d in results)
+        nothing_affected = (
+            not go_ran and bool(args.integ) and aff is not None and not aff.affected_modules
+            and not any(_touches_go_code(f) for f in go_changed)
+        )
+        scopes_ok = bool(req_go) and req_go.issubset(passed_scopes)
+        why_not = None
+        if not (args.integ or args.full):
+            why_not = "it needs --integ or --full"
+        elif not (go_ran or nothing_affected):
+            why_not = "no Go step ran"
+        elif not scopes_ok:
+            missing = ", ".join(sorted(req_go - passed_scopes))
+            why_not = f"not every scope this change needs ran and passed: {missing}"
+        if why_not:
+            print(f"gate: no go ship stamp: {why_not}", file=sys.stderr)
+        else:
+            affected_svc_dirs = _affected_go_service_dirs(go_changed, aff)
+            skipped_stack_dirs = {
+                step.get("dir", ".").rstrip("/")
+                for s in scopes if config["scopes"][s].get("stack")
+                for step in config["scopes"][s]["steps"]
+                if step.get("dir", ".").rstrip("/") not in covered_stack_dirs
+            }
+            integ_skipped = any(l.startswith("integ:") and ok is None for l, ok, _ in results)
+            if affected_svc_dirs is None:
+                integ_ok = bool(args.integ) and not integ_skipped and not skipped_stack_dirs
+            elif args.integ:
+                integ_ok = not integ_skipped and not (affected_svc_dirs & skipped_stack_dirs)
+            else:
+                integ_ok = affected_svc_dirs.issubset(covered_stack_dirs)
+            # Store tests skip under -short; only --integ's store step or a stack scope runs them.
+            passed_labels = {l for l, ok, _d in results if ok is True}
+            store_missing = sorted(
+                svc for svc in (getattr(aff, "store_pkgs", None) or {})
+                if f"services/{svc}" not in covered_stack_dirs and f"integ:{svc}:store" not in passed_labels
+            ) if args.integ and aff is not None else []
+            if not integ_ok:
+                print("gate: no go ship stamp: the affected services' integration tests did not all run",
+                      file=sys.stderr)
+            elif store_missing:
+                print(f"gate: no go ship stamp: the affected store tests did not run: {', '.join(store_missing)}",
+                      file=sys.stderr)
+            else:
+                meta = {"scopes": list(scopes), "integ": bool(args.integ), "full": bool(args.full)}
+                if nothing_affected:
+                    meta["affected"] = "none"
+                try:
+                    ship_stamp.write_stamp(ROOT, "go", fps["go"], meta)
+                    note = " (affected: none)" if nothing_affected else ""
+                    print(f"gate: wrote the go ship stamp {fps['go'][:12]}{note}", file=sys.stderr)
+                except (ship_stamp.StampError, OSError) as exc:
+                    print(f"gate: warning: could not write go ship stamp: {exc}", file=sys.stderr)
+
+
+def record_stamps_safely(*args) -> None:
+    """record_stamps, but any error is a warning: no stamp, and the checks' exit status stands."""
+    try:
+        record_stamps(*args)
+    except Exception as exc:  # noqa: BLE001
+        print(f"gate: warning: no ship stamp written: {type(exc).__name__}: {exc}", file=sys.stderr)
+
+
+def main() -> int:
+    config = load_config(ROOT)
+    names = list(config["scopes"])
+    ap = argparse.ArgumentParser(description="Scopes: " + ", ".join(names))
+    ap.add_argument("scope", nargs="?", choices=names + ["all"])
+    ap.add_argument("--full", action="store_true", help='also run the scopes marked "full_of" the chosen ones')
+    ap.add_argument("--raw", action="store_true", help="full output, no summarising")
+    ap.add_argument("--race", action="store_true", help="keep CI's -race flag (dropped locally by default)")
+    ap.add_argument("--changed", action="store_true", help="narrow Go steps to the packages this branch reaches")
+    ap.add_argument("--integ", action="store_true", help="also run the affected tests/ packages (implies --changed)")
+    ap.add_argument("--go-only", action="store_true", help="run only the Go scopes (skip webapp scopes)")
+    ap.add_argument("--no-e2e", action="store_true",
+                    help="skip changed Playwright specs in frontend scope (withholds frontend ship stamp)")
+    ap.add_argument("--base", help="diff against `git merge-base HEAD BASE` for --changed and the ship stamps "
+                                   "(default origin/main); use origin/<branch> for a PR that does not target main")
+    args = ap.parse_args()
+    global RACE
+    RACE = args.race
+    aff = None
+    if args.changed or args.integ:
+        import affected
+        aff = affected.analyse(ROOT, args.base)
+        for note in aff.notes:
+            print(f"gate: --changed: {note}", file=sys.stderr)
+        print(f"gate: --changed: affected modules -> {', '.join(aff.affected_modules) or 'none'}", file=sys.stderr)
+
+    if args.scope == "all":
+        scopes = base_scopes(config)
+    elif args.scope:
+        scopes = [args.scope]
+    else:
+        scopes = scope_from_tree(config, gitutil.changed_files(ROOT, last_commit_if_none=True))
+    scopes = expand(config, scopes, args.full)
+    if args.go_only:
+        scopes = [s for s in scopes if _scope_is_go(config["scopes"][s])]
+    if not args.scope:
+        print(f"gate: scope inferred from the working tree -> {', '.join(scopes)}", file=sys.stderr)
+
+    def run_scope(scope: str) -> list:
+        spec = config["scopes"][scope]
+        if spec.get("stack"):
+            return run_stack_scope(config, scope, args.raw)
+        # The env CI sets for this scope; the developer's own environment still wins.
+        env = {**spec["env"], **os.environ} if spec.get("env") else None
+
+        def one(step: dict):
+            label = f"{scope}:{step['name']}"
+            if aff is not None:
+                step, skip, narrowed = narrow(step, aff)
+                if skip:
+                    return label, None, skip
+                if narrowed and not RACE and "-race" in step["run"]:
+                    why = race_drop_reason(step, env)
+                    if why:
+                        print(f"gate: {label}: no -race ({why})", file=sys.stderr)
+                    else:
+                        step = {**step, "_race": True}
+            print(f"gate: running {label} ...", file=sys.stderr)
+            return run_step(config, label, step, args.raw, env)
+
+        if spec.get("serial") or len(spec["steps"]) < 2:
+            return [one(step) for step in spec["steps"]]
+        # Steps run at once but report in config order.
+        with ThreadPoolExecutor(max_workers=min(STEP_WORKERS, len(spec["steps"]))) as steps:
+            return list(steps.map(one, spec["steps"]))
+
+    # Non-stack scopes run in parallel; steps inside a scope stay in order. Stack scopes run
+    # afterwards, one at a time, so their integration tests do not compete for CPU.
+    plain = [s for s in scopes if not config["scopes"][s].get("stack")]
+    with ThreadPoolExecutor(max_workers=max(1, len(plain))) as pool:
+        done = dict(zip(plain, pool.map(run_scope, plain)))
+    e2e_result = (
+        run_e2e_changed(args.base, args.raw)
+        if not args.no_e2e and any(_scope_is_frontend(s, config["scopes"][s]) for s in scopes)
+        else None
+    )
+    done.update((s, run_scope(s)) for s in scopes if s not in done)
+    results = [r for s in scopes for r in done[s]]
+    if e2e_result is not None:
+        results.append(e2e_result)
+    covered_stack_dirs = frozenset(
+        step.get("dir", ".").rstrip("/")
+        for s in scopes if config["scopes"][s].get("stack")
+        and done[s] and all(ok is True for _l, ok, _d in done[s])
+        for step in config["scopes"][s]["steps"]
+    )
+    if args.integ:
+        # A stack scope (backend-db, edge-db with --full) already runs its service's integration
+        # suite. Every *-db scope shares one stack whose dir is services/core, so the service is
+        # the dir of the scope's steps, not the stack's.
+        covered = frozenset(step.get("dir", ".").rstrip("/") for s in scopes if config["scopes"][s].get("stack")
+                            for step in config["scopes"][s]["steps"])
+        only_dirs = None
+        if args.scope and args.scope != "all":
+            scoped = set()
+            for s in scopes:
+                spec = config["scopes"][s]
+                for step in spec.get("steps", []):
+                    d = step.get("dir", ".").rstrip("/")
+                    if d.startswith("services/"):
+                        scoped.add("/".join(d.split("/")[:2]))
+                for p in spec.get("paths", []):
+                    p = p.rstrip("/")
+                    if p.startswith("services/"):
+                        scoped.add("/".join(p.split("/")[:2]))
+            only_dirs = frozenset(scoped)
+            if not only_dirs:
+                print(f"--integ: scope {args.scope} names no service under services/, so no integration tests run")
+        results += run_integ(config, aff, args.full, args.raw, covered, only_dirs=only_dirs)
+
+    print()
+    for label, ok, detail in results:
+        mark = "PASS" if ok else ("SKIP" if ok is None else "FAIL")
+        print(f"  {mark}  {label}" + (f"  ({detail})" if ok is None else ""))
+        if (ok is False or args.raw) and detail:
+            print(detail)
+
+    print()
+    if any(ok is False for _l, ok, _d in results):
+        print("gate: FAILED — the lines above are the failures, not the whole log.")
+        print("      Re-run one step with --raw if you need full output.")
+        return 1
+    ran = sum(1 for _l, ok, _d in results if ok is True)
+    skipped = sum(1 for _l, ok, _d in results if ok is None)
+    if ran == 0 and aff is not None and all(d == NOT_AFFECTED for _l, ok, d in results if ok is None):
+        print("gate: no Go package is affected by this branch's changes; nothing to run.")
+        record_stamps_safely(config, scopes, aff, args, results, covered_stack_dirs)
+        return 0
+    if ran == 0:
+        # "Nothing failed" is not "everything passed". Green here is the false confidence this
+        # command exists to remove.
+        print(f"gate: NOTHING RAN — all {skipped} step(s) were skipped. This is not a pass.")
+        print("      Resolve the reasons above and re-run.")
+        return 2
+    note = f" ({skipped} skipped)" if skipped else ""
+    print(f"gate: {ran} check(s) passed{note}.")
+    record_stamps_safely(config, scopes, aff, args, results, covered_stack_dirs)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

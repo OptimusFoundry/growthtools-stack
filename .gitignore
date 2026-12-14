@@ -8,11 +8,22 @@ env.local
 coverage.out
 
 # =============================================================================
-# Go backend (base-server/)
+# Agent harness (runtime files)
 # =============================================================================
-base-server/server
-base-server/media-uploads/
-base-server/coverage.out
+**/.claude/settings.local.json
+.claude/worktrees/
+.claude/logs/
+.claude/state/
+__pycache__/
+docs/plans/.fragments/
+docs/plans/.research/
+
+# =============================================================================
+# Go backend (services/core/)
+# =============================================================================
+services/core/server
+services/core/media-uploads/
+services/core/coverage.out
 
 # =============================================================================
 # React frontend (webapp/)

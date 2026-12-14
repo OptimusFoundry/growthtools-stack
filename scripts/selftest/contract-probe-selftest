@@ -1,0 +1,162 @@
+#!/usr/bin/env python3
+"""Selftest for scripts/contract-probe: runs a copy of it in a fixture repo with a fake go and npm.
+
+Covers: no changes passes with 0 modules (through the real affected.py and through a fixture);
+a failing compile prints FAIL, its error lines and exits 1; a service with tests/ gets the
+-tags=integration pass; a webapp change runs the typecheck script, or tsc without one; a missing
+node_modules skips with a note; --go-only skips webapp; --web-only skips Go; --all takes every
+module; a usage error and a missing go exit 2. Exit 0 when every case passes. Stdlib only.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+PROBE = Path(__file__).resolve().parent.parent / "contract-probe"
+LIB = PROBE.parent / "lib"
+
+# Logs `<cwd>|<args>` and passes, or prints a compiler error and fails when $FAKE_FAIL is in the cwd.
+FAKE_TOOL = ('#!/bin/sh\necho "$PWD|$*" >> "$TOOL_LOG"\n'
+             'case "$PWD" in *"${FAKE_FAIL:-//none//}"*)\n'
+             '  echo "# example.com/core/internal/x"; echo "internal/x/x.go:3:9: undefined: Foo"\n'
+             '  echo "FAIL\texample.com/core/internal/x [build failed]"; exit 1;; esac\n'
+             'echo "ok  \texample.com/pkg\t0.01s"; exit 0\n')
+
+
+def make_repo(tmp: Path) -> tuple[Path, dict, Path]:
+    repo = tmp / "repo"
+    (repo / "scripts" / "lib").mkdir(parents=True)
+    shutil.copy(PROBE, repo / "scripts" / "contract-probe")
+    for name in ("affected.py", "gitutil.py", "services.py"):
+        shutil.copy(LIB / name, repo / "scripts" / "lib" / name)
+    for mod in ("services/core", "services/edge", "contracts"):
+        (repo / mod).mkdir(parents=True)
+        (repo / mod / "go.mod").write_text(f"module example.com/{mod.split('/')[-1]}\n")
+    (repo / "services" / "core" / "tests").mkdir()
+    (repo / "webapp" / "node_modules").mkdir(parents=True)
+    (repo / "webapp" / "package.json").write_text(json.dumps({"scripts": {"typecheck": "tsc --noEmit"}}))
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(["git", "-C", str(repo), "-c", "user.email=t@t", "-c", "user.name=t", "add", "-A"], check=True)
+    subprocess.run(["git", "-C", str(repo), "-c", "user.email=t@t", "-c", "user.name=t",
+                    "commit", "-q", "-m", "init"], check=True)
+    fake = tmp / "fake-tool"
+    fake.write_text(FAKE_TOOL)
+    fake.chmod(0o755)
+    log = tmp / "tool.log"
+    env = {"TOOL_LOG": str(log), "CONTRACT_PROBE_GO": str(fake), "CONTRACT_PROBE_NPM": f"{fake} npm",
+           "CONTRACT_PROBE_NPX": f"{fake} npx"}
+    return repo, env, log
+
+
+def probe(repo: Path, env: dict, *args: str, fixture: dict | None = None) -> tuple[int, str]:
+    full = {**os.environ, **env}
+    full.pop("CONTRACT_PROBE_AFFECTED", None)
+    if fixture is not None:
+        path = repo.parent / "affected.json"
+        path.write_text(json.dumps(fixture))
+        full["CONTRACT_PROBE_AFFECTED"] = str(path)
+    p = subprocess.run([sys.executable, str(repo / "scripts" / "contract-probe"), *args], cwd=repo,
+                       capture_output=True, text=True, env=full)
+    return p.returncode, p.stdout + p.stderr
+
+
+def calls(log: Path) -> list[str]:
+    out = log.read_text().splitlines() if log.exists() else []
+    log.unlink(missing_ok=True)
+    return out
+
+
+def main() -> int:
+    failures = 0
+
+    def check(name: str, ok: bool, detail="") -> None:
+        nonlocal failures
+        failures += 0 if ok else 1
+        print(("ok   " if ok else "FAIL ") + name + ("" if ok else "\n     " + str(detail)[-800:]))
+
+    with tempfile.TemporaryDirectory() as td:
+        repo, env, log = make_repo(Path(td))
+
+        rc, out = probe(repo, env)
+        check("no changes (real affected.py) passes with 0 modules",
+              rc == 0 and "contract-probe: PASS (0 modules, webapp: no)" in out and not calls(log), out)
+
+        rc, out = probe(repo, env, fixture={"changed_files": [], "affected_modules": []})
+        check("no changes (fixture) passes with 0 modules",
+              rc == 0 and out.strip().endswith("contract-probe: PASS (0 modules, webapp: no)"), out)
+
+        core = {"changed_files": ["services/core/internal/x/x.go"], "affected_modules": ["services/core"]}
+        rc, out = probe(repo, env, fixture=core)
+        got = calls(log)
+        check("a changed service compiles its packages and its tests/ with -tags=integration",
+              rc == 0 and "ok go:services/core" in out and "ok go-integ:services/core" in out
+              and "contract-probe: PASS (1 modules, webapp: no)" in out
+              and any(c.endswith("test -vet=off -exec true ./...") for c in got)
+              and any("-tags=integration ./tests/..." in c for c in got), (out, got))
+
+        rc, out = probe(repo, {**env, "FAKE_FAIL": "services/core"}, fixture=core)
+        check("a failing compile prints FAIL, the error lines and exits 1",
+              rc == 1 and "FAIL go:services/core" in out and "  internal/x/x.go:3:9: undefined: Foo" in out
+              and "ok  \texample.com/pkg" not in out
+              and out.strip().splitlines()[-1].startswith("contract-probe: FAIL go:services/core"), out)
+        calls(log)
+
+        edge = {"changed_files": ["services/edge/a.go"], "affected_modules": ["services/edge"]}
+        rc, out = probe(repo, env, fixture=edge)
+        check("a service without tests/ gets no integration pass",
+              rc == 0 and "ok go:services/edge" in out and "go-integ" not in out, out)
+        calls(log)
+
+        web = {"changed_files": ["webapp/src/api/types.ts"], "affected_modules": []}
+        rc, out = probe(repo, env, fixture=web)
+        got = calls(log)
+        check("a webapp change runs the typecheck script",
+              rc == 0 and "ok webapp:typecheck" in out and "webapp: yes" in out
+              and got == [f"{os.path.realpath(repo / 'webapp')}|npm run --silent typecheck"], (out, got))
+
+        rc, out = probe(repo, env, "--go-only", fixture=web)
+        check("--go-only skips webapp", rc == 0 and "webapp: skipped" in out and not calls(log), out)
+
+        both = {"changed_files": ["webapp/a.ts", "contracts/a.go"], "affected_modules": ["contracts"]}
+        rc, out = probe(repo, env, "--web-only", fixture=both)
+        check("--web-only skips Go", rc == 0 and "go:" not in out and "PASS (0 modules, webapp: yes)" in out,
+              out)
+        calls(log)
+
+        rc, out = probe(repo, env, "--all", "--go-only", fixture={"changed_files": [], "affected_modules": []})
+        check("--all compiles every module",
+              rc == 0 and all(f"ok go:{m}" in out for m in ("contracts", "services/core", "services/edge"))
+              and "PASS (3 modules, webapp: skipped)" in out, out)
+        calls(log)
+
+        (repo / "webapp" / "package.json").write_text(json.dumps({"scripts": {}}))
+        (repo / "webapp" / "tsconfig.json").write_text("{}")
+        rc, out = probe(repo, env, fixture=web)
+        got = calls(log)
+        check("without a typecheck script it runs tsc from the repo root",
+              rc == 0 and "ok webapp:tsc" in out
+              and got == [f"{os.path.realpath(repo)}/webapp|npx --no-install tsc --noEmit -p ."], (out, got))
+
+        shutil.rmtree(repo / "webapp" / "node_modules")
+        rc, out = probe(repo, env, fixture=web)
+        check("a missing node_modules skips the type check with a note",
+              rc == 0 and "node_modules is missing" in out and "webapp: skipped" in out and not calls(log), out)
+
+        rc, out = probe(repo, env, "--go-only", "--web-only")
+        check("--go-only with --web-only is a usage error (exit 2)", rc == 2, out)
+
+        rc, out = probe(repo, {**env, "CONTRACT_PROBE_GO": str(Path(td) / "no-such-go")}, fixture=core)
+        check("a missing go exits 2", rc == 2 and "not installed" in out, out)
+
+    print("\n%d failure(s)" % failures)
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

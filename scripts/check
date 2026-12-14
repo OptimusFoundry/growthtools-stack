@@ -1,0 +1,915 @@
+#!/usr/bin/env python3
+"""Check one package or folder: a verdict line and only the failing lines.
+
+    scripts/check [--tests NAME,NAME] [--no-write] [PATH ...]
+    scripts/check --red --tests NAME,NAME PATH ...
+
+--no-write changes no file: gofmt and biome only report, and no pass stamp is written. A
+report-only agent, such as ac-verifier, uses it.
+
+PATH is a Go package directory under services/<svc>/, platform/ or contracts/,
+database/migrations, or a folder under webapp/src/. Go runs with the package's
+module root (the nearest go.mod above it) as cwd.
+With no PATH, every package or folder changed since `git merge-base HEAD
+origin/main` is checked, untracked files included.
+
+Backend package: gofmt formats the package first (gofmt -w on the files gofmt -l lists),
+then scripts/pattern-lint --changed runs beside the Go steps. In files changed on this
+branch, its S-2, E-3, TS-2 and TS-11 warnings are errors and fail the check. A package
+with _test.go files then gets go vet and one `go test -short -count=1 -v`, which also
+compiles it; a package without tests gets go build and go vet. With --tests, each name
+must pass in that one run, so a missing, skipped or failing name fails the check. A name
+the -short run skips gets one run without -short. When the package's tests fail, the
+named tests are not checked again. A name can be a subtest path (`TestX/web search
+turn`); spaces match Go's underscores.
+
+Store packages keep go build, go vet and go test -short, then run the named tests
+against the test database. Store and integration packages read the test database from
+scripts/test-stack-env; set BUILDER_ID to give your run its own database.
+
+Every go test has a -timeout: CHECK_UNIT_TIMEOUT (default 60s) for unit runs and
+CHECK_INTEG_TIMEOUT (default 180s) for store and integration runs. A hung test fails.
+
+Several PATHs with --tests (a card that owns several packages): each name is checked in
+the packages that declare its top-level test. A name that no PATH declares fails the run
+with `named test does not exist in any checked package`. Each package that passes gets
+its own pass stamp, keyed by the whole --tests list.
+
+--red (Go only, needs --tests) is the TDD red step: it runs only the named tests, with
+`-timeout 30s` (CHECK_INTEG_TIMEOUT for store and integration packages), and no gofmt,
+vet or pattern-lint. It prints `RED  <pkg>  [red(N)]` and exits 0 when every named test
+ran and failed. It exits 1 when the tests do not compile (red must fail on an assertion
+or ErrNotImplemented), or when a named test passed, was skipped, did not run or hung.
+--red writes its own stamp, keyed as a red run, so that `scripts/card-verify` does not run the
+same red check again. It never writes a pass stamp.
+
+The Go services are the ones .harness/config.json declares in vars.go_services
+(scripts/lib/services.py). If that list and the services/*/go.mod directories
+disagree, a check of any path under services/ stops and names the fix.
+
+A directory under a service's tests/ that holds only _test.go files is an
+integration package: build compiles its test binary with the tag of its
+`//go:build` line (-tags=integration when there is none, or it names more than
+one tag), and its tests run once, against this checkout's test stack, in place
+of -short. Its env is the service's env.test overlaid with the stack settings,
+plus prebuilt stubs when the service has tests/testenv/cmd/buildstubs.
+
+Frontend folder: biome format --write, then Biome check, Stylelint on the folder's .scss files, and a webapp
+tsc --noEmit filtered to the folder.
+
+Product checks: .harness/check.json lists extra commands, so that a builder sees a product lint before
+the gate does. Each entry is {"name", "run", "paths"}: "run" is the command, run from the repo root,
+and "paths" is the list of path prefixes that it applies to. "{path}" in "run" becomes the checked
+PATH; a command without it runs unchanged. A non-zero exit fails the PATH. The checks run after the
+steps above, and --red does not run them.
+
+This is the builder's per-card check. scripts/gate stays the whole-layer gate.
+
+Exit 0 all passed, 1 something failed, 2 nothing to check (every path skipped) or a bad .harness/check.json.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+import threading
+from concurrent.futures import Future, ThreadPoolExecutor
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "scripts", "lib"))
+import check_stamp  # noqa: E402
+import gitutil  # noqa: E402
+import services  # noqa: E402
+import stackenv  # noqa: E402
+import stubs  # noqa: E402
+
+TIMEOUT = 300
+MAX_LINES = 30
+# Go already compiles in parallel inside one package; more workers mostly add load.
+MAX_WORKERS = 4
+
+GO_SIGNAL = re.compile(r"(\.go:\d+|^\s*(?:--- FAIL|FAIL|panic:)|\bError(?: Trace)?:|undefined:|cannot )")
+TSC_LINE = re.compile(r"^((?:src|e2e)/[^\s(]+)\(\d+,\d+\): ")
+PW_LIST_LINE = re.compile(r"^\s*(?:\[[^\]]+\]\s*[>›]\s*)?\S+:\d+:\d+\s*[>›]")
+
+# Every service shares one test stack, and services/core's Makefile starts it.
+STACK_UP = "cd services/core && make test-up"
+BACKEND_ROOTS = ("services/", "platform/", "contracts/", "database/migrations/")
+
+
+def is_backend(rel: str) -> bool:
+    return (rel + "/").startswith(BACKEND_ROOTS)
+
+
+def is_frontend(rel: str) -> bool:
+    return rel == "webapp/src" or rel.startswith("webapp/src/") or rel == "webapp/e2e" or rel.startswith("webapp/e2e/")
+
+
+def module_root(where: str) -> str | None:
+    d = where
+    while d.startswith(ROOT) and d != ROOT:
+        if os.path.exists(os.path.join(d, "go.mod")):
+            return d
+        d = os.path.dirname(d)
+    return None
+
+
+PRODUCT_CHECKS = os.path.join(".harness", "check.json")
+
+
+def product_checks() -> list[dict]:
+    """The entries of .harness/check.json; none without the file. Raises ValueError on a bad one."""
+    try:
+        with open(os.path.join(ROOT, PRODUCT_CHECKS), encoding="utf-8") as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        return []
+
+    def strings(value) -> bool:
+        return isinstance(value, list) and bool(value) and all(isinstance(v, str) and v for v in value)
+
+    checks = data.get("checks", []) if isinstance(data, dict) else None
+    if not isinstance(checks, list):
+        raise ValueError('needs an object with a "checks" list')
+    for c in checks:
+        if not (isinstance(c, dict) and isinstance(c.get("name"), str) and c["name"]
+                and strings(c.get("run")) and strings(c.get("paths"))):
+            raise ValueError(f'each check needs a "name", a "run" list and a "paths" list: {json.dumps(c)}')
+    return checks
+
+
+def run_product_checks(res: Result, checks: list[dict]) -> Result:
+    for c in checks:
+        if res.skip or not (res.path + "/").startswith(tuple(c["paths"])):
+            continue
+        code, out = run([a.replace("{path}", res.path) for a in c["run"]], ROOT)
+        if code != 0:
+            res.fail(c["name"], [l for l in out.splitlines() if l.strip()])
+        else:
+            res.ok(c["name"])
+    return res
+
+
+class Result:
+    def __init__(self, path: str):
+        self.path = path
+        self.steps: list[str] = []
+        self.lines: list[str] = []
+        self.failed = False
+        self.skip: str | None = None
+        self.red: str | None = None  # --red: the label of a confirmed red run
+        self.listed: list[str] = []
+
+    def fail(self, step: str, lines: list[str]) -> None:
+        self.failed = True
+        self.steps.append(f"{step}:FAIL")
+        self.lines += [f"    [{step}] {l.rstrip()}" for l in lines[:MAX_LINES]]
+        if len(lines) > MAX_LINES:
+            self.lines.append(f"    [{step}] ... {len(lines) - MAX_LINES} more line(s)")
+
+    def ok(self, step: str) -> None:
+        self.steps.append(step)
+
+
+def run(cmd: list[str], cwd: str, env: dict | None = None) -> tuple[int, str]:
+    try:
+        # A failing test can print invalid UTF-8; strict decoding would crash the check and hide the result.
+        p = subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, encoding="utf-8", errors="replace", timeout=TIMEOUT)
+    except FileNotFoundError:
+        return 127, f"{cmd[0]}: command not found"
+    except subprocess.TimeoutExpired:
+        return 124, f"{' '.join(cmd[:3])} timed out after {TIMEOUT}s"
+    return p.returncode, (p.stdout + p.stderr)
+
+
+def signal_lines(out: str, pattern=GO_SIGNAL) -> list[str]:
+    lines = [l for l in out.splitlines() if l.strip()]
+    hits = [l for l in lines if pattern.search(l)]
+    return hits or lines[-15:]
+
+
+def changed_paths() -> list[str]:
+    out: list[str] = []
+    for f in gitutil.changed_files(ROOT, include_deleted=False) or []:
+        if is_backend(f) and f.endswith(".go"):
+            d = os.path.dirname(f).split("/testdata")[0]
+        elif f.startswith("webapp/src/"):
+            parts = f.split("/")
+            d = "/".join(parts[:4]) if parts[2] == "features" and len(parts) > 4 else os.path.dirname(f)
+        elif f.startswith("webapp/e2e/") and (
+            f.endswith(".spec.ts")
+            or (f.startswith("webapp/e2e/handlers/") and f.endswith(".ts"))
+        ):
+            if os.path.isfile(os.path.join(ROOT, f)) and f not in out:
+                out.append(f)
+            continue
+        else:
+            continue
+        if os.path.isdir(os.path.join(ROOT, d)) and d not in out:
+            out.append(d)
+    return out
+
+
+def normalize(p: str) -> str:
+    absolute = os.path.abspath(p if os.path.isabs(p) or os.path.exists(p) else os.path.join(ROOT, p))
+    if not os.path.exists(absolute):
+        absolute = os.path.join(ROOT, p)
+    return os.path.relpath(absolute, ROOT).replace(os.sep, "/")
+
+
+_stack_lock = threading.Lock()
+_stack: list[dict[str, str]] = []
+
+
+def stack_settings() -> dict[str, str]:
+    """This checkout's stack settings. Once per run: test-stack-env probes docker and may clone a
+    BUILDER_ID database, and every service shares the one stack."""
+    with _stack_lock:
+        if not _stack:
+            settings, err = stackenv.script_env([os.path.join(ROOT, "scripts", "test-stack-env"), "--export"])
+            if err:
+                print(err, file=sys.stderr)
+            _stack.append(settings)
+        return _stack[0]
+
+
+def stack_env(env_file: str) -> dict[str, str]:
+    """env_file overlaid with the stack settings, as scripts/gate builds it."""
+    try:
+        env = stackenv.load_env_file(env_file)
+    except OSError:
+        env = {}
+    return {**os.environ, **env, **stack_settings()}
+
+
+def db_reachable(env: dict[str, str]) -> bool:
+    try:
+        with socket.create_connection((env.get("DB_HOST", "localhost"), int(env.get("DB_PORT", "0"))), timeout=3):
+            return True
+    except (OSError, ValueError):
+        return False
+
+
+def go_files(d: str) -> list[str]:
+    return sorted(n for n in os.listdir(d) if n.endswith(".go"))
+
+
+def test_tag(where: str) -> str:
+    """The single build tag in the package's first `//go:build` line, else `integration`."""
+    for name in go_files(where):
+        with open(os.path.join(where, name), encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if line.startswith("//go:build "):
+                    tag = line[len("//go:build "):].strip()
+                    if re.fullmatch(r"\w+", tag):
+                        return tag
+                    break
+                if line.startswith("package "):
+                    break
+    return "integration"
+
+
+def uses_db(rel: str) -> bool:
+    svc = services.service_of(ROOT, rel) if rel.startswith(services.SERVICES_DIR + "/") else None
+    if svc is None:
+        return False
+    stores = [f"{svc.root}/{d}" for d in services.STORE_DIRS]
+    return any(rel == st or rel.startswith(st + "/") for st in stores) or services.in_tests(ROOT, rel)
+
+
+def go_timeout(var: str, default: str) -> str:
+    """A `go test -timeout` value from the environment; the default when unset or blank."""
+    return os.environ.get(var, "").strip() or default
+
+
+def unit_timeout() -> str:
+    return go_timeout("CHECK_UNIT_TIMEOUT", "60s")
+
+
+def integ_timeout() -> str:
+    return go_timeout("CHECK_INTEG_TIMEOUT", "180s")
+
+
+TEST_FUNC = re.compile(r"^func (Test\w+)\(\w+ \*testing\.T\)", re.M)
+BUILD_FAILED = re.compile(r"\[(?:build|setup) failed\]")
+RUN_HEADER = re.compile(r"^=== (?:RUN|CONT|NAME|PAUSE)\s+(\S+)")
+RESULT_LINE = re.compile(r"^\s*--- (PASS|FAIL|SKIP): (\S+)")
+
+
+def declared_tests(where: str) -> set[str]:
+    """Top-level Test functions declared in the package's _test.go files."""
+    names: set[str] = set()
+    try:
+        files = [n for n in go_files(where) if n.endswith("_test.go")]
+    except OSError:
+        return names
+    for name in files:
+        try:
+            with open(os.path.join(where, name), encoding="utf-8", errors="replace") as f:
+                names.update(TEST_FUNC.findall(f.read()))
+        except OSError:
+            pass
+    return names
+
+
+def outcomes(out: str) -> tuple[set[str], set[str], set[str]]:
+    """(passed, skipped, failed) test names from `go test -v` output."""
+    found: dict[str, set[str]] = {"PASS": set(), "SKIP": set(), "FAIL": set()}
+    for line in out.splitlines():
+        if m := RESULT_LINE.match(line):
+            found[m.group(1)].add(m.group(2))
+    return found["PASS"], found["SKIP"], found["FAIL"]
+
+
+def failing_output(out: str) -> list[str]:
+    """The -v output of failing tests and of no test (build errors, panics), never the firehose
+    of passing tests: each line belongs to the test named by the last `=== ` or `--- ` header."""
+    _passed, _skipped, failed = outcomes(out)
+    kept, current = [], None
+    for line in out.splitlines():
+        if m := RUN_HEADER.match(line):
+            current = m.group(1)
+            continue
+        if m := RESULT_LINE.match(line):
+            current = m.group(2)
+            if m.group(1) == "FAIL":
+                kept.append(line)
+            continue
+        if re.match(r"^(?:PASS|ok\s)", line):
+            current = None
+            continue
+        if re.match(r"^(?:panic:|FAIL\b)", line):
+            current = None  # a timeout or panic ends every test; what follows is its report
+        if current is None or current in failed:
+            kept.append(line)
+    return kept
+
+
+def verify_named(out: str, names: dict[str, str]) -> list[str]:
+    """Problems for named tests that did not pass in this -v output."""
+    passed, skipped, failed = outcomes(out)
+    ran = passed | skipped | failed
+    bad = []
+    for t, n in names.items():
+        if n in passed:
+            continue
+        top = n.split("/", 1)[0]
+        if top not in ran:
+            bad.append(f"named test does not exist: {top}; write it in this package's _test.go files")
+            continue
+        why = " (skipped)" if n in skipped else "" if n in ran else f" (no test named {n} ran)"
+        bad.append(f"named test did not pass: {t}{why}")
+    return list(dict.fromkeys(bad))
+
+
+class Steps:
+    """Step results recorded out of order (gofmt and pattern-lint run beside the Go steps) and
+    applied to the Result in a fixed order, so the verdict line reads the same every run."""
+
+    ORDER = ("gofmt", "build", "vet", "test", "tests", "pattern-lint")
+
+    def __init__(self):
+        self.done: dict[str, tuple[str, bool, list[str]]] = {}
+
+    def ok(self, step: str, label: str | None = None) -> None:
+        self.done[step] = (label or step, True, [])
+
+    def fail(self, step: str, lines: list[str]) -> None:
+        self.done[step] = (step, False, lines)
+
+    def apply(self, res: Result) -> Result:
+        for step in self.ORDER:
+            if step in self.done:
+                label, ok, lines = self.done[step]
+                res.ok(label) if ok else res.fail(label, lines)
+        return res
+
+
+NO_WRITE = False  # --no-write: report formatting, never rewrite a file or write a stamp
+
+
+def gofmt_step(steps: Steps, where: str) -> None:
+    """Format the package in place, then report: a builder never spends a turn on whitespace.
+
+    The PostToolUse hook no longer formats each edit (it broke the agent's next Edit), so this
+    step is where a builder's files get gofmt. It runs before the Go steps, never beside them,
+    so go build never reads a file that gofmt is rewriting."""
+    code, out = run(["gofmt", "-l", *go_files(where)], where)
+    fixed = [l for l in out.splitlines() if l.endswith(".go")] if code == 0 and not NO_WRITE else []
+    if fixed:
+        code, out = run(["gofmt", "-w", *fixed], where)
+        if code == 0:
+            code, out = run(["gofmt", "-l", *go_files(where)], where)
+    if code != 0 or out.strip():
+        steps.fail("gofmt", [f"{l} needs gofmt" if l.endswith(".go") else l for l in out.splitlines()])
+    else:
+        steps.ok("gofmt", f"gofmt(fixed {len(fixed)})" if fixed else None)
+
+
+def pattern_lint_step(steps: Steps, rel: str, where: str) -> None:
+    # A directory argument would walk into subpackages; a Go package is this directory alone.
+    # --changed: in files changed on this branch, the promoted warnings (S-2, E-3, TS-2, TS-11) fail the step.
+    code, out = run([os.path.join(ROOT, "scripts", "pattern-lint"), "--changed",
+                     *(os.path.join(rel, n) for n in go_files(where))], ROOT)
+    if code != 0:
+        steps.fail("pattern-lint", [l for l in out.splitlines() if l and not l.startswith("warn ") and not l.startswith("pattern-lint:")])
+    else:
+        warns = sum(1 for l in out.splitlines() if l.startswith("warn "))
+        steps.ok("pattern-lint", f"pattern-lint({warns} warn)" if warns else "pattern-lint")
+
+
+class Pkg:
+    """What check needs to know about one Go package directory."""
+
+    def __init__(self, rel: str):
+        self.rel = rel
+        self.where = os.path.join(ROOT, rel)
+        self.skip: str | None = None
+        if not os.path.isdir(self.where) or not go_files(self.where):
+            self.skip = "no Go files in this directory"
+            return
+        mod = module_root(self.where)
+        if mod is None:
+            self.skip = "no go.mod above this directory"
+            return
+        if not os.path.exists(os.path.join(mod, "go.sum")):
+            self.skip = f"go modules not downloaded; run `cd {os.path.relpath(mod, ROOT)} && go mod download`"
+            return
+        self.mod = mod
+        self.pkg = "./" + os.path.relpath(self.where, mod).replace(os.sep, "/")
+        self.needs_db = uses_db(rel)
+        self.tags = [f"-tags={test_tag(self.where)}"] if services.in_tests(ROOT, rel) else []
+        files = go_files(self.where)
+        self.test_only = all(n.endswith("_test.go") for n in files)
+        self.has_tests = any(n.endswith("_test.go") for n in files)
+        self.integration = self.test_only and services.under_tests(ROOT, rel)
+
+
+def check_backend(rel: str, tests: list[str]) -> Result:
+    res = Result(rel)
+    p = Pkg(rel)
+    if p.skip:
+        res.skip = p.skip
+        return res
+    steps = Steps()
+    gofmt_step(steps, p.where)
+    with ThreadPoolExecutor(max_workers=1) as side:
+        side.submit(pattern_lint_step, steps, rel, p.where)
+        if p.integration or p.needs_db:
+            check_backend_db(steps, res, p, tests)
+        else:
+            check_backend_unit(steps, p, tests)
+    return steps.apply(res)
+
+
+def check_backend_unit(steps: Steps, p: Pkg, tests: list[str]) -> None:
+    """One `go test -short -v` compiles the package, runs its tests and proves the named ones."""
+    if not p.has_tests:
+        code, out = run(["go", "build", *p.tags, p.pkg], p.mod)
+        if code != 0:
+            steps.fail("build", signal_lines(out))
+            return  # vet would only repeat the same compile errors
+        steps.ok("build")
+        if not tests:
+            vcode, vout = run(["go", "vet", *p.tags, p.pkg], p.mod)
+            steps.fail("vet", signal_lines(vout)) if vcode != 0 else steps.ok("vet")
+            return  # no _test.go files: go test would only print "no test files"
+    # vet compiles the package and its tests in about a second; a vet or compile failure stops
+    # here instead of after a test run of up to the unit timeout.
+    vcode, vout = run(["go", "vet", *p.tags, p.pkg], p.mod)
+    if vcode != 0:
+        steps.fail("build" if BUILD_FAILED.search(vout) else "vet", signal_lines(vout))
+        return
+    steps.ok("vet")
+    code, out = run(["go", "test", "-short", "-count=1", f"-timeout={unit_timeout()}", "-v", *p.tags, p.pkg], p.mod)
+    if code != 0 and BUILD_FAILED.search(out):
+        steps.fail("build", signal_lines("\n".join(failing_output(out))))
+        return
+    test_ok = code == 0
+    if test_ok:
+        steps.ok("test")
+    else:
+        steps.fail("test", signal_lines("\n".join(failing_output(out))))
+    if not tests or not test_ok:
+        return  # a failing package run already names its failures; the named pass would repeat them
+    names = {t: go_test_name(t) for t in tests}
+    _passed, skipped, _failed = outcomes(out)
+    # A test that skips itself under -short gets one run without it, as the card's named test.
+    # A parent that skips under -short before its t.Run reports only the parent as skipped.
+    again = {t: n for t, n in names.items()
+             if any("/".join(n.split("/")[:i]) in skipped for i in range(1, n.count("/") + 2))}
+    if again:
+        code, rerun = run(["go", "test", "-count=1", f"-timeout={unit_timeout()}", "-v", "-run",
+                           run_pattern(list(again.values())), *p.tags, p.pkg], p.mod)
+        bad = verify_named_mixed(out, rerun, names, again)
+        if code != 0 and not bad:
+            bad = signal_lines("\n".join(failing_output(rerun)))
+    else:
+        bad = verify_named(out, names)
+    if bad:
+        steps.fail("tests", bad)
+    else:
+        steps.ok("tests", f"tests({len(tests)})")
+
+
+def verify_named_mixed(first: str, rerun: str, names: dict[str, str], again: dict[str, str]) -> list[str]:
+    """Named tests checked against the -short run, except those it skipped: those against the re-run."""
+    bad = verify_named(first, {t: n for t, n in names.items() if t not in again})
+    bad += verify_named(rerun, again)
+    if bad:
+        failed = outcomes(rerun)[2]
+        bad += [l for l in failing_output(rerun) if failed and re.match(r"\s*(--- FAIL|FAIL|panic:)|.*_test\.go:\d+", l)]
+    return bad
+
+
+def check_backend_db(steps: Steps, res: Result, p: Pkg, tests: list[str]) -> None:
+    """Store and integration packages: build, vet, then tests against this checkout's stack."""
+    # go build refuses a package of only _test.go files; compiling the test binary is its build.
+    build = ["go", "test", "-c", "-o", os.devnull] if p.test_only else ["go", "build"]
+    code, out = run([*build, *p.tags, p.pkg], p.mod)
+    if code != 0:
+        steps.fail("build", signal_lines(out))
+        return  # vet and test would only repeat the same compile errors
+    steps.ok("build")
+
+    code, out = run(["go", "vet", *p.tags, p.pkg], p.mod)
+    steps.fail("vet", signal_lines(out)) if code != 0 else steps.ok("vet")
+
+    if p.integration:
+        # Its TestMain starts the whole test env, so -short without the stack env would hit the wrong stack.
+        env = test_env(steps, p.mod, p.rel, "test")
+        if env is None:
+            pass
+        elif tests:
+            check_named_tests(steps, p.mod, p.pkg, tests, p.tags, env)
+        else:
+            code, out = run(["go", "test", "-count=1", f"-timeout={integ_timeout()}", *p.tags, p.pkg], p.mod, env)
+            steps.fail("test", signal_lines(out)) if code != 0 else steps.ok("test")
+        return
+    code, out = run(["go", "test", "-short", "-count=1", f"-timeout={unit_timeout()}", *p.tags, p.pkg], p.mod)
+    if code != 0:
+        steps.fail("test", signal_lines(out))
+        return  # fail fast: the named pass would only wait on the same failure
+    steps.ok("test")
+    if tests:
+        env = test_env(steps, p.mod, p.rel, "tests")
+        if env is not None:
+            check_named_tests(steps, p.mod, p.pkg, tests, p.tags, env)
+
+
+def check_red(rel: str, tests: list[str]) -> Result:
+    """--red: run only the named tests and pass when every one of them fails (or does not compile)."""
+    res = Result(rel)
+    p = Pkg(rel)
+    if p.skip:
+        res.skip = p.skip
+        return res
+    env = None
+    timeout = "30s"
+    if p.integration or p.needs_db:
+        steps = Steps()
+        env = test_env(steps, p.mod, rel, "red")
+        if env is None:
+            return steps.apply(res)
+        timeout = integ_timeout()  # an integration TestMain boots the whole app before any test runs
+    names = {t: go_test_name(t) for t in tests}
+    code, out = run(["go", "test", "-count=1", f"-timeout={timeout}", "-v", "-run",
+                     run_pattern(list(names.values())), *p.tags, p.pkg], p.mod, env)
+    if code != 0 and BUILD_FAILED.search(out):
+        # A compile error proves nothing about the behaviour; red means an assertion fails.
+        res.fail("red", ["the tests do not compile; a red test must fail on an assertion or ErrNotImplemented"]
+                 + signal_lines("\n".join(failing_output(out))))
+        return res
+    if "test timed out after" in out:
+        res.fail("red", [f"the named tests did not finish within {timeout}; a red test must fail fast"]
+                 + signal_lines(out))
+        return res
+    passed, skipped, failed = outcomes(out)
+    bad = []
+    for t, n in names.items():
+        if n in failed:
+            continue
+        if n in passed:
+            bad.append(f"named test passed; a red test must fail: {t}")
+        elif n in skipped:
+            bad.append(f"named test was skipped; a red test must fail: {t}")
+        else:
+            bad.append(f"named test did not run: {t}")
+    if bad:
+        res.fail("red", bad)
+    else:
+        res.red = f"red({len(tests)})"
+    return res
+
+
+def test_env(steps, mod: str, rel: str, step: str) -> dict | None:
+    """The service's stack env, plus prebuilt stubs under tests/; None (and a failed step) when unusable."""
+    svc = services.service_of(ROOT, rel)
+    env = stack_env(os.path.join(ROOT, svc.env_file) if svc else os.path.join(mod, "env.test"))
+    if not db_reachable(env):
+        steps.fail(step, [f"test database not reachable at {env.get('DB_HOST', 'localhost')}:{env.get('DB_PORT')}",
+                          f"start the stack with `{STACK_UP}`, then run this again"])
+        return None
+    if svc and services.in_tests(ROOT, rel) and svc.has_stubs(ROOT):
+        # Same prebuilt stubs as `make test`, so each test binary does not rebuild them.
+        # Same prebuilt stubs as `make test`, cached across runs and shared with scripts/gate.
+        stub_dir, err = stubs.build(ROOT, svc.root, env)
+        if err:
+            steps.fail("stubs", err)
+            return None
+        env = {**env, "TESTENV_STUB_DIR": stub_dir}
+    return env
+
+
+def go_test_name(name: str) -> str:
+    """The name `go test -v` reports: testing rewrites each space in a subtest name to `_`."""
+    return "/".join("".join("_" if c.isspace() else c for c in part) for part in name.strip().split("/"))
+
+
+def go_quote(s: str) -> str:
+    """regexp.QuoteMeta. Python's re.escape also escapes characters Go's regexp rejects escaped."""
+    return re.sub(r"([\\.+*?()|\[\]{}^$])", r"\\\1", s)
+
+
+def run_pattern(names: list[str]) -> str:
+    """A -run value, one anchored alternation per level. A level is filtered only when every name
+    reaches it, so a named whole test still runs all of its subtests."""
+    paths = [n.split("/") for n in names]
+    levels = []
+    for i in range(min(len(p) for p in paths)):
+        alts = sorted({p[i] for p in paths})
+        levels.append("^(" + "|".join(go_quote(a) for a in alts) + ")$")
+    return "/".join(levels)
+
+
+def check_named_tests(steps: Steps, mod: str, pkg: str, tests: list[str], tags: list[str], env) -> None:
+    code, out = run(["go", "test", "-list", ".*", *tags, pkg], mod, env)
+    if code != 0:
+        steps.fail("tests", signal_lines(out))
+        return
+    existing = {l.strip() for l in out.splitlines() if l.startswith("Test")}
+    names = {t: go_test_name(t) for t in tests}
+    tops = sorted({n.split("/", 1)[0] for n in names.values()})
+    missing = [t for t in tops if t not in existing]
+    if missing:
+        steps.fail("tests", [f"named test does not exist: {t}; write it in this package's _test.go files" for t in missing])
+        return
+    code, out = run(["go", "test", "-count=1", f"-timeout={integ_timeout()}", "-v", "-run",
+                     run_pattern(list(names.values())), *tags, pkg], mod, env)
+    passed, skipped, failed = outcomes(out)
+    ran = passed | skipped | failed
+    bad = []
+    for t, n in names.items():
+        if n in passed:
+            continue
+        why = " (skipped)" if n in skipped else "" if n in ran else f" (no test named {n} ran)"
+        bad.append(f"named test did not pass: {t}{why}")
+    if code != 0 or bad:
+        lines = [l for l in failing_output(out) if re.match(r"\s*(--- FAIL|FAIL|panic:)|.*_test\.go:\d+", l)]
+        steps.fail("tests", bad + lines)
+    else:
+        steps.ok("tests", f"tests({len(tests)})")
+
+
+def assign_tests(paths: list[str], tests: list[str]) -> tuple[dict[str, list[str]], list[str]]:
+    """Each named test goes to the Go packages that declare its top-level test. One path takes every
+    name, so its messages stay those of a one-package check. Returns (per path, names found nowhere)."""
+    go_paths = [p for p in paths if is_backend(p)]
+    if len(go_paths) <= 1 or not tests:
+        return {p: tests for p in paths}, []
+    declared = {p: declared_tests(os.path.join(ROOT, p)) for p in go_paths}
+    per = {p: [] for p in paths}
+    nowhere = []
+    for t in tests:
+        top = go_test_name(t).split("/", 1)[0]
+        homes = [p for p in go_paths if top in declared[p]]
+        if not homes:
+            nowhere.append(t)
+        for p in homes:
+            per[p].append(t)
+    return per, nowhere
+
+
+_tsc_lock = threading.Lock()
+_tsc_future: list[Future] = []
+
+
+def tsc_result(web: str) -> Future:
+    """One whole-project tsc per run, started on first use so it overlaps Biome and Stylelint."""
+    with _tsc_lock:
+        if not _tsc_future:
+            fut: Future = Future()
+            def work():
+                fut.set_result(run(["npx", "--no-install", "tsc", "--noEmit", "-p", "tsconfig.json"], web))
+            threading.Thread(target=work, daemon=True).start()
+            _tsc_future.append(fut)
+        return _tsc_future[0]
+
+
+def check_frontend(rel: str, tests: list[str] | None = None, red: bool = False) -> Result:
+    res = Result(rel)
+    tests = tests or []
+    web = os.path.join(ROOT, "webapp")
+    where = os.path.join(ROOT, rel)
+    is_file = os.path.isfile(where)
+    is_dir = os.path.isdir(where)
+    if not is_file and not is_dir:
+        if rel.startswith("webapp/e2e/") or rel.endswith(".spec.ts"):
+            res.fail("list", [f"spec path not found: {rel}"])
+            return res
+        res.skip = "path not found"
+        return res
+    if not os.path.isdir(os.path.join(web, "node_modules")):
+        res.skip = "webapp dependencies not installed; run `cd webapp && npm install`"
+        return res
+    sub = os.path.relpath(where, web).replace(os.sep, "/")
+    tsc = tsc_result(web)
+
+    # Format first: the PostToolUse hook no longer formats each edit (it broke the agent's next Edit).
+    if not NO_WRITE:
+        run(["npx", "--no-install", "biome", "format", "--write", sub], web)
+    code, out = run(["npx", "--no-install", "biome", "check", sub], web)
+    res.fail("biome", signal_lines(out, re.compile(r"((?:src|e2e)/\S+:\d+|✖|×|error|lint/|format)", re.I))) if code != 0 else res.ok("biome")
+
+    if is_file:
+        scss = [sub] if sub.endswith(".scss") else []
+    else:
+        scss = [os.path.relpath(os.path.join(d, n), web) for d, _s, ns in os.walk(where) for n in ns if n.endswith(".scss")]
+    if scss:
+        code, out = run(["npx", "--no-install", "stylelint", *scss], web)
+        res.fail("stylelint", signal_lines(out, re.compile(r"(\d+:\d+|✖)"))) if code != 0 else res.ok("stylelint")
+
+    code, out = tsc.result()
+    mine = [l for l in out.splitlines() if (m := TSC_LINE.match(l)) and (m.group(1) == sub or m.group(1).startswith(sub + "/"))]
+    if mine:
+        res.fail("tsc", mine)
+    elif code not in (0, 2) or (code == 2 and not any(TSC_LINE.match(l) for l in out.splitlines())):
+        res.fail("tsc", signal_lines(out))  # tsc itself broke; an empty filtered list must not read as a pass
+    else:
+        res.ok("tsc")
+
+    in_e2e = rel == "webapp/e2e" or rel.startswith("webapp/e2e/")
+    if not in_e2e:
+        specs = []
+    elif is_file:
+        specs = [sub] if sub.endswith(".spec.ts") else []
+    else:
+        specs = sorted(
+            os.path.relpath(os.path.join(d, n), web).replace(os.sep, "/")
+            for d, _s, ns in os.walk(where)
+            for n in ns
+            if n.endswith(".spec.ts")
+        )
+
+    listed: list[str] = []
+    if specs:
+        pw = os.path.join(web, "node_modules", ".bin", "playwright")
+        code, out = run([pw, "test", *specs, "--list"], web)
+        if code != 0:
+            res.fail("list", signal_lines(out))
+        else:
+            listed = [l for l in out.splitlines() if PW_LIST_LINE.match(l)]
+            res.listed = listed
+            bad: list[str] = []
+            for spec in specs:
+                rel_e2e = spec[len("e2e/"):] if spec.startswith("e2e/") else spec
+                pat = re.compile(rf"(?:^|[\s/]){re.escape(rel_e2e)}(?::|\s|$)")
+                if not any(pat.search(l) for l in listed):
+                    bad.append(f"playwright --list found 0 tests in {spec}")
+            if bad:
+                res.fail("list", bad)
+            else:
+                res.ok(f"list({len(listed)})")
+
+    if red and not res.failed:
+        res.red = f"list({len(listed)})" if specs else "red"
+    return res
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Check one Go package or webapp folder.")
+    ap.add_argument("--tests", default="", help="comma-separated Go test names that must exist and pass")
+    ap.add_argument("--red", action="store_true",
+                    help="TDD red: run only the --tests names and pass when every one of them fails")
+    ap.add_argument("--no-write", action="store_true",
+                    help="change no file: gofmt and biome only report, and no pass stamp is written")
+    ap.add_argument("paths", nargs="*")
+    args = ap.parse_args()
+    global NO_WRITE
+    NO_WRITE = args.no_write
+    tests = [t.strip() for t in args.tests.split(",") if t.strip()]
+
+    paths = [normalize(p) for p in args.paths] or changed_paths()
+    if not paths:
+        print("check: nothing to check; no changed Go packages or webapp folders.")
+        return 2
+
+    if args.red and not tests and not all(is_frontend(p) for p in paths):
+        ap.error("--red needs --tests: name the new tests that must fail")
+
+    try:
+        extra = [] if args.red else product_checks()
+    except (OSError, ValueError) as err:
+        print(f"check: {PRODUCT_CHECKS} is not valid: {err}", file=sys.stderr)
+        return 2
+
+    if any(p.startswith(services.SERVICES_DIR + "/") for p in paths):
+        try:
+            services.services(ROOT)
+        except services.LayoutError as err:
+            print("check: the Go services in .harness/config.json do not match services/*/go.mod:")
+            print("\n".join(f"    {line}" for line in err.problems))
+            return 1
+
+    per_path, nowhere = assign_tests(paths, tests)
+    # Hash before the checks run: a file edited during `go test` must not get a stamp it never earned.
+    # A stamp is keyed by the card's whole test list, so each package of a multi-package card has one.
+    stamp_tests = check_stamp.red_tests(tests) if args.red else tests
+    stamps = {} if NO_WRITE else {p: check_stamp.try_stamp_file(ROOT, p, stamp_tests) for p in paths}
+
+    def check_one(p: str) -> Result:
+        if is_backend(p):
+            if not args.red:
+                return run_product_checks(check_backend(p, per_path[p]), extra)
+            if per_path[p]:
+                return check_red(p, per_path[p])
+            r = Result(p)
+            r.skip = "--red: no named test is declared in this package"
+            return r
+        if is_frontend(p):
+            return run_product_checks(check_frontend(p, per_path[p], args.red), extra)
+        r = Result(p)
+        r.skip = "not under services/, platform/, contracts/, database/migrations, webapp/src/ or webapp/e2e/"
+        return r
+
+    # Packages that use the test database share it (one per BUILDER_ID), so they run one at a
+    # time; every other package runs in parallel. Output is printed afterwards, in path order.
+    serial = [p for p in paths if uses_db(p)]
+    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
+        futures = {p: pool.submit(check_one, p) for p in paths if p not in serial}
+        done = {p: check_one(p) for p in serial}
+        done.update((p, f.result()) for p, f in futures.items())
+    results = [done[p] for p in paths]
+
+    go_paths = [p for p in paths if is_backend(p)]
+    fe_results = [r for r in results if is_frontend(r.path)]
+    fe_missing: list[str] = []
+    if tests and fe_results and not any("list:FAIL" in r.steps for r in fe_results):
+        go_claimed = {t for p in go_paths for t in per_path[p]} if go_paths else set()
+        fe_tests = [t for t in tests if t not in go_claimed]
+        fe_listed = [l for r in fe_results for l in r.listed]
+        fe_missing = [t for t in fe_tests if not any(t in l for l in fe_listed)]
+
+    failed = bool(nowhere or fe_missing)
+    ran = 0
+    for r in results:
+        if r.skip:
+            print(f"SKIP  {r.path}  ({r.skip})")
+            continue
+        ran += 1
+        if r.failed:
+            failed = True
+            print(f"FAIL  {r.path}  [{' '.join(r.steps)}]")
+            print("\n".join(r.lines))
+        elif args.red:
+            print(f"RED  {r.path}  [{r.red}]")
+            if r.lines:
+                print("\n".join(r.lines))
+        else:
+            print(f"PASS  {r.path}  [{' '.join(r.steps)}]")
+            if nowhere or fe_missing:
+                continue  # the card is not done while one of its tests is missing
+            if NO_WRITE:
+                continue
+            path, err = stamps[r.path]
+            if path:
+                err = check_stamp.try_write_stamp_at(path, r.path)
+            if err:
+                print(f"check: no pass stamp written ({err}); the stop hook will re-run this check", file=sys.stderr)
+    if nowhere:
+        print("FAIL  --tests  [tests:FAIL]")
+        print("\n".join(f"    [tests] named test does not exist in any checked package: {t}" for t in nowhere))
+    if fe_missing:
+        print("FAIL  --tests  [list:FAIL]")
+        print("\n".join(f"    [list] named test not listed by playwright --list: {t}" for t in fe_missing))
+    if failed:
+        return 1
+    if ran == 0:
+        print("check: NOTHING RAN; every path was skipped. This is not a pass.")
+        return 2
+    if args.red and not NO_WRITE:
+        # The whole red run passed. Stamp every path, also one with no named test, for card-verify.
+        for p, (path, err) in stamps.items():
+            if path:
+                check_stamp.try_write_stamp_at(path, p)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

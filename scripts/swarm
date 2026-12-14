@@ -1,0 +1,468 @@
+#!/usr/bin/env python3
+"""swarm — continuous builder dispatch for one slice. A supervisor runs it in place of waves.
+
+    scripts/swarm start [--name NAME] [--force] KEY [KEY ...]
+    scripts/swarm start [--name NAME] [--force] --epic EPIC_KEY [--slice SLICE]
+    scripts/swarm next [--name NAME] [--max N]
+    scripts/swarm wait [--name NAME] [--timeout SECONDS]
+    scripts/swarm mark [--name NAME] KEY done|failed|retry
+    scripts/swarm contracts-ok [--name NAME]
+    scripts/swarm status [--name NAME] [--json]
+
+`start` reads each card's packages, files (`## Files`, `## Extra files`, structured `extra_files`),
+shape and Depends-on links from Aijira (as scripts/waves does) and writes the slice's state to
+.claude/state/swarm/NAME.json. NAME defaults to `slice`; give each supervisor in one worktree its own
+name, such as `backend-S1`. If the state exists, `start` keeps it, so a resumed supervisor continues;
+`--force` starts over. On resume, a card still marked running with no done marker lost its builder
+with the stopped supervisor: `start` sets it back to pending, so `next` dispatches it again.
+
+`next` prints `run: KEY ...`, the cards to dispatch now, and marks them running. A card runs when:
+- every card it depends on in this slice is done (a dependency outside the slice counts as met);
+- it is a contract card (shape `migration` or `contract`), or `contracts-ok` was recorded, or the
+  slice has no contract cards;
+- it is a wiring card (shape `wiring`, `fe-wiring` or `integration-tests`) only after every other
+  card is done;
+- no running card can write the same file: two cards conflict when they share a package, when one
+  package holds the other's listed file, or when a `webapp/` package's subtree holds the other's
+  package or file (the write scope that write-scope-guard allows);
+- fewer than --max cards run (default 6).
+
+Dispatch each printed card to a builder at once, in the background. Then run `wait`.
+
+`wait` blocks until a running card's builder stops, and prints one line per finished card:
+`DONE KEY agent=ID checked=yes|no`, `CARD GAP KEY agent=ID: ...` or `FAILED KEY agent=ID: ...`.
+It reads the markers that card-done-check writes to .claude/state/done/KEY.json, and ignores a marker
+older than the card's latest start. On a timeout (default 100 s, under the Bash tool's 120 s default)
+it exits 3; run it again. Run `mark KEY retry` before you resume a card's builder: it sets the card
+running again. `mark KEY done|failed` records an outcome by hand.
+
+`contracts-ok` records that the contract cards are done, `scripts/contract-probe` passed and the
+contracts are committed. It releases the other cards.
+
+Exit 0 ok; 1 a card can never run (a dependency cycle at `start`; at `next`, nothing runs or can
+run while cards are pending, because a card they wait on failed); 2 usage, state or fetch error;
+3 `wait` timed out. Env HARNESS_STATE_DIR overrides .claude/state.
+SWARM_CARDS_FILE reads the cards from a JSON file ({KEY: item}) instead of Aijira (selftests).
+"""
+
+from __future__ import annotations
+
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import sys
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent
+sys.path.insert(0, str(HERE / "lib"))
+
+KEY = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+SHAPE = re.compile(r"^\s*\*\*Shape:\*\*\s*`?([A-Za-z0-9-]+)`?", re.MULTILINE)
+CONTRACT_SHAPES = ("migration", "contract")
+WIRING_SHAPES = ("wiring", "fe-wiring", "integration-tests")
+SKIP = ("done", "canceled")
+MAX_RUNNING = 6
+POLL_S = float(os.environ.get("SWARM_POLL_S", "5"))
+USAGE = __doc__.split("\n\n")[1]
+
+
+class UsageError(Exception):
+    pass
+
+
+def load_waves():
+    """scripts/waves has no .py suffix, so load it by path for its Aijira fetch and parse helpers."""
+    loader = importlib.machinery.SourceFileLoader("waves_script", str(HERE / "waves"))
+    spec = importlib.util.spec_from_loader("waves_script", loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+def state_dir() -> Path:
+    return Path(os.environ.get("HARNESS_STATE_DIR") or ROOT / ".claude" / "state")
+
+
+def state_path(name: str) -> Path:
+    return state_dir() / "swarm" / f"{name}.json"
+
+
+def marker_path(key: str) -> Path:
+    return state_dir() / "done" / f"{key}.json"
+
+
+def fresh_marker(state: dict, key: str) -> dict | None:
+    """The card's done marker, if it was written after the card's latest start."""
+    path = marker_path(key)
+    try:
+        if path.stat().st_mtime < state["cards"][key].get("started_at", 0):
+            return None
+        return json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def load(name: str) -> dict:
+    path = state_path(name)
+    try:
+        return json.loads(path.read_text())
+    except FileNotFoundError:
+        raise UsageError(f"no swarm named {name!r}; run `scripts/swarm start --name {name} KEY ...` first")
+    except ValueError as exc:
+        raise UsageError(f"{path} is not valid JSON: {exc}")
+
+
+def save(name: str, state: dict) -> None:
+    path = state_path(name)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.tmp")
+    tmp.write_text(json.dumps(state, indent=2) + "\n")
+    os.replace(tmp, path)
+
+
+def shape_of(item: dict) -> str:
+    shape = item.get("shape")
+    if isinstance(shape, str) and shape.strip():
+        return shape.strip().lower()
+    m = SHAPE.search(item.get("body") or "")
+    return m.group(1).lower() if m else ""
+
+
+def fetch(keys: list, epic: str | None, slice_name: str | None) -> list:
+    src = os.environ.get("SWARM_CARDS_FILE")
+    if src:
+        data = json.loads(Path(src).read_text())
+        wanted = keys or list(data)
+        return [(k, data[k]) for k in wanted if k in data]
+    w = load_waves()
+    return w.fetch_epic_items(epic, slice_name) if epic else w.fetch_keys_items(keys)
+
+
+def card_files(w, item: dict) -> list:
+    """Structured `extra_files` or markdown `## Files` (scripts/waves), plus both markdown lists."""
+    import ticket_corpus  # noqa: E402
+    out = list(w.files(item))
+    sections = ticket_corpus.parse_card(item.get("body") or "")["sections"] if item.get("body") else {}
+    for name in ("Files", "Extra files"):
+        for line in sections.get(name, "").splitlines():
+            value = w.listed_path(line).lstrip("/")
+            if value and value not in out:
+                out.append(value)
+    return out
+
+
+def build_state(pairs: list) -> dict:
+    w = load_waves()
+    import ticket_corpus  # noqa: E402
+    cards = {}
+    for key, item in pairs:
+        if item.get("kind", "task") not in ticket_corpus.TICKET_KINDS or item.get("status") in SKIP:
+            continue
+        cards[key] = {
+            "packages": w.packages(item),
+            "files": card_files(w, item),
+            "deps": w.dep_keys(item),
+            "shape": shape_of(item),
+            "status": "pending",
+        }
+    for card in cards.values():
+        card["deps"] = [d for d in card["deps"] if d in cards]
+    has_contracts = any(c["shape"] in CONTRACT_SHAPES for c in cards.values())
+    return {"version": 1, "order": list(cards), "cards": cards, "contracts_ok": not has_contracts,
+            "max": MAX_RUNNING}
+
+
+def cycle(state: dict) -> list:
+    import waves  # scripts/lib/waves.py
+    cards = {k: c["packages"] for k, c in state["cards"].items()}
+    deps = {k: c["deps"] for k, c in state["cards"].items()}
+    _, stuck = waves.schedule(cards, deps)
+    return stuck
+
+
+def subtree(pkg: str) -> bool:
+    """A `webapp/` package is a feature folder: its card may write its whole subtree."""
+    return pkg.startswith("webapp/")
+
+
+def under(path: str, pkg: str) -> bool:
+    """`path` is a file that a card owning `pkg` may write."""
+    if os.path.dirname(path) == pkg or path.startswith(pkg + "/testdata/"):
+        return True
+    return subtree(pkg) and path.startswith(pkg + "/")
+
+
+def conflict(a: dict, b: dict) -> bool:
+    """True when two cards can write the same file."""
+    for pa in a["packages"]:
+        for pb in b["packages"]:
+            if pa == pb or (subtree(pa) and pb.startswith(pa + "/")) or (subtree(pb) and pa.startswith(pb + "/")):
+                return True
+    if set(a["files"]) & set(b["files"]):
+        return True
+    return any(under(f, p) for f in a["files"] for p in b["packages"]) or \
+        any(under(f, p) for f in b["files"] for p in a["packages"])
+
+
+def counts(state: dict) -> str:
+    tally: dict = {}
+    for card in state["cards"].values():
+        tally[card["status"]] = tally.get(card["status"], 0) + 1
+    order = ("pending", "running", "done", "card_gap", "failed")
+    return " ".join(f"{s}={tally[s]}" for s in order if tally.get(s))
+
+
+def blocked_forever(state: dict) -> list:
+    """Pending cards that can never run: they wait, through a dependency, the contracts gate or the
+    wiring rule, on a card that failed."""
+    cards = state["cards"]
+    bad = {k for k, c in cards.items() if c["status"] in ("card_gap", "failed")}
+    changed = True
+    while changed:
+        changed = False
+        contract_bad = any(k in bad for k, c in cards.items() if c["shape"] in CONTRACT_SHAPES)
+        other_bad = any(k in bad for k, c in cards.items() if c["shape"] not in WIRING_SHAPES)
+        for key, card in cards.items():
+            if key in bad or card["status"] != "pending":
+                continue
+            if (any(d in bad for d in card["deps"])
+                    or (contract_bad and not state["contracts_ok"] and card["shape"] not in CONTRACT_SHAPES)
+                    or (other_bad and card["shape"] in WIRING_SHAPES)):
+                bad.add(key)
+                changed = True
+    return [k for k in state["order"] if k in bad and cards[k]["status"] == "pending"]
+
+
+def ready(state: dict, limit: int) -> tuple[list, str]:
+    cards = state["cards"]
+    running = [k for k in state["order"] if cards[k]["status"] == "running"]
+    others_done = all(c["status"] == "done" for c in cards.values() if c["shape"] not in WIRING_SHAPES)
+    picked, reasons = [], set()
+    for key in state["order"]:
+        card = cards[key]
+        if card["status"] != "pending":
+            continue
+        if len(running) + len(picked) >= limit:
+            reasons.add(f"{limit} cards running")
+            break
+        if any(cards[d]["status"] != "done" for d in card["deps"]):
+            reasons.add("waiting on dependencies")
+            continue
+        if card["shape"] not in CONTRACT_SHAPES and not state["contracts_ok"]:
+            reasons.add("waiting on contracts-ok")
+            continue
+        if card["shape"] in WIRING_SHAPES and not others_done:
+            reasons.add("wiring waits for every other card")
+            continue
+        if any(conflict(card, cards[k]) for k in running + picked):
+            reasons.add("package or file held by a running card")
+            continue
+        picked.append(key)
+    return picked, "; ".join(sorted(reasons))
+
+
+def cmd_start(name: str, args: list) -> int:
+    force = "--force" in args
+    args = [a for a in args if a != "--force"]
+    epic = slice_name = None
+    keys: list = []
+    if args and args[0] == "--epic":
+        if len(args) == 2 and KEY.match(args[1]):
+            epic = args[1]
+        elif len(args) == 4 and KEY.match(args[1]) and args[2] == "--slice" and args[3].strip():
+            epic, slice_name = args[1], args[3].strip()
+        else:
+            raise UsageError("start --epic EPIC_KEY [--slice SLICE]")
+    elif args and all(KEY.match(a) for a in args):
+        keys = list(dict.fromkeys(args))
+    else:
+        raise UsageError("start needs card keys or --epic EPIC_KEY")
+    if state_path(name).exists() and not force:
+        state = load(name)
+        lost = [k for k in state["order"] if state["cards"][k]["status"] == "running" and not fresh_marker(state, k)]
+        for key in lost:
+            state["cards"][key]["status"] = "pending"
+        save(name, state)
+        print(f"swarm {name}: resumed ({counts(state)}); `start --force` starts over")
+        if lost:
+            print(f"swarm {name}: back to pending, their builders stopped with the old supervisor: {' '.join(lost)}")
+        return 0
+    try:
+        pairs = fetch(keys, epic, slice_name)
+    except Exception as exc:  # aijira_client.ApiError, OSError, ValueError
+        print(f"swarm: could not read the cards: {exc}", file=sys.stderr)
+        return 2
+    state = build_state(pairs)
+    if not state["cards"]:
+        print(f"swarm {name}: no open cards")
+        save(name, state)
+        return 0
+    stuck = cycle(state)
+    if stuck:
+        print(f"swarm: dependency cycle; these cards can never run: {' '.join(stuck)}", file=sys.stderr)
+        return 1
+    save(name, state)
+    contract = [k for k in state["order"] if state["cards"][k]["shape"] in CONTRACT_SHAPES]
+    wiring = [k for k in state["order"] if state["cards"][k]["shape"] in WIRING_SHAPES]
+    print(f"swarm {name}: {len(state['cards'])} cards; contracts: {' '.join(contract) or 'none'}; "
+          f"wiring: {' '.join(wiring) or 'none'}")
+    return 0
+
+
+def cmd_next(name: str, args: list) -> int:
+    limit = MAX_RUNNING
+    if args:
+        if len(args) == 2 and args[0] == "--max" and args[1].isdigit() and int(args[1]) > 0:
+            limit = int(args[1])
+        else:
+            raise UsageError("next [--max N]")
+    state = load(name)
+    picked, why = ready(state, limit)
+    for key in picked:
+        state["cards"][key]["status"] = "running"
+        state["cards"][key]["started_at"] = time.time()
+        state["cards"][key].pop("agent_id", None)
+        try:
+            marker_path(key).unlink()
+        except FileNotFoundError:
+            pass
+    save(name, state)
+    if picked:
+        print(f"run: {' '.join(picked)}")
+    else:
+        print(f"run: none ({why or 'nothing pending'})")
+    print(f"swarm {name}: {counts(state)}")
+    if not any(c["status"] in ("pending", "running") for c in state["cards"].values()):
+        print(f"swarm {name}: finished")
+    pending = [k for k in state["order"] if state["cards"][k]["status"] == "pending"]
+    if pending and not picked and not any(c["status"] == "running" for c in state["cards"].values()):
+        stuck = blocked_forever(state)
+        contracts_done = all(c["status"] == "done" for c in state["cards"].values() if c["shape"] in CONTRACT_SHAPES)
+        if not stuck and not state["contracts_ok"] and contracts_done:
+            # Not stuck: the supervisor still has to probe and commit the contracts, then run contracts-ok.
+            print(f"swarm {name}: contract cards done; run scripts/contract-probe, commit them, then contracts-ok")
+            return 0
+        print(f"swarm: these cards wait on a failed card and can never run: {' '.join(stuck or pending)}",
+              file=sys.stderr)
+        return 1
+    return 0
+
+
+def cmd_wait(name: str, args: list) -> int:
+    timeout = 100.0
+    if args:
+        if len(args) == 2 and args[0] == "--timeout" and args[1].isdigit():
+            timeout = float(args[1])
+        else:
+            raise UsageError("wait [--timeout SECONDS]")
+    deadline = time.monotonic() + timeout
+    while True:
+        state = load(name)
+        running = [k for k in state["order"] if state["cards"][k]["status"] == "running"]
+        if not running:
+            print(f"wait: nothing running ({counts(state)})")
+            return 0
+        found = []
+        for key in running:
+            marker = fresh_marker(state, key)
+            if marker is not None:
+                found.append((key, marker))
+        if found:
+            for key, marker in found:
+                outcome = marker.get("outcome") if marker.get("outcome") in ("done", "card_gap", "failed") else "done"
+                card = state["cards"][key]
+                card["status"] = outcome
+                card["agent_id"] = marker.get("agent_id", "")
+                head = (marker.get("report") or "").strip().splitlines()
+                first = head[0][:300] if head else ""
+                if outcome == "done":
+                    checked = "yes" if marker.get("checked") else "no"
+                    print(f"DONE {key} agent={card['agent_id']} checked={checked}")
+                else:
+                    label = "CARD GAP" if outcome == "card_gap" else "FAILED"
+                    print(f"{label} {key} agent={card['agent_id']}: {first}")
+            save(name, state)
+            print(f"swarm {name}: {counts(state)}")
+            return 0
+        if time.monotonic() >= deadline:
+            print(f"wait: timeout; still running: {' '.join(running)}")
+            return 3
+        time.sleep(POLL_S)
+
+
+def cmd_mark(name: str, args: list) -> int:
+    if len(args) != 2 or args[1] not in ("done", "failed", "retry"):
+        raise UsageError("mark KEY done|failed|retry")
+    key, outcome = args
+    state = load(name)
+    if key not in state["cards"]:
+        raise UsageError(f"{key} is not in swarm {name}")
+    if outcome == "retry":
+        # Run this before resuming the builder: markers written before this moment are ignored.
+        state["cards"][key]["status"] = "running"
+        state["cards"][key]["started_at"] = time.time()
+    else:
+        state["cards"][key]["status"] = outcome
+    save(name, state)
+    print(f"swarm {name}: {key} {state['cards'][key]['status']}; {counts(state)}")
+    return 0
+
+
+def cmd_contracts_ok(name: str, args: list) -> int:
+    if args:
+        raise UsageError("contracts-ok takes no arguments")
+    state = load(name)
+    open_contracts = [k for k in state["order"]
+                      if state["cards"][k]["shape"] in CONTRACT_SHAPES and state["cards"][k]["status"] != "done"]
+    if open_contracts:
+        print(f"swarm: contract cards not done: {' '.join(open_contracts)}", file=sys.stderr)
+        return 1
+    state["contracts_ok"] = True
+    save(name, state)
+    print(f"swarm {name}: contracts ok; other cards released")
+    return 0
+
+
+def cmd_status(name: str, args: list) -> int:
+    state = load(name)
+    if args == ["--json"]:
+        print(json.dumps(state, indent=2))
+        return 0
+    if args:
+        raise UsageError("status [--json]")
+    for key in state["order"]:
+        card = state["cards"][key]
+        agent = f" agent={card['agent_id']}" if card.get("agent_id") else ""
+        print(f"{key}  {card['status']}  {card['shape'] or '-'}  {','.join(card['packages']) or '-'}{agent}")
+    print(f"swarm {name}: {counts(state)}; contracts_ok={'yes' if state['contracts_ok'] else 'no'}")
+    return 0
+
+
+COMMANDS = {"start": cmd_start, "next": cmd_next, "wait": cmd_wait, "mark": cmd_mark,
+            "contracts-ok": cmd_contracts_ok, "status": cmd_status}
+
+
+def main(argv: list) -> int:
+    if not argv or argv[0] not in COMMANDS:
+        print(USAGE, file=sys.stderr)
+        return 2
+    command, rest = argv[0], argv[1:]
+    name = "slice"
+    if len(rest) >= 2 and rest[0] == "--name":
+        name, rest = rest[1], rest[2:]
+    try:
+        if not NAME.match(name):
+            raise UsageError(f"bad name {name!r}")
+        return COMMANDS[command](name, rest)
+    except UsageError as exc:
+        print(f"swarm: {exc}\n{USAGE}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -1,173 +1,142 @@
-# Nested Subagents — Depth Budget & Usage
+# Nested subagents: depth budget and usage
 
-Companion to [README.md](./README.md) (the dispatch guide). Read that first for the agent
-roster and model tiers; this doc covers **how subagents spawn their own subagents** and how we
-use that in this repo.
+This doc is a companion to the dispatch guide, [`README.md`](./README.md). Read the dispatch guide first for the agent roster and model tiers. This doc tells how subagents start their own subagents, and how this repo uses that feature.
 
 ## What the feature is
 
-As of Claude Code **v2.1.172** (June 2026), a subagent dispatched via the `Agent` tool can
-itself dispatch further subagents, **up to 5 levels deep**:
+As of Claude Code **v2.1.172** (June 2026), a subagent that the `Agent` tool dispatches can dispatch more subagents. The default maximum is **three levels below main**. The environment variable `CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH` changes the maximum. This repo sets it to **5** in `.claude/settings.base.json`:
 
 ```
 main → L1 → L2 → L3 → L4 → L5
 ```
 
-- **Hard floor at depth 5** — an agent at L5 has its `Agent` tool revoked and cannot spawn.
-- **The gate is the `Agent` tool in frontmatter.** Only agents whose `tools:` list includes
-  `Agent` can spawn children. You can restrict *which* types with
-  `tools: Agent(backend-supervisor, frontend-supervisor)`.
-- **Context is isolated per level; only the top result bubbles up.** A spawned agent starts
-  with a fresh context (its task message only) — it does *not* inherit the parent's history
-  (a `fork` is the exception). Only the agent's final summary returns to its parent, and only
-  the parent sees it. **main never sees the leaves.**
-- **No documented concurrency or total-agent cap** — token cost is the real constraint.
-- Background subagents have their **depth frozen when first spawned**; resuming one later does
-  not grant new nesting levels.
+The feature has these properties:
 
-Relevant history: v2.1.181 fixed foreground agents spawning unbounded chains (now respect the
-5-level limit); v2.1.187 fixed depth tracking on resumed/forked agents.
+- **The maximum depth is a hard floor.** Claude Code removes the `Agent` tool from an agent at L5, so that agent cannot start children.
+- **The `Agent` tool in frontmatter is the gate.** Only an agent with `Agent` in its `tools:` list can start children. Claude Code ignores the type list in `Agent(...)` in a subagent definition. The list restricts only an agent that runs as the main thread with `claude --agent`. This repo writes the list to record intent, and `agent-routing-guard` enforces the routing.
+- **Each level has its own context, and only the top result goes up.** A new agent starts with a fresh context that holds only its task message. It does *not* get the history of its parent. A `fork` is the exception. Only the final summary of the agent goes back to its parent, and only that parent sees the summary. **Main does not see the leaves, because each summary goes up only one level.**
+- **Claude Code documents no limit on concurrent agents or on the total number of agents.** Token cost is the real limit.
+- **A background subagent keeps the depth it had when it started.** A resumed background subagent gets no new levels.
 
-## Which agents can spawn (this repo)
+Two releases changed this feature. In v2.1.181, foreground agents stopped the start of unbounded chains, and they now obey the depth limit. In v2.1.187, depth tracking became correct on resumed and forked agents.
 
-The coordinators, reviewers, and auditors carry the `Agent` tool — each **restricted via `Agent(...)`** to exactly the children listed, so a spawner can't be redirected into an unexpected spawn-capable agent:
+## Which agents can start children in this repo
 
-| Agent | Level it runs at | Spawns |
-|-------|------------------|--------|
-| `feature-manager` | L1 | `plan-writer`, `plan-critic`, `backend-supervisor`, `frontend-supervisor`, `code-explorer` |
-| `backend-supervisor` | L2 (or L1, dispatched directly) | `backend-*` workers |
-| `frontend-supervisor` | L2 (or L1, dispatched directly) | `frontend-*` workers |
-| `ios-supervisor` | L1 (dispatched directly — no `feature-manager` integration) | `ios-*` scaffolders, `ios-code-reviewer`, `ios-mockups-screen-builder`, `audit-checker`, `ios-code-explorer` |
-| `ios-plan-writer` | L1 (dispatched directly) | `ios-code-explorer` |
-| `ios-plan-critic` | L1 (dispatched directly) | `ios-code-explorer` |
-| `ios-code-reviewer` | L2 (dispatched by `ios-supervisor` or `code-reviewer`) | `ios-code-explorer` |
+The coordinators, reviewers and auditors hold the `Agent` tool. Their `Agent(...)` lists name the children in the table below as a record. The `dispatch:` section of `routing.base.yml` must list the same edges. Rule AGT-14 of the `meta-harness-authoring` gate checks this. Claude Code does not enforce the list, and `agent-routing-guard` blocks a dispatch that is not on a route. The tree stays shallow because only the agents in this table hold `Agent`:
+
+| Agent | Level | Children |
+|-------|-------|----------|
+| main (`feature-flow` skill) | L0 | `plan-scout` ×N, `plan-researcher` ×N, `plan-writer`, `plan-card-writer` ×N, `plan-critic`, `backend-supervisor`, `frontend-supervisor`, `ac-verifier`, `code-explorer`. It resumes a stopped supervisor or `plan-writer` with `SendMessage`. |
+| `backend-supervisor` | L1 | `backend-test-writer` and `backend-builder`, one of each for a lane, in the background through `scripts/lanes`. Also `test-auditor` and `code-reviewer` for each built lane, and `backend-debug-helper` |
+| `frontend-supervisor` | L1 | `frontend-test-writer` and `frontend-builder`, one of each for a lane, in the background through `scripts/lanes`. Also `test-auditor` and `frontend-code-reviewer` for each built lane, and `code-reviewer` when shipping |
+| `ios-supervisor` | L1, with direct dispatch and no `feature-flow` integration | `ios-*` scaffolders, `ios-code-reviewer`, `ios-mockups-screen-builder`, `audit-checker`, `ios-code-explorer` |
+| `ios-plan-writer` | L1, with direct dispatch | `ios-code-explorer` |
+| `ios-plan-critic` | L1, with direct dispatch | `ios-code-explorer` |
+| `ios-code-reviewer` | L2, from `ios-supervisor` or `code-reviewer` | `ios-code-explorer` |
 | `prod-debug` | L1 | `prod-db-query`, `prod-logs`, `code-explorer` |
-| `plan-writer` | L1/L2 | `plan-researcher` ×3, `code-explorer` |
+| `plan-writer` | L1 | `code-explorer`, only for one fact that the research files lack. Main dispatches the scouts, the researchers and the card writers. |
 | `code-reviewer` | L1 | `backend-code-reviewer`, `frontend-code-reviewer`, `ios-code-reviewer` |
-| `backend-code-reviewer` / `frontend-code-reviewer` | L2 | `review-checker` ×N (one per changed file) |
-| `plan-critic` | L1 | `audit-checker` ×dimensions |
+| `backend-code-reviewer` and `frontend-code-reviewer` | L2 | `review-checker` ×N, one for each changed file |
+| `plan-critic` | L1 | `audit-checker` ×0–1. It dispatches the checker only for the wire checks of a full-stack Slice k. |
 | `test-auditor` | L1 | `audit-checker` ×test files |
 | `consistency-auditor` | L1 | `audit-checker` ×rules |
 | `frontend-a11y-auditor` | L1 | `frontend-a11y-checker` ×pages |
-| `codemod-supervisor` | L1 | `codemod-worker` ×modules, `code-explorer` |
-| `pr-supervisor` | L1 | `code-reviewer`, `test-auditor`, `consistency-auditor`, `frontend-a11y-auditor` |
-| `epic-supervisor` | L1 | `feature-manager` ×N (each in a worktree) |
+| `codemod-supervisor` | L1 | `codemod-worker` ×modules, `code-explorer`, `code-reviewer`, `test-auditor` |
+| `pr-supervisor` | L1 | `code-reviewer`, `test-auditor`, `consistency-auditor`, `frontend-a11y-auditor`, `security-auditor` |
+| `epic-supervisor` | L1 | `plan-scout`, `plan-researcher`, `plan-writer`, `plan-card-writer`, `plan-critic`, `backend-supervisor`, `frontend-supervisor`, `ac-verifier` for N features, with one worktree for each feature |
 
-Every other agent — the leaf workers and checkers (`audit-checker`, `frontend-a11y-checker`,
-`review-checker`, `codemod-worker`, `plan-researcher`, `code-explorer`, `ios-code-explorer`, the
-`backend-*`/`frontend-*` workers, `prod-db-query`/`prod-logs`) — has **no `Agent` tool**, deliberately,
-so the tree cannot deepen unpredictably.
+All other agents are leaf workers and checkers. Examples are `audit-checker`, `ac-verifier`, `frontend-a11y-checker`, `review-checker`, `codemod-worker`, `plan-scout`, `plan-researcher`, `plan-card-writer`, `code-explorer`, `ios-code-explorer`, `backend-test-writer`, `backend-builder`, `frontend-test-writer`, `frontend-builder`, `prod-db-query` and `prod-logs`. These agents have **no `Agent` tool** by design, so the tree cannot grow deeper in ways that nobody planned.
 
-**iOS now follows the same shape as backend/frontend.** `ios-supervisor` carries the `Agent` tool and
-dispatches the `ios-*` scaffolders itself — `main → ios-supervisor (L1) → scaffolders (L2)`, the same
-depth as a directly-dispatched `backend-supervisor`/`frontend-supervisor` tree. The one difference:
-nothing dispatches `ios-supervisor` the way `feature-manager` dispatches the other two supervisors —
-there's no `feature-manager` integration for iOS yet (see README.md's "Known limitations for this
-repo's shape"), so `ios-supervisor` is always an L1, direct dispatch. See the dispatch guide's
-[iOS Roster](./README.md#ios-roster-native-track) for the iOS model tiers and parallelization rules.
+**iOS has the same shape as backend and frontend.** `ios-supervisor` holds the `Agent` tool and dispatches the `ios-*` scaffolders itself: `main → ios-supervisor (L1) → scaffolders (L2)`. This tree has the same depth as a `backend-supervisor` or `frontend-supervisor` tree with direct dispatch. The one difference is the dispatcher.
+
+The `feature-flow` skill dispatches the backend and frontend supervisors, but no skill dispatches `ios-supervisor`. iOS has no `feature-flow` integration yet. Thus, in every iOS tree, `ios-supervisor` is an L1 agent with direct dispatch. For more information, see "Known limitations for this repo's shape" in [`README.md`](./README.md#known-limitations-for-this-repos-shape). For the iOS model tiers and parallelization rules, see the [iOS roster](./README.md#ios-roster-native-track).
 
 ## The depth budget
 
-The deepest build tree (the epic path) reaches **L4**, leaving 1 spare:
+The limit is **5 levels below main**. The deepest build tree, the epic path, goes to **L3**, so it has two spare levels. The deepest path of all is `epic-supervisor → backend-supervisor → code-reviewer → frontend-code-reviewer → review-checker`, which is level 5.
+
+The epic build tree has these levels:
 
 ```
-L0  main (you)                 architect + reviewer
-L1  epic-supervisor            (or feature-manager directly, for a single feature → shift up one)
-L2  feature-manager            PRD → spec (plan-writer/plan-critic) → build; one per feature (worktree)
-L3  backend-supervisor  /  frontend-supervisor      fan out by phase
-L4  workers (sonnet)           scaffold, store-crud, unit-test, page-builder, e2e-writer …
-L5  ── hard floor ──
+L0  main (you)                 runs feature-flow: architect + reviewer
+L1  epic-supervisor            (optional: only for several features at one time)
+L2  backend-supervisor  /  frontend-supervisor      thin; background workers through scripts/lanes
+L3  backend-test-writer, backend-builder (sonnet)   one lane each: failing tests, then code, scripts/check
+L3  frontend-test-writer, frontend-builder (sonnet) one lane each: stubs and specs, then code, scripts/check
 ```
 
-A **single** feature dispatched directly runs `feature-manager` at L1 → supervisors L2 → workers L3 (shallower). `prod-debug` (L1) → `prod-db-query`/`prod-logs`/`code-explorer` (L2) is a separate, shallow tree.
+This tree works because builders never start children. A **single** feature has a shallower tree. Main runs `feature-flow` and dispatches the planning agents and the supervisors at L1. The supervisors and `plan-critic` dispatch builders and checkers at L2 (`main → planning agents / plan-critic / supervisors → builders, checkers`). The `prod-debug` tree is separate and shallow: `prod-debug` (L1) dispatches `prod-db-query`, `prod-logs` and `code-explorer` (L2).
 
-## How we use it
+## How this repo uses nested subagents
 
-### Pattern A — Let the tree run (default for a single feature)
-Dispatch **one** `feature-manager` with a PRD path and let it cascade PRD → spec → build instead
-of micromanaging `plan-writer` + supervisors from L0. Because only summaries bubble up, main's
-context stays clean and main stays the architect/reviewer. This is what the CLAUDE.md "never write
-code directly, supervise" workflow always wanted — nesting is what makes it real.
+This repo uses three patterns.
 
-### Pattern B — Top-level fan-out across independent features (biggest win)
-For an epic of N independent features, dispatch **`epic-supervisor`** — it runs **N
-`feature-manager`s in parallel**, each in its **own git worktree** (`isolation: worktree`), each
-owning PRD → spec → build for its feature. Genuine feature-level parallelism — previously
-impossible, because a subagent could not spawn its own workers.
+### Pattern A: main runs the feature flow
 
-### Pattern C — Spend the spare levels on self-verification, not deeper fan-out
-The valuable use of L4 is **review that itself fans out** — now wired. `code-reviewer` (full-stack)
-dispatches `backend-code-reviewer` + `frontend-code-reviewer` in parallel; each layer reviewer, for a
-changeset over ~3 files, fans out one `review-checker` per file (handler, processor, store, migration
-reviewed concurrently), then synthesises + dedupes + ranks. The `Agent` tool is granted **only to the
-reviewers**, never to leaf workers, so the tree can't deepen unpredictably. For small diffs the
-reviewers review inline — no fan-out overhead.
+Pattern A is the default for a single feature. Main loads the `feature-flow` skill and goes from the product requirements document (PRD) to a spec, and then to a build. Main dispatches the `plan-scout` wave, the `plan-researcher` wave, `plan-writer`, the `plan-card-writer` batch and `plan-critic`. Then main dispatches one `backend-supervisor` and one `frontend-supervisor` for each slice.
+
+Only summaries go up, so the context of main stays clean and main stays the architect and reviewer. The supervisors are thin: each one dispatches builders by the ticket key of a card. A card is one ticket, as "Harness B" in [`README.md`](./README.md#harness-b-cards-builders-and-recipes) tells. A subagent cannot load a skill into main, so a manager agent in the middle adds only a level.
+
+### Pattern B: fan-out at the top across independent features
+
+For an epic of N independent features, dispatch **`epic-supervisor`**. It makes one git worktree for each feature. It runs the `feature-flow` phases for all the features in lockstep, and it names the worktree of each feature in each dispatch.
+
+### Pattern C: use the spare levels for verification, not for a deeper fan-out
+
+A spare level is most useful for **a review that fans out**, and this repo has it. `code-reviewer` covers the full stack and dispatches `backend-code-reviewer` and `frontend-code-reviewer` in parallel. If a changeset has more than about 3 files, each layer reviewer dispatches one `review-checker` for each file. The checkers review the handler, processor, store and migration at the same time. Then the layer reviewer merges the results, removes duplicates and ranks them.
+
+Of the agents in this pattern, only the reviewers hold the `Agent` tool. Leaf workers do not hold it, because the tree must not grow deeper in ways that nobody planned. For small diffs, the reviewers do the review themselves, with no fan-out cost.
 
 ## Guardrails
 
-- **Fan out only at leaves (workers); verify only above them.** 5 levels × wide fan-out is
-  exponential cost. Keep width at L3, not at L1–L2.
-- **Do not grant `Agent` to worker agents.** Only coordinators (and, opt-in, reviewers) should
-  have it.
-- **Deep failures do not surface** — only top summaries return. Require supervisors to
-  *explicitly* surface failures in their summary, or main will claim a success it cannot see.
-- **Use worktrees for parallel L1 supervisors**, or they will fight over the same files.
-- **Background agent depth is frozen on spawn** — plan the tree shape up front; you cannot
-  deepen it by resuming later.
-- **A backgrounded child loses `LSP` tool access entirely, in this Claude Code version** — even when
-  `LSP` is in its granted `tools:` list. `ios-code-explorer`, `code-explorer`, `audit-checker`,
-  `review-checker`, `plan-researcher`, `codemod-worker`, and most of the `backend-*`/`frontend-*`/
-  `ios-*` build-cell workers and reviewers in the table above hold `LSP` — every spawn edge into one
-  of them must set `run_in_background: false`. This is orthogonal to the depth budget: a foreground
-  dispatch still counts one level deeper same as a backgrounded one, and several foreground `Agent`
-  calls sent in one message still run concurrently — foreground only changes whether the parent turn
-  blocks for the result instead of getting a later completion notification. See README.md's
-  "Parallelisation Rules" #5 and each agent's own "Dispatch discipline" section.
+When you design a tree, obey these guardrails:
 
-## Loops & scheduling — driving the tree over time
+- **Fan out only at the leaves, the builders, and only verify at the levels above them.** A deep tree with a wide fan-out has an exponential cost. Keep the width at the builder level.
+- **Give the `Agent` tool only to coordinators and, as an option, to reviewers.** Builders and other worker agents do not get it, because a worker with `Agent` makes the tree deeper than its plan.
+- **Make supervisors report failures explicitly.** A failure deep in the tree does not come up by itself, because only the top summaries return. If a supervisor does not report a failure in its summary, main reports a success that it cannot see.
+- **Run parallel L1 supervisors in separate worktrees.** If they share a worktree, they change the same files.
+- **Before you start a tree, plan its shape.** A background agent keeps the depth it had when it started, so a resumed agent cannot go deeper.
+- **Dispatch children in the foreground, except builders.** Most dispatchers set `run_in_background: false`, so that the parent turn collects every report. The reason is not tool access. A background child keeps the Language Server Protocol (LSP) tool (from Claude Code v2.1.280), Bash, Edit, Write, Skill, ToolSearch, Monitor, TaskStop and SendMessage.
 
-A nested tree runs once per dispatch. To run it **repeatedly, unattended, or until a condition
-holds**, pair it with one of Claude Code's four loop mechanisms (all verified against
-`code.claude.com/docs`). They are distinct — do not conflate them.
+  The two slice supervisors dispatch lane agents in the background. A subagent sends no notification when it stops. Thus `scripts/lanes step` tells a supervisor when a lane agent stopped. It reads the done marker that `card-done-check` writes.
 
-| Mechanism | Runs on | Needs open session | Advances when | Min interval |
-|-----------|---------|--------------------|---------------|--------------|
-| `/loop` | your machine | yes | timer fires | 1 min |
-| dynamic `/loop` (self-paced) | your machine | yes | Claude picks (1 min–1 hr) | — |
-| Routine (`/schedule`) | Anthropic cloud | **no** | cron / API / GitHub event | 1 hour (cron) |
-| `/goal` | your machine | yes | prev turn finishes; stops when a fast evaluator confirms the condition | — |
+  The choice does not change the depth budget: each dispatch counts as one level deeper. Several foreground `Agent` calls in one message still run at the same time. For more information, see rule 5 in "Parallelization rules" in [`README.md`](./README.md#parallelization-rules), and the "Dispatch discipline" section of each dispatcher agent.
 
-- **`/loop 5m <prompt>`** — re-runs a prompt while your session is open and idle. Session-scoped
-  (restores on `--resume` within a 7-day TTL), max 50 tasks/session, deterministic jitter on
-  fixed intervals. You can loop a skill: `/loop 20m /review-pr 1234`. Omit the interval and
-  Claude self-paces — often via the `Monitor` tool (streams a background script back) instead of
-  re-prompting, which avoids polling and is more token-efficient.
-- **Routine (`/schedule`)** — a saved config (prompt + repos + connectors) that runs on
-  Anthropic-managed cloud, machine off, no session. Triggers: 5-field cron (**min 1 hour**), HTTP
-  POST + bearer token, or GitHub PR/release events. Runs autonomously. Research preview.
-- **`/goal <condition>`** — keeps working turn-by-turn until a separate fast evaluator model
-  confirms the condition, then clears itself. Not time-based.
+## Loops and scheduling over time
 
-### How this pairs with the nested tree
+A nested tree runs one time for each dispatch. Claude Code has four loop mechanisms. Use one of them to **repeat the tree, run it unattended, or run it until a condition is true**. The facts here come from `code.claude.com/docs`. The four mechanisms are different. Do not mix them up.
 
-- **Routine as the top of a Pattern-B tree (biggest fit).** A nightly/weekly cron routine, or a
-  GitHub-triggered one, dispatches `pr-supervisor` or a `feature-manager` per queued feature —
-  each fanning out its own 3-level tree, fully unattended. This is the only way to run the tree
-  without your machine on.
-- **`/goal` to drive a supervisor to green.** `/goal "build, vet, tests, and lint all pass"`
-  paired with a supervisor run keeps it iterating until the quality gates hold, with the
-  evaluator in a separate context.
-- **`/loop` (or `Monitor`) to babysit while the tree runs** — e.g. watch CI on the branch a
-  supervisor just pushed. Don't poll for work the harness will notify you about; prefer `Monitor`
-  or a GitHub/channel trigger.
+The four mechanisms have these properties:
 
-**Gotchas:** `/loop` is forced to a fixed 10-min schedule on Bedrock/Vertex/Foundry; `Esc`
-during a wait cancels the next wake-up; fixed intervals keep the prompt cache warm while dynamic
-+ `Monitor` is the efficient path.
+| Mechanism | Runs on | Needs an open session | Next run starts when | Minimum interval |
+|-----------|---------|-----------------------|----------------------|------------------|
+| `/loop` | your machine | yes | the timer fires | 1 min |
+| dynamic `/loop`, paced by Claude | your machine | yes | Claude decides (1 min to 1 hr) | none |
+| Routine (`/schedule`) | Anthropic cloud | **no** | cron, the API or a GitHub event | 1 hour (cron) |
+| `/goal` | your machine | yes | the previous turn ends. The goal stops when a fast evaluator confirms the condition. | none |
 
-## Related
+Each mechanism works as follows:
 
-- [README.md](./README.md) — agent roster, model tiers, parallelisation rules
-- Managers (`feature-manager`, `epic-supervisor`, `backend-supervisor`, `frontend-supervisor`, `ios-supervisor`) — the single source of truth for how the tree batches workers and runs quality gates
-- `frontend-composition-rules`, `frontend-e2e-rules` — quality gates the frontend tree
-  enforces at L2/L3
+- **`/loop 5m <prompt>`** runs a prompt again when your session is open and idle. The loop belongs to the session, and it comes back on `--resume` within a 7-day time to live (TTL). A session holds a maximum of 50 tasks, and fixed intervals get a deterministic jitter. You can loop a skill: `/loop 20m /review-pr 1234`.
+
+  If you omit the interval, Claude sets the pace itself. It often uses the `Monitor` tool, which streams the output of a background script back, instead of a new prompt. That method does not poll, and it uses fewer tokens.
+- **A routine (`/schedule`)** is a saved configuration of a prompt, repos and connectors. It runs in the cloud that Anthropic manages, with your machine off and no session. A 5-field cron (**minimum 1 hour**), an HTTP POST with a bearer token, or a GitHub pull request or release event starts it. It runs by itself. Routines are a research preview.
+- **`/goal <condition>`** continues turn by turn until a separate fast evaluator model confirms the condition. Then it clears itself. It does not use time.
+
+### How the loop mechanisms work with the nested tree
+
+Each mechanism has one main use with the tree:
+
+- **A routine can be the top of a Pattern B tree.** Of the four mechanisms, a routine fits the tree most closely. A nightly or weekly cron routine, or a routine that GitHub starts, dispatches `pr-supervisor` or an `epic-supervisor` run over the queued features. Each of those agents fans out its own 3-level tree with no person present. A routine is the only way to run the tree with your machine off.
+- **`/goal` can drive a supervisor until its gates pass.** For example, `/goal "build, vet, tests, and lint all pass"` with a supervisor run makes the supervisor continue until the quality gates pass. The evaluator runs in a separate context.
+- **`/loop` or `Monitor` can watch the tree during its run.** For example, it can watch CI on the branch that a supervisor pushed. Do not poll for work that the harness tells you about. Use `Monitor` or a GitHub or channel trigger for that work.
+
+Three gotchas apply to loops. On Bedrock, Vertex and Foundry, `/loop` always uses a fixed 10-minute schedule. If you press `Esc` during a wait, Claude Code cancels the next wake-up. Fixed intervals keep the prompt cache warm, but a dynamic loop with `Monitor` uses fewer tokens.
+
+## Related files
+
+These files hold related information:
+
+- [`README.md`](./README.md): the agent roster, model tiers and parallelization rules.
+- The manager agents (`epic-supervisor`, `backend-supervisor`, `frontend-supervisor` and `ios-supervisor`): the single source of truth for how the tree batches workers and runs quality gates.
+- The `frontend-composition-rules` and `frontend-e2e-rules` skills: the quality gates that the frontend tree enforces at L2 and L3.

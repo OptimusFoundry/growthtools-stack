@@ -1,0 +1,123 @@
+#!/usr/bin/env python3
+"""Run each card's `scripts/check` after a wave, from the supervisor's checkout. A card is one
+ticket of a plan. A builder is the agent that builds one card, and a supervisor dispatches the
+builders.
+
+    scripts/card-verify ABC-1 ABC-2 ABC-3
+
+A builder's stop hook (`card-done-check.py`) runs `scripts/check` when the builder stops. Some
+runtimes, such as Antigravity, do not run agent-scoped hooks. The supervisor runs this script
+after each wave (the cards whose builders run in parallel), so each card still gets its check.
+
+For each key, the script loads the card json `.claude/state/cards/KEY.json` from this checkout
+or from any worktree of the repository, the same way `scripts/slice-commit` does. If
+`scripts/check` left a pass stamp for each card package, the script skips the check. A stamp
+counts only for the current file contents and the card's test names. Else the script runs
+`scripts/check --tests TESTS PACKAGE ...` from the checkout root. The cards run one at a time,
+in the given order. The check always runs in the current checkout, not in the worktree where the
+card json was found.
+
+Output: one line per card, `PASS KEY` or `FAIL KEY`. A `FAIL` line is followed by the last
+40 lines of the check output, indented. A check that exits other than 0, times out or cannot
+start fails the card.
+
+Before it runs any check, the script loads every card. If a card json is missing or is not
+valid JSON, it names the key on stderr and exits 2.
+
+In selftests, the environment variable `CARD_CHECK_CMD` replaces `scripts/check`.
+`HARNESS_STATE_DIR` replaces `.claude/state`.
+The script exits 0 when every card passes and 1 when a card fails. It exits 2 on bad usage or
+a missing card json.
+Stdlib only.
+"""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+
+_LIB_DIR = os.path.join(os.path.dirname(os.path.realpath(__file__)), "lib")
+if _LIB_DIR not in sys.path:
+    sys.path.insert(0, _LIB_DIR)
+import card_scope  # noqa: E402
+import check_stamp  # noqa: E402
+
+SCRIPT_ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+TIMEOUT_S = 900
+TAIL_LINES = 40
+
+
+def checkout_root() -> str:
+    """The git top level of the working directory, else the checkout that holds this script."""
+    proc = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True)
+    return proc.stdout.strip() if proc.returncode == 0 and proc.stdout.strip() else SCRIPT_ROOT
+
+
+def stamped(card: dict, root: str) -> bool:
+    """True when every card check target holds a pass stamp for its current contents and the card's tests."""
+    targets = card_scope.check_targets(card)
+    tests = [str(t) for t in card.get("tests") or []]
+    if card.get("red"):
+        tests = check_stamp.red_tests(tests)  # a lane in its red stage: only a red stamp counts
+    return bool(targets) and all(check_stamp.has_stamp(root, t, tests) for t in targets)
+
+
+def run_check(card: dict, root: str) -> tuple[bool, list[str]]:
+    """(passed, output lines) of the card's check."""
+    default_cmd = os.path.join(root, "scripts", "check")
+    if not os.path.exists(default_cmd):
+        default_cmd = os.path.join(SCRIPT_ROOT, "scripts", "check")
+    argv = card_scope.check_argv(card, os.environ.get("CARD_CHECK_CMD") or default_cmd)
+    try:
+        proc = subprocess.run(argv, capture_output=True, text=True, timeout=TIMEOUT_S, cwd=root)
+    except subprocess.TimeoutExpired:
+        return False, [f"card-verify: scripts/check timed out after {TIMEOUT_S}s"]
+    except OSError as exc:
+        return False, [f"card-verify: cannot run {argv[0]}: {exc}"]
+    lines = (proc.stdout + proc.stderr).strip().splitlines()
+    if proc.returncode != 0 and not lines:
+        lines = [f"card-verify: scripts/check exited {proc.returncode} with no output"]
+    return proc.returncode == 0, lines
+
+
+def main(argv: list[str]) -> int:
+    if not argv or any(a.startswith("-") for a in argv):
+        print("usage: scripts/card-verify KEY [KEY ...]", file=sys.stderr)
+        return 2
+    root = checkout_root()
+    cards, missing = [], []
+    for key in argv:
+        try:
+            card = card_scope.load_card(key, root)
+        except (OSError, ValueError) as exc:
+            print(f"card-verify: cannot read the card json of {key}: {exc}. "
+                  f"Run `scripts/card-start {key}` again.", file=sys.stderr)
+            return 2
+        if card is None:
+            missing.append(key)
+        cards.append((key, card))
+    if missing:
+        print(f"card-verify: no card json for {', '.join(missing)} in .claude/state/cards/ of any worktree. "
+              "Run `scripts/card-start <KEY>` in the worktree where its builder ran.", file=sys.stderr)
+        return 2
+
+    failed = 0
+    for key, card in cards:
+        if stamped(card, root):
+            print(f"PASS {key}", flush=True)
+            continue
+        passed, lines = run_check(card, root)
+        if passed:
+            print(f"PASS {key}", flush=True)
+            continue
+        failed += 1
+        print(f"FAIL {key}")
+        for line in lines[-TAIL_LINES:]:
+            print("    " + line)
+        sys.stdout.flush()
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

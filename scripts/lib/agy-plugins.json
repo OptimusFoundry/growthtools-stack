@@ -1,0 +1,7 @@
+{
+  "superpowers@claude-plugins-official": {"install": "https://github.com/obra/superpowers", "name": "superpowers"},
+  "playwright@claude-plugins-official": {"mcp": {"playwright": {"command": "npx", "args": ["@playwright/mcp@latest"]}}},
+  "gopls-lsp@claude-plugins-official": {"mcp": {"lsp-go": {"command": "python3", "args": ["scripts/lsp-mcp", "--lang", "go"]}}},
+  "swift-lsp@claude-plugins-official": {},
+  "typescript-native-lsp@typescript-native-lsp": {"mcp": {"lsp-ts": {"command": "python3", "args": ["scripts/lsp-mcp", "--lang", "ts"]}}}
+}

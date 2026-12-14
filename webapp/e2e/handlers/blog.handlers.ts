@@ -254,7 +254,7 @@ export const blogScenarios = {
 	/**
 	 * 200: SSE stream for POST /blog/generate/stream. The backend streams the
 	 * model's raw JSON response as arbitrary text fragments (see
-	 * base-server/internal/ai/blog/blog.go) — chunk boundaries here are
+	 * services/core/internal/ai/blog/blog.go) — chunk boundaries here are
 	 * deliberately split mid-escape-sequence (right after the `\` of a `\"`)
 	 * to exercise the client's incremental JSON-field extractor, not just its
 	 * happy path.

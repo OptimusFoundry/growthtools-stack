@@ -1,0 +1,770 @@
+#!/usr/bin/env python3
+"""Selftest for scripts/lanes: drives slices through start, step, report, retry and contracts-ok
+with cards from a JSON file (SWARM_CARDS_FILE), done markers written by hand, a stub for
+scripts/card-verify (CARD_VERIFY_CMD) and review ledgers changed through scripts/ledger.
+
+Covers: cards that share a package form one lane; a contract lane runs first and the rest wait
+for contracts-ok; a lane with tests gets a test writer and then a builder; a lane that depends on
+code of another lane starts when that lane's stubs exist, not when it is built; a wiring card
+waits for what it depends on; a changed test file is reported; the audit round, the fix round and
+the ledger round; a row reopened twice fails the lane; a failed agent is resumed one time and
+then the lane fails and its dependents can never run; `report` for a runtime without done
+markers; a builder that is blocked on another lane; a lane with no Go package; --no-audit; the
+timeout; a dependency cycle; resume of existing state; the lane mode of scripts/card-start; the
+builder guard rule for scripts/ledger. Also the cases of the review of PR 36: ledger writes at the
+same time, lanes that wait on each other, card order in a lane, a restart during an audit, a
+failed contract probe, a builder blocked on a built lane, an auditor that does not sign, the
+agent limit with audits, a test file changed in a fix, a disputed row, format-proof test hashes,
+the plan filter for research files and the red stamp. Exit 0 when every case passes. Stdlib only.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+SCRIPTS = Path(__file__).resolve().parent.parent
+LANES, LEDGER, CARD_START = SCRIPTS / "lanes", SCRIPTS / "ledger", SCRIPTS / "card-start"
+GUARD = SCRIPTS.parent / ".claude" / "hooks" / "builder" / "builder-bash-guard.py"
+FAILURES: list = []
+
+VERIFY_STUB = """#!/usr/bin/env python3
+import os, sys
+key = sys.argv[1]
+path = os.path.join(os.environ["HARNESS_STATE_DIR"], "verify-fail", key)
+if os.path.exists(path):
+    print("FAIL " + key)
+    print("    " + open(path).read().strip())
+    sys.exit(1)
+print("PASS " + key)
+"""
+
+
+def card(shape: str, packages: list, deps: list = (), files: list = (), tests: list = ()) -> dict:
+    return {"kind": "task", "status": "ready", "shape": shape, "packages": list(packages),
+            "extra_files": list(files), "depends_on": list(deps), "tests": list(tests)}
+
+
+def check(name: str, ok: bool, detail: str = "") -> None:
+    print(("ok   " if ok else "FAIL ") + name)
+    if not ok:
+        FAILURES.append(name)
+        if detail:
+            print("     " + detail.replace("\n", "\n     "))
+
+
+class Slice:
+    """One temporary checkout with its state folder, cards file and verify stub."""
+
+    def __init__(self, tmp: Path, name: str, cards: dict):
+        self.name = name
+        self.root = tmp / f"root-{name}"
+        self.state = tmp / f"state-{name}"
+        self.root.mkdir()
+        self.state.mkdir()
+        cards_file = tmp / f"cards-{name}.json"
+        cards_file.write_text(json.dumps(cards))
+        stub = tmp / "verify-stub"
+        if not stub.exists():
+            stub.write_text(VERIFY_STUB)
+            stub.chmod(0o755)
+        self.env = dict(os.environ, HARNESS_STATE_DIR=str(self.state), SWARM_CARDS_FILE=str(cards_file),
+                        CARD_VERIFY_CMD=str(stub), LANES_ROOT=str(self.root), SWARM_POLL_S="0.05")
+
+    def run(self, *args: str) -> subprocess.CompletedProcess:
+        return subprocess.run([sys.executable, str(LANES), args[0], "--name", self.name, *args[1:]],
+                              capture_output=True, text=True, env=self.env, timeout=60)
+
+    def step(self, *args: str) -> subprocess.CompletedProcess:
+        return self.run("step", "--timeout", "0", *args)
+
+    def key(self, lane: str) -> str:
+        return f"{self.name}.{lane}"
+
+    def finish(self, lane: str, outcome: str = "done", checked: bool = True, text: str = "") -> None:
+        folder = self.state / "done"
+        folder.mkdir(parents=True, exist_ok=True)
+        key = self.key(lane)
+        report = text or {"done": f"DONE {key}", "card_gap": f"CARD GAP {key}: needs x",
+                          "failed": f"FAILED {key}: red"}[outcome]
+        (folder / f"{key}.json").write_text(json.dumps(
+            {"key": key, "agent_id": f"ag-{lane}", "outcome": outcome, "checked": checked, "report": report}))
+
+    def ledger_path(self, lane: str) -> str:
+        return str(self.state / "review" / self.name / f"{lane}.md")
+
+    def ledger(self, lane: str, *args: str, stdin: str = "") -> subprocess.CompletedProcess:
+        return subprocess.run([sys.executable, str(LEDGER), args[0], self.ledger_path(lane), *args[1:]],
+                              capture_output=True, text=True, input=stdin, env=self.env, timeout=30)
+
+    def sign(self, lane: str, rnd: int, names=("test-auditor", "code-reviewer")) -> None:
+        for name in names:
+            self.ledger(lane, "sign", "--by", name, "--round", str(rnd))
+
+    def stage(self, lane: str) -> str:
+        return json.loads((self.state / "lanes" / f"{self.name}.json").read_text())["lanes"][lane]["stage"]
+
+    def card_json(self, lane: str) -> dict:
+        return json.loads((self.state / "cards" / f"{self.key(lane)}.json").read_text())
+
+    def write(self, rel: str, text: str) -> None:
+        path = self.root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+
+
+def actions(res: subprocess.CompletedProcess, verb: str = "") -> list:
+    return [line for line in res.stdout.splitlines()
+            if line.split(" ", 1)[0] in ((verb,) if verb else ("dispatch", "resume", "probe", "finished", "wait"))]
+
+
+def has(res: subprocess.CompletedProcess, *parts: str) -> bool:
+    return any(all(p in line for p in parts) for line in res.stdout.splitlines())
+
+
+MAIN = {
+    "M1": card("migration", ["db/migrations"], files=["db/migrations/V1__a.sql"]),
+    "S1": card("store", ["svc/store"], tests=["TestA"]),
+    "S2": card("store", ["svc/store"], deps=["S1"], tests=["TestB"]),
+    "P1": card("processor", ["svc/proc"], deps=["S2"], tests=["TestP"]),
+    "C1": card("wiring", ["svc/config"], tests=["TestC"]),
+    "W1": card("wiring", ["svc/server"], deps=["P1"], tests=["TestW"]),
+    "E1": card("edit-existing", ["svc"]),
+}
+
+
+def main_flow(tmp: Path) -> None:
+    s = Slice(tmp, "main", MAIN)
+    res = s.run("start", *MAIN)
+    check("start groups 7 cards into 6 lanes", res.returncode == 0 and "7 cards in 6 lanes" in res.stdout, res.stdout + res.stderr)
+    check("two cards of one package share a lane", "main.L2  S1 S2" in res.stdout, res.stdout)
+
+    res = s.step()
+    check("the contract lane runs first and alone", actions(res) == ["dispatch backend-builder key=main.L1 cards=M1"], res.stdout)
+    s.finish("L1")
+    res = s.step()
+    check("contract lane done: step asks for the probe", actions(res) == ["probe lanes=main.L1"] and s.stage("L1") == "clean", res.stdout)
+    check("contracts-ok releases the other lanes", s.run("contracts-ok").returncode == 0)
+
+    res = s.step()
+    check("a lane with tests gets a test writer", has(res, "dispatch backend-test-writer key=main.L2 cards=S1,S2"), res.stdout)
+    check("a lane with no tests gets a builder at once", has(res, "dispatch backend-builder key=main.L6 cards=E1"), res.stdout)
+    check("dependent lanes wait", len(actions(res)) == 2, res.stdout)
+    check("the red stage sets red in the lane card json", s.card_json("L2").get("red") is True and s.card_json("L2")["tests"] == ["TestA", "TestB"])
+
+    s.write("svc/store/a_test.go", "package store // red\n")
+    s.finish("L2")
+    res = s.step()
+    check("after red, the same lane gets a builder", has(res, "dispatch backend-builder key=main.L2"), res.stdout)
+    check("a lane that needs only stubs starts when the stubs exist", has(res, "dispatch backend-test-writer key=main.L3"), res.stdout)
+    check("the build stage clears red in the lane card json", s.card_json("L2").get("red") is False)
+
+    s.finish("L3")
+    res = s.step()
+    check("two lanes build at the same time", has(res, "dispatch backend-builder key=main.L3") and s.stage("L2") == "build", res.stdout)
+
+    s.write("svc/store/a_test.go", "package store // weaker\n")
+    s.finish("L2")
+    res = s.step()
+    check("a changed test file is reported", has(res, "note main.L2 the builder changed test files: svc/store/a_test.go"), res.stdout)
+    check("built lane: both auditors are dispatched in package mode",
+          has(res, "dispatch test-auditor key=main.L2 mode=package round=1", "tests_changed=svc/store/a_test.go")
+          and has(res, "dispatch code-reviewer key=main.L2 mode=package round=1"), res.stdout)
+
+    res = s.step()
+    check("step times out with exit 3 while agents run", res.returncode == 3 and "wait" in res.stdout, res.stdout)
+
+    s.ledger("L2", "add", "--by", "test-auditor", stdin="critical | svc/store/a_test.go:8 | TS-11 | asserts only an error\n"
+             "warning | svc/store/a_test.go:2 | TS-2 | no t.Parallel\n")
+    s.sign("L2", 1, names=("test-auditor",))
+    res = s.step()
+    check("the audit waits for every auditor", s.stage("L2") == "audit", res.stdout)
+    s.sign("L2", 1, names=("code-reviewer",))
+    res = s.step()
+    check("a critical row goes back to the same builder",
+          has(res, "resume backend-builder key=main.L2 agent=ag-L2", "rows=F1") and s.stage("L2") == "fix", res.stdout)
+
+    s.finish("L2")
+    res = s.step()
+    check("a fix that leaves the row open is sent back", has(res, "resume backend-builder key=main.L2", "failure="), res.stdout)
+    s.ledger("L2", "fixed", "F1")
+    s.finish("L2")
+    res = s.step()
+    lines = actions(res, "dispatch")
+    check("the ledger round goes only to the auditor of the row",
+          len([l for l in lines if "main.L2" in l]) == 1 and has(res, "dispatch test-auditor key=main.L2 mode=ledger round=2"), res.stdout)
+    s.ledger("L2", "verify", "F1")
+    s.sign("L2", 2, names=("test-auditor",))
+    res = s.step()
+    check("verified rows make the lane clean; a warning does not block", s.stage("L2") == "clean" and has(res, "note main.L2 clean"), res.stdout)
+
+    (s.state / "verify-fail").mkdir()
+    (s.state / "verify-fail" / "main.L6").write_text("check: NOTHING RAN; every path was skipped. This is not a pass.")
+    s.finish("L6", checked=False)
+    res = s.step()
+    check("a lane with no Go package passes with a note", s.stage("L6") == "audit", res.stdout)
+    s.sign("L6", 1)
+    s.finish("L3")
+    res = s.step()
+    s.sign("L3", 1)
+    check("a wiring card with a dependency starts when that lane is built", has(res, "dispatch backend-test-writer key=main.L5"), res.stdout)
+    check("a wiring card with no dependency waits for the other lanes", has(res, "dispatch backend-test-writer key=main.L4"), res.stdout)
+    s.step()
+    for lane in ("L4", "L5"):
+        s.finish(lane)
+    s.step()
+    for lane in ("L4", "L5"):
+        s.finish(lane)
+    s.step()
+    for lane in ("L4", "L5"):
+        s.sign(lane, 1)
+    res = s.step()
+    check("every lane clean: finished", "finished" in res.stdout and "clean=6" in res.stdout and res.returncode == 0, res.stdout)
+    res = s.run("status")
+    check("status lists the note of the lane with no check", "no check ran" in res.stdout, res.stdout)
+    res = s.run("start", *MAIN)
+    check("start keeps existing state", "resumed" in res.stdout, res.stdout)
+
+
+def failures(tmp: Path) -> None:
+    cards = {"A": card("store", ["a"], tests=["TestA"]), "B": card("wiring", ["b"], deps=["A"], tests=["TestB"])}
+    s = Slice(tmp, "fail", cards)
+    s.run("start", "--no-audit", *cards)
+    s.step()
+    s.finish("L1", "failed")
+    res = s.step()
+    check("a failed agent is resumed one time with the failing lines", has(res, "resume backend-test-writer key=fail.L1 agent=ag-L1", "failure="), res.stdout)
+    s.finish("L1", "failed")
+    res = s.step()
+    check("a second failure fails the lane", s.stage("L1") == "failed" and has(res, "note fail.L1 failed in red"), res.stdout)
+    check("lanes behind a failed lane can never run", res.returncode == 1 and "fail.L2" in res.stderr, res.stdout + res.stderr)
+    check("retry sends a failed lane again", s.run("retry", "L1").returncode == 0 and s.stage("L1") == "pending")
+    s.step()
+    s.finish("L1", "card_gap")
+    res = s.step()
+    check("a gap ends the lane without a retry", s.stage("L1") == "gap" and has(res, "gap in red"), res.stdout)
+
+
+def report_and_no_audit(tmp: Path) -> None:
+    cards = {"A": card("store", ["a"], tests=["TestA"]), "B": card("processor", ["b"], deps=["A"], tests=["TestB"])}
+    s = Slice(tmp, "rep", cards)
+    s.run("start", "--no-audit", *cards)
+    s.step()
+    res = s.run("report", "rep.L1", "DONE", "agent=agy-1")
+    check("report records the outcome of an agent", res.returncode == 0, res.stdout + res.stderr)
+    res = s.step()
+    check("a reported lane is verified and moves on", has(res, "dispatch backend-builder key=rep.L1") and has(res, "dispatch backend-test-writer key=rep.L2"), res.stdout)
+    (s.state / "verify-fail").mkdir()
+    (s.state / "verify-fail" / "rep.L1").write_text("TestA failed")
+    s.run("report", "L1", "DONE", "agent=agy-2")
+    res = s.step()
+    check("a reported lane that fails its check is resumed with the agent ID", has(res, "resume backend-builder key=rep.L1 agent=agy-2", "failure="), res.stdout)
+    (s.state / "verify-fail" / "rep.L1").unlink()
+    s.run("report", "L1", "DONE")
+    s.step()
+    check("--no-audit: a built lane is clean", s.stage("L1") == "clean")
+    s.run("report", "L2", "DONE")
+    s.step()
+    s2 = Slice(tmp, "blk", {"A": card("store", ["a"], tests=["TestA"]),
+                            "B": card("processor", ["b"], deps=["A"], tests=["TestB"])})
+    s2.run("start", "--no-audit", "A", "B")
+    s2.step()
+    s2.finish("L1")
+    s2.step()
+    s2.finish("L2")
+    s2.step()
+    s2.finish("L2", "failed", text="FAILED blk.L2: BLOCKED on a")
+    res = s2.step()
+    check("a blocked builder waits for the other lane", s2.stage("L2") == "red_done" and has(res, "waits for blk.L1"), res.stdout)
+    s2.finish("L1")
+    res = s2.step()
+    check("the blocked builder is resumed when the other lane is built", has(res, "resume backend-builder key=blk.L2 agent=ag-L2", "continue="), res.stdout)
+
+
+def reopened(tmp: Path) -> None:
+    s = Slice(tmp, "reo", {"A": card("store", ["a"])})
+    s.run("start", "A")
+    s.step()
+    s.finish("L1")
+    s.step()
+    s.ledger("L1", "add", "--by", "test-auditor", "--severity", "critical", "--at", "a/a_test.go:3", "--rule", "TS-1", "no table")
+    s.sign("L1", 1)
+    for rnd in (2, 3):
+        s.step()
+        s.ledger("L1", "fixed", "F1")
+        s.finish("L1")
+        s.step()
+        s.ledger("L1", "reopen", "F1")
+        s.sign("L1", rnd, names=("test-auditor",))
+    res = s.step()
+    check("a row reopened twice fails the lane", s.stage("L1") == "failed" and has(res, "failed in review"), res.stdout)
+    res = s.ledger("L1", "status")
+    check("ledger status exits 1 while a critical row is open", res.returncode == 1 and "blocking: 1" in res.stdout, res.stdout)
+    res = s.ledger("L1", "verify", "F1")
+    check("only a fixed row can be verified", res.returncode == 2, res.stdout + res.stderr)
+
+
+def cycle_and_card_start(tmp: Path) -> None:
+    cards = {"A": card("store", ["a"], deps=["B"]), "B": card("store", ["b"], deps=["A"])}
+    s = Slice(tmp, "cyc", cards)
+    res = s.run("start", "A", "B")
+    check("a dependency cycle makes start exit 1", res.returncode == 1 and "cycle" in res.stderr, res.stdout + res.stderr)
+    res = subprocess.run([sys.executable, str(LANES), "start", "--name", "a.b", "A"], capture_output=True, text=True, env=s.env)
+    check("a name with a dot is refused", res.returncode == 2, res.stdout + res.stderr)
+
+    s = Slice(tmp, "cs", {"A": card("store", ["svc/store"], tests=["TestA"]), "B": card("store", ["svc/store"], tests=["TestB"])})
+    s.run("start", "A", "B")
+    s.step()
+    body = tmp / "card.md"
+    body.write_text("# A card\n\n**Shape:** `store`\n\n## Package\n\n- `svc/store`\n\n## Key tests\n\n| name | setup |\n|---|---|\n| TestA | none |\n")
+    env = dict(s.env, CARD_START_PACKAGE_FILE=str(body))
+    res = subprocess.run([sys.executable, str(CARD_START), "cs.L1"], capture_output=True, text=True, env=env, timeout=30)
+    check("card-start prints every card of a lane", res.returncode == 0 and "===== A =====" in res.stdout and "===== B =====" in res.stdout
+          and "write the stubs and the failing tests" in res.stdout, res.stdout + res.stderr)
+    check("card-start writes the lane card json and each card json",
+          s.card_json("L1").get("red") is True and (s.state / "cards" / "A.json").exists() and (s.state / "cards" / "B.json").exists())
+
+    spec = importlib.util.spec_from_file_location("builder_bash_guard", GUARD)
+    guard = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(guard)
+    check("the builder guard allows `scripts/ledger fixed`", guard.classify(["scripts/ledger", "fixed", "p.md", "F1"])[0] is True)
+    check("the builder guard denies `scripts/ledger verify`", guard.classify(["scripts/ledger", "verify", "p.md", "F1"])[0] is False)
+    check("the builder guard allows `scripts/port-copy`", guard.classify(["scripts/port-copy", "--card", "K"])[0] is True)
+
+
+def review_fixes(tmp: Path) -> None:
+    # two auditors write one ledger at the same time
+    s = Slice(tmp, "race", {"A": card("store", ["a"])})
+    path = s.ledger_path("L1")
+    procs = []
+    for n in range(12):
+        by = "test-auditor" if n % 2 else "code-reviewer"
+        procs.append(subprocess.Popen([sys.executable, str(LEDGER), "add", path, "--by", by, "--severity", "warning",
+                                       "--at", f"a/a.go:{n}", f"finding {n}"], stdout=subprocess.DEVNULL, env=s.env))
+        procs.append(subprocess.Popen([sys.executable, str(LEDGER), "sign", path, "--by", f"{by}-{n}"],
+                                      stdout=subprocess.DEVNULL, env=s.env))
+    codes = [p.wait(timeout=60) for p in procs]
+    text = Path(path).read_text()
+    check("ledger writes at the same time lose nothing",
+          codes == [0] * 24 and text.count("| warning |") == 12 and text.count("Signed:") == 12
+          and len({l.split("|")[1].strip() for l in text.splitlines() if l.startswith("| F")}) == 12, text)
+
+    # lanes that wait on each other are joined; cards in a lane are in dependency order
+    cyc = {"A2": card("store", ["a"], deps=["B1"]), "A1": card("store", ["a"]), "B1": card("processor", ["b"], deps=["A1"])}
+    s = Slice(tmp, "join", cyc)
+    res = s.run("start", "A2", "A1", "B1")
+    lanes = json.loads((s.state / "lanes" / "join.json").read_text())["lanes"] if res.returncode == 0 else {}
+    check("lanes that wait on each other are joined into one lane",
+          res.returncode == 0 and "joined into one lane" in res.stdout and list(lanes) == ["L1"], res.stdout + res.stderr)
+    check("the cards of a lane are in dependency order", lanes.get("L1", {}).get("cards") == ["A1", "B1", "A2"], str(lanes.get("L1")))
+    s = Slice(tmp, "mix", {"M": card("migration", ["db"], deps=["A"]), "A": card("store", ["a"], deps=["M2"]),
+                           "M2": card("migration", ["db"])})
+    res = s.run("start", "M", "A", "M2")
+    check("a circle through a contract lane makes start exit 1", res.returncode == 1 and "between lanes" in res.stderr, res.stdout + res.stderr)
+
+    # a restart of the supervisor during an audit
+    s = Slice(tmp, "orph", {"A": card("store", ["a"])})
+    s.run("start", "A")
+    s.step()
+    s.finish("L1")
+    s.step()
+    s.sign("L1", 1, names=("test-auditor",))
+    res = s.run("start", "A")
+    check("a restart names the lane whose auditors stopped", "sent again" in res.stdout and "L1" in res.stdout, res.stdout)
+    res = s.step()
+    check("after a restart only the unsigned auditor is sent again, in the same round",
+          actions(res, "dispatch") == [l for l in actions(res, "dispatch") if "code-reviewer" in l and "round=1" in l]
+          and len(actions(res, "dispatch")) == 1, res.stdout)
+
+    # an auditor that does not sign
+    res = s.run("reaudit", "L1")
+    res = s.step()
+    check("reaudit sends the unsigned auditor one more time", has(res, "dispatch code-reviewer key=orph.L1", "round=1"), res.stdout)
+    s.run("reaudit", "L1")
+    res = s.step()
+    check("a second miss fails the lane", s.stage("L1") == "failed" and has(res, "did not sign round 1"), res.stdout)
+    s = Slice(tmp, "tmo", {"A": card("store", ["a"])})
+    s.env["LANES_AUDIT_TIMEOUT_S"] = "0"
+    s.run("start", "A")
+    s.step()
+    s.finish("L1")
+    s.step()
+    res = s.step()
+    check("step sends a silent auditor again after the audit time limit", len(actions(res, "dispatch")) == 2 and has(res, "round=1"), res.stdout)
+
+    # a failed contract probe
+    s = Slice(tmp, "prb", {"M": card("migration", ["db"]), "A": card("store", ["a"])})
+    s.run("start", "M", "A")
+    s.step()
+    s.finish("L1")
+    s.step()
+    res = s.run("probe-failed", "L1", "contracts/x.go:3: undefined: Y")
+    check("probe-failed sends the contract lane back", res.returncode == 0 and s.stage("L1") == "red_done", res.stdout + res.stderr)
+    res = s.step()
+    check("the contract builder is resumed with the probe output", has(res, "resume backend-builder key=prb.L1 agent=ag-L1", "failure=")
+          and "probe" not in [a.split(" ")[0] for a in actions(res)], res.stdout)
+    s.finish("L1")
+    res = s.step()
+    check("the probe is asked again after the fix", actions(res) == ["probe lanes=prb.L1"], res.stdout)
+    res = s.run("probe-failed", "L1", "still fails")
+    check("a second failed probe fails the contract lane", res.returncode == 1 and s.stage("L1") == "failed", res.stdout)
+
+    # a builder that says BLOCKED on a lane that is built already
+    s = Slice(tmp, "blk2", {"A": card("store", ["a"]), "B": card("store", ["b"])})
+    s.run("start", "--no-audit", "A", "B")
+    s.step()
+    s.finish("L1")
+    s.step()
+    s.finish("L2", "failed", text="FAILED blk2.L2: BLOCKED on a")
+    res = s.step()
+    check("BLOCKED on a built lane is a failure, not a wait", has(res, "resume backend-builder key=blk2.L2", "failure=") and s.stage("L2") == "build", res.stdout)
+    s.finish("L2", "failed", text="FAILED blk2.L2: BLOCKED on a")
+    s.step()
+    check("a second BLOCKED on a built lane fails the lane", s.stage("L2") == "failed")
+
+    # the agent limit counts auditors; a lane agent starts before a waiting audit
+    s = Slice(tmp, "cap", {k: card("store", [k.lower()]) for k in ("A", "B", "C")})
+    s.run("start", "A", "B", "C")
+    res = s.step("--max", "2")
+    check("--max 2 starts two lanes", len(actions(res, "dispatch")) == 2, res.stdout)
+    s.finish("L1")
+    s.finish("L2")
+    res = s.step("--max", "2")
+    check("a lane agent starts before a waiting audit", actions(res, "dispatch") == ["dispatch backend-builder key=cap.L3 cards=C"]
+          and s.stage("L1") == "built", res.stdout)
+    s.finish("L3")
+    res = s.step("--max", "2")
+    lines = actions(res, "dispatch")
+    check("audits start within the agent limit", len(lines) == 2 and all("key=cap.L1" in l for l in lines), res.stdout)
+    res = s.step("--max", "2")
+    check("a lane that waits for its audit is not finished", res.returncode == 3, res.stdout)
+
+    # a test file changed in a fix round; a disputed row
+    s = Slice(tmp, "fixt", {"A": card("store", ["a"], tests=["TestA"])})
+    s.run("start", "A")
+    s.step()
+    s.write("a/a_test.go", "package a\n\nfunc TestA() {}\n")
+    s.finish("L1")
+    s.step()
+    s.finish("L1")
+    s.step()
+    s.ledger("L1", "add", "--by", "code-reviewer", "--severity", "critical", "--at", "a/a.go:3", "--rule", "S-2", "no tenant filter")
+    s.ledger("L1", "add", "--by", "code-reviewer", "--severity", "critical", "--at", "a/a.go:9", "--rule", "E-1", "no log")
+    s.sign("L1", 1)
+    s.step()
+    s.write("a/a_test.go", "package a\n\nfunc TestA() { /* weaker */ }\n")
+    s.ledger("L1", "fixed", "F1")
+    res = s.ledger("L1", "dispute", "F2", "the handler logs it, see handler.go:40")
+    check("the builder can dispute a row with a reason", res.returncode == 0 and "builder disputes: the handler logs it" in Path(s.ledger_path("L1")).read_text(), res.stderr)
+    s.finish("L1")
+    res = s.step()
+    check("a disputed row is not sent back to the builder; its auditor decides", has(res, "dispatch code-reviewer key=fixt.L1 mode=ledger round=2"), res.stdout)
+    check("a test file changed in the fix brings test-auditor into the ledger round",
+          has(res, "dispatch test-auditor key=fixt.L1 mode=ledger round=2", "tests_changed=a/a_test.go")
+          and has(res, "note fixt.L1 the builder changed test files in the fix"), res.stdout)
+    s.ledger("L1", "verify", "F1", "F2")
+    s.sign("L1", 2)
+    s.step()
+    check("a verified dispute settles the row", s.stage("L1") == "clean")
+
+    # the hash of a test file does not change with its format
+    if shutil.which("gofmt"):
+        s = Slice(tmp, "fmt", {"A": card("store", ["a"], tests=["TestA"])})
+        s.run("start", "--no-audit", "A")
+        s.step()
+        s.write("a/a_test.go", "package a\nimport \"testing\"\nfunc TestA(t *testing.T) {  t.Fail()  }\n")
+        s.finish("L1")
+        s.step()
+        subprocess.run(["gofmt", "-w", str(s.root / "a" / "a_test.go")], check=True)
+        s.finish("L1")
+        res = s.step()
+        check("a format change of a test file is not a changed test", not has(res, "changed test files") and s.stage("L1") == "clean", res.stdout)
+    else:
+        print("skip a format change of a test file is not a changed test (no gofmt)")
+
+    # the lane audits as the review stamp of the slice commit
+    s = Slice(tmp, "stp", {"A": card("store", ["services/x/internal/a"]), "B": card("store", ["services/x/internal/b"])})
+    git = lambda *a: subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *a], cwd=s.root, capture_output=True, text=True)
+    stub = tmp / "stamp-stub"
+    stub.write_text("#!/bin/sh\necho \"stub $@\"\n")
+    stub.chmod(0o755)
+    s.env["LANES_STAMP_CMD"] = str(stub)
+    git("init", "-q")
+    s.write("README.md", "x\n")
+    git("add", "-A"), git("commit", "-q", "-m", "init")
+    s.run("start", "A", "B")
+    s.step()
+    s.write("services/x/internal/a/a.go", "package a\n")
+    s.write("services/x/internal/b/b.go", "package b\n")
+    s.finish("L1"), s.finish("L2")
+    s.step()
+    s.sign("L1", 1), s.sign("L2", 1)
+    s.step()
+    git("add", "-A"), git("commit", "-q", "-m", "slice")
+    res = s.run("stamp")
+    check("stamp records the lane audits as the review of the slice commit",
+          res.returncode == 0 and "stub --range HEAD~1..HEAD --reviewers code-reviewer,test-auditor" in res.stdout, res.stdout + res.stderr)
+    s.write("services/x/internal/a/a.go", "package a\n\nvar X = 1\n")
+    s.write("services/x/internal/c/c.go", "package c\n")
+    git("add", "-A"), git("commit", "-q", "-m", "gate fix")
+    res = s.run("stamp")
+    check("stamp refuses a file that changed after the audit and a file outside the lanes",
+          res.returncode == 1 and "a/a.go: changed after the audit" in res.stdout and "c/c.go: not in a lane" in res.stdout
+          and "stub" not in res.stdout, res.stdout + res.stderr)
+    s2 = Slice(tmp, "stn", {"A": card("store", ["services/x/internal/a"])})
+    s2.env["LANES_STAMP_CMD"] = str(stub)
+    s2.env["LANES_ROOT"] = str(s.root)
+    s2.run("start", "--no-audit", "A")
+    s2.step()
+    s2.finish("L1")
+    s2.step()
+    res = s2.run("stamp")
+    check("stamp refuses a slice that had no audit", res.returncode == 1 and "stub" not in res.stdout, res.stdout + res.stderr)
+
+    # the research files of another plan stay out of the lane brief
+    import importlib.machinery
+    loader = importlib.machinery.SourceFileLoader("card_start_script", str(CARD_START))
+    cs = importlib.util.module_from_spec(importlib.util.spec_from_loader("card_start_script", loader))
+    loader.exec_module(cs)
+    root = tmp / "research-root"
+    for slug, key in (("old-plan", "OLD-1"), ("new-plan", "NEW-1")):
+        folder = root / "docs" / "plans" / ".research" / slug
+        folder.mkdir(parents=True)
+        (folder / "domain-store.md").write_text("## Summary\nsvc/store changes\n")
+        (root / "docs" / "plans" / f"2026-12-01-{slug}.md").write_text(f"| {key} | store |\n")
+    found = cs.research_files(str(root), ["svc/store"], ["NEW-1", "NEW-2"])
+    check("only the research files of the lane's plan are listed",
+          [f for f, _ in found] == ["docs/plans/.research/new-plan/domain-store.md"], str(found))
+
+    # card-verify takes the stamp of a red check and does not run it again
+    sys.path.insert(0, str(SCRIPTS / "lib"))
+    import check_stamp
+    state = tmp / "state-stamp"
+    (state / "cards").mkdir(parents=True)
+    (state / "cards" / "st.L1.json").write_text(json.dumps({"key": "st.L1", "packages": ["scripts/lib"], "tests": ["TestA"], "red": True}))
+    env = dict(os.environ, HARNESS_STATE_DIR=str(state), CARD_CHECK_CMD="/usr/bin/false")
+    verify = lambda: subprocess.run([sys.executable, str(SCRIPTS / "card-verify"), "st.L1"], capture_output=True, text=True,
+                                    env=env, cwd=str(SCRIPTS.parent))
+    check("card-verify runs the red check when no red stamp exists", verify().returncode == 1)
+    os.environ["HARNESS_STATE_DIR"] = str(state)
+    check_stamp.write_stamp(str(SCRIPTS.parent), "scripts/lib", ["TestA"])
+    check("a pass stamp does not count for a red lane", verify().returncode == 1)
+    check_stamp.write_stamp(str(SCRIPTS.parent), "scripts/lib", check_stamp.red_tests(["TestA"]))
+    res = verify()
+    os.environ.pop("HARNESS_STATE_DIR")
+    check("card-verify takes the red stamp and does not run the check again", res.returncode == 0 and "PASS st.L1" in res.stdout, res.stdout + res.stderr)
+
+
+def frontend_flow(tmp: Path) -> None:
+    cards = {
+        "C1": card("contract", ["webapp/src/types"],
+                   files=["webapp/src/types/widgets.ts", "webapp/e2e/handlers/widgets.handlers.ts"]),
+        "P1": card("page", ["webapp/src/features/widgets"],
+                   files=["webapp/e2e/widgets.spec.ts"], tests=["renders widgets list"]),
+        "E1": card("e2e", ["webapp/src/features/reports"],
+                   files=["webapp/e2e/reports.spec.ts"]),
+        "W1": card("fe-wiring", ["webapp/src/app"]),
+    }
+    s = Slice(tmp, "fe-S1", cards)
+    git = lambda *a: subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *a],
+                                    cwd=s.root, capture_output=True, text=True)
+    stub = tmp / "fe-stamp-stub"
+    stub.write_text("#!/bin/sh\necho \"stub $@\"\n")
+    stub.chmod(0o755)
+    s.env["LANES_STAMP_CMD"] = str(stub)
+    git("init", "-q")
+    s.write("README.md", "x\n")
+    git("add", "-A"), git("commit", "-q", "-m", "init")
+
+    # Test --layer frontend before --name fe-S1
+    res = subprocess.run([sys.executable, str(LANES), "start", "--layer", "frontend", "--name", s.name, *cards],
+                         capture_output=True, text=True, env=s.env, timeout=60)
+    check("frontend start accepts --layer frontend and groups 4 cards into 4 lanes",
+          res.returncode == 0 and "4 cards in 4 lanes" in res.stdout, res.stdout + res.stderr)
+    if res.returncode != 0:
+        return
+    state = json.loads((s.state / "lanes" / f"{s.name}.json").read_text())
+    check("frontend start persists layer=frontend in state", state.get("layer") == "frontend", str(state.get("layer")))
+
+    # Contract lane runs first with frontend-builder, skips red and audit, emits probe
+    res = s.step()
+    check("frontend contract lane dispatches frontend-builder alone",
+          actions(res) == ["dispatch frontend-builder key=fe-S1.L1 cards=C1"], res.stdout)
+    s.finish("L1")
+    res = s.step()
+    check("frontend contract lane done: skips audit and emits probe",
+          actions(res) == ["probe lanes=fe-S1.L1"] and s.stage("L1") == "clean", res.stdout)
+    check("frontend contracts-ok releases other lanes", s.run("contracts-ok").returncode == 0)
+
+    # After contracts-ok: page lane (L2) and e2e-only lane (L3, empty tests) both dispatch frontend-test-writer
+    res = s.step()
+    check("frontend page lane dispatches frontend-test-writer in red",
+          has(res, "dispatch frontend-test-writer key=fe-S1.L2 cards=P1"), res.stdout)
+    check("frontend e2e-only lane dispatches frontend-test-writer in red despite empty tests",
+          has(res, "dispatch frontend-test-writer key=fe-S1.L3 cards=E1"), res.stdout)
+    check("fe-wiring waits while non-wiring lanes are not built",
+          len(actions(res)) == 2 and not has(res, "fe-S1.L4"), res.stdout)
+
+    # card-start prints frontend red stage instructions for fe-S1.L2
+    body = tmp / "fe-card.md"
+    body.write_text("# Page card\n\n**Shape:** `page`\n\n## Package\n\n- `webapp/src/features/widgets`\n\n"
+                    "## Key tests\n\n| name | setup |\n|---|---|\n| renders widgets list | msw |\n")
+    cs_env = dict(s.env, CARD_START_PACKAGE_FILE=str(body))
+    res = subprocess.run([sys.executable, str(CARD_START), "fe-S1.L2"], capture_output=True, text=True, env=cs_env, timeout=30)
+    check("card-start prints frontend red stage instructions",
+          res.returncode == 0 and "write the stubs and the Playwright specs" in res.stdout, res.stdout + res.stderr)
+
+    # e2e-only lane finishes red -> skips build and dispatches test-auditor + frontend-code-reviewer with files=
+    s.write("webapp/e2e/reports.spec.ts", "import { test } from '@playwright/test';\ntest('r', async () => {});\n")
+    s.finish("L3")
+    res = s.step()
+    check("e2e-only lane skips build and dispatches frontend auditors with files=",
+          s.stage("L3") == "audit"
+          and has(res, "dispatch test-auditor key=fe-S1.L3 mode=package round=1", "files=webapp/e2e/reports.spec.ts")
+          and has(res, "dispatch frontend-code-reviewer key=fe-S1.L3 mode=package round=1", "files=webapp/e2e/reports.spec.ts"),
+          res.stdout)
+
+    # Critical row on e2e-only lane -> fix resumes frontend-test-writer (not frontend-builder)
+    s.ledger("L3", "add", "--by", "test-auditor", "--severity", "critical",
+             "--at", "webapp/e2e/reports.spec.ts:2", "--rule", "FE-1", "weak assertion")
+    s.sign("L3", 1, names=("test-auditor", "frontend-code-reviewer"))
+    res = s.step()
+    check("critical row on e2e-only lane resumes frontend-test-writer in fix",
+          s.stage("L3") == "fix"
+          and has(res, "resume frontend-test-writer key=fe-S1.L3 agent=ag-L3", "rows=F1"), res.stdout)
+    s.ledger("L3", "fixed", "F1")
+    s.finish("L3")
+    res = s.step()
+    check("e2e-only lane ledger round goes to test-auditor",
+          has(res, "dispatch test-auditor key=fe-S1.L3 mode=ledger round=2"), res.stdout)
+    s.ledger("L3", "verify", "F1")
+    s.sign("L3", 2, names=("test-auditor",))
+    s.step()
+    check("e2e-only lane becomes clean after verify", s.stage("L3") == "clean")
+
+    # page lane finishes red -> build dispatches frontend-builder
+    s.write("webapp/e2e/widgets.spec.ts", "import { test } from '@playwright/test';\ntest('renders widgets list', async () => {});\n")
+    s.finish("L2")
+    res = s.step()
+    check("page lane dispatches frontend-builder in build",
+          has(res, "dispatch frontend-builder key=fe-S1.L2 cards=P1"), res.stdout)
+
+    # card-start prints frontend build stage instructions for fe-S1.L2
+    res = subprocess.run([sys.executable, str(CARD_START), "fe-S1.L2"], capture_output=True, text=True, env=cs_env, timeout=30)
+    check("card-start prints frontend build stage instructions",
+          res.returncode == 0 and "implement the UI and hooks" in res.stdout, res.stdout + res.stderr)
+
+    # Editing webapp/e2e/widgets.spec.ts during build emits tests_changed= to test-auditor;
+    # nested file under webapp/src/features/widgets/components/ is hashed by scope_hashes;
+    # fe-wiring (L4) is now released because all non-wiring lanes are built.
+    s.write("webapp/e2e/widgets.spec.ts", "import { test } from '@playwright/test';\ntest('renders widgets list', async () => { /* weakened */ });\n")
+    s.write("webapp/src/features/widgets/components/WidgetCard.tsx", "export const WidgetCard = () => null;\n")
+    s.finish("L2")
+    res = s.step()
+    check("editing spec during build emits tests_changed= to test-auditor",
+          has(res, "dispatch test-auditor key=fe-S1.L2 mode=package round=1",
+              "files=webapp/e2e/widgets.spec.ts", "tests_changed=webapp/e2e/widgets.spec.ts")
+          and has(res, "dispatch frontend-code-reviewer key=fe-S1.L2 mode=package round=1",
+                  "files=webapp/e2e/widgets.spec.ts"), res.stdout)
+    check("fe-wiring dispatches frontend-builder once non-wiring lanes are built",
+          has(res, "dispatch frontend-builder key=fe-S1.L4 cards=W1"), res.stdout)
+
+    s.sign("L2", 1, names=("test-auditor", "frontend-code-reviewer"))
+    s.write("webapp/src/app/routes.tsx", "export const routes = [];\n")
+    s.finish("L4")
+    s.step()
+    s.sign("L4", 1, names=("test-auditor", "frontend-code-reviewer"))
+    res = s.step()
+    check("frontend slice finishes with all 4 lanes clean",
+          "finished" in res.stdout and "clean=4" in res.stdout and res.returncode == 0, res.stdout)
+
+    # scope_hashes walked nested subdirectory recursively, and stamp passes code-reviewer,test-auditor
+    state = json.loads((s.state / "lanes" / f"{s.name}.json").read_text())
+    audited_l2 = state["lanes"]["L2"].get("audited") or {}
+    check("frontend scope_hashes walks nested subdirectories recursively",
+          "webapp/src/features/widgets/components/WidgetCard.tsx" in audited_l2
+          and "webapp/e2e/widgets.spec.ts" in audited_l2, str(audited_l2))
+    git("add", "-A"), git("commit", "-q", "-m", "frontend slice")
+    res = s.run("stamp")
+    check("frontend stamp passes --reviewers code-reviewer,test-auditor",
+          res.returncode == 0 and "stub --range HEAD~1..HEAD --reviewers code-reviewer,test-auditor" in res.stdout,
+          res.stdout + res.stderr)
+
+    # retry of an e2e-only lane that failed after built() returns to red (frontend-test-writer), not build
+    s_ret = Slice(tmp, "fe-ret", {"E1": card("e2e", ["webapp/src/features/reports"],
+                                             files=["webapp/e2e/reports.spec.ts"])})
+    s_ret.run("start", "--layer", "frontend", "E1")
+    s_ret.step()
+    s_ret.write("webapp/e2e/reports.spec.ts", "import { test } from '@playwright/test';\ntest('r', async () => {});\n")
+    s_ret.finish("L1")
+    s_ret.step()  # enters audit; test_hashes is now populated
+    s_ret.ledger("L1", "add", "--by", "test-auditor", "--severity", "critical",
+                 "--at", "webapp/e2e/reports.spec.ts:2", "--rule", "FE-1", "weak assertion")
+    s_ret.sign("L1", 1, names=("test-auditor", "frontend-code-reviewer"))
+    s_ret.step()  # enters fix
+    s_ret.finish("L1", "card_gap")
+    s_ret.step()  # lane is now gap
+    res = s_ret.run("retry", "L1")
+    check("retry on e2e-only lane after built() resets to pending",
+          res.returncode == 0 and s_ret.stage("L1") == "pending", res.stdout + res.stderr)
+    res = s_ret.step()
+    check("retried e2e-only lane dispatches frontend-test-writer in red, not frontend-builder",
+          s_ret.stage("L1") == "red"
+          and has(res, "dispatch frontend-test-writer key=fe-ret.L1 cards=E1")
+          and not has(res, "frontend-builder"), res.stdout)
+
+    # frontend lane with empty tests whose card-verify prints NOTHING RAN must fail verify (not advance to audit/clean)
+    s_nr = Slice(tmp, "fe-nr", {"W1": card("fe-wiring", ["webapp/src/app"])})
+    s_nr.run("start", "--layer", "frontend", "W1")
+    s_nr.step()
+    vf = s_nr.state / "verify-fail" / s_nr.key("L1")
+    vf.parent.mkdir(parents=True, exist_ok=True)
+    vf.write_text("check: NOTHING RAN; every path was skipped. This is not a pass.\n")
+    s_nr.finish("L1", checked=False)
+    res = s_nr.step()
+    check("frontend lane with empty tests fails verify on NOTHING RAN instead of advancing",
+          s_nr.stage("L1") not in ("audit", "clean")
+          and has(res, "resume frontend-builder key=fe-nr.L1 agent=ag-L1"), res.stdout)
+
+    # weakening a helper file under webapp/e2e/ during build flags tests_changed for test-auditor
+    s_hlp = Slice(tmp, "fe-hlp", {"P1": card("page", ["webapp/src/features/alerts"],
+                                             files=["webapp/e2e/alerts.spec.ts", "webapp/e2e/alerts.helpers.ts"],
+                                             tests=["renders alerts"])})
+    s_hlp.run("start", "--layer", "frontend", "P1")
+    s_hlp.step()
+    s_hlp.write("webapp/e2e/alerts.spec.ts", "test('renders alerts', async () => {});\n")
+    s_hlp.write("webapp/e2e/alerts.helpers.ts", "export const expectAlert = () => 'strict';\n")
+    s_hlp.finish("L1")
+    s_hlp.step()  # enters build
+    s_hlp.write("webapp/e2e/alerts.helpers.ts", "export const expectAlert = () => 'weak';\n")
+    s_hlp.finish("L1")
+    res = s_hlp.step()
+    check("editing webapp/e2e/<feature>.helpers.ts in build flags tests_changed for test-auditor",
+          has(res, "tests_changed=webapp/e2e/alerts.helpers.ts"), res.stdout)
+
+
+def main() -> int:
+    with tempfile.TemporaryDirectory() as raw:
+        tmp = Path(raw)
+        main_flow(tmp)
+        failures(tmp)
+        report_and_no_audit(tmp)
+        reopened(tmp)
+        cycle_and_card_start(tmp)
+        review_fixes(tmp)
+        frontend_flow(tmp)
+    if FAILURES:
+        print(f"\n{len(FAILURES)} case(s) failed: {', '.join(FAILURES)}")
+        return 1
+    print("\nall lanes-selftest cases passed")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

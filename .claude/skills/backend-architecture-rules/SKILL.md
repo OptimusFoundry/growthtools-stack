@@ -1,39 +1,32 @@
 ---
 name: backend-architecture-rules
-description: Use when adding, editing, or reviewing any Go feature module in base-server — a new handler or processor package, a new route or endpoint, DI wiring in bootstrap.go, or request/response structs. Covers the nine structural rules — three-layer separation, constructor DI, consumer-side minimal interfaces, naming, context propagation, route registration, bootstrap wiring, request/response struct shape, and mockgen directives.
+description: Gives the nine structural rules for Go feature modules in every service under services/, and in contracts/ and platform/. They cover layer separation, dependency injection, interfaces, naming, context, routes, bootstrap wiring, request and response structs and mock generation. Use when a task adds, edits or reviews a Go feature module in a service under services/. This includes a new handler, processor, route, endpoint, bootstrap wiring, request or response struct and contract.
 ---
 
-# Backend Architecture Rules (base-server)
+# Backend architecture rules (Go services)
 
-Nine rules, one line each. Each carries a depth pointer — follow it when you need the worked
-example, not before. The code lives in the doc; this file is the checklist.
+These rules apply to each Go feature module in `services/<svc>/`, `contracts/` and `platform/`. A module is a handler, a processor and the wiring that connects them. Each rule is one line. The arrow at the end of a rule points to the doc section that holds the worked example. When you need the example or the full reason, read that section.
 
-- **A-1** Three layers stay separate — Handler = HTTP in/out only; Processor = business logic;
-  Store = DB ops only.
-  → `base-server/docs/ARCHITECTURE.md#layered-architecture`
-- **A-2** Constructor-based DI everywhere (`New(...)`) — no global state, no singletons.
-  → `base-server/docs/ARCHITECTURE.md#dependency-injection`
-- **A-3** Interfaces are minimal and declared in the **consumer** package — the processor defines
-  its store interface, the handler defines its processor interface; never the producer.
-  → `base-server/docs/HANDLERS.md#processor-template`
-- **A-4** Naming: camelCase vars, PascalCase exported, `Err`-prefixed error vars,
-  `UPPER_SNAKE_CASE` error codes, `snake_case.go` files.
-  → `base-server/docs/ARCHITECTURE.md#naming-conventions`
-- **A-5** Pass `ctx` down every call; enrich with `observability.WithFields` before logging.
-  Log field keys are `snake_case` (`account_id`).
-  → `base-server/docs/ARCHITECTURE.md#context-usage`
-- **A-6** Register routes in `api.go`'s `RegisterRoutes()` under the right group — public
-  `apiGroup`, JWT-protected `protectedGroup`/`v1Group`.
-  → `base-server/docs/HANDLERS.md#route-registration`
-- **A-7** A new feature = new `Dependencies` field + constructor calls in `bootstrap.go` + one
-  parameter on `api.New`.
-  → `base-server/docs/HANDLERS.md#bootstrap-wiring`
-- **A-8** `XxxRequest`/`XxxResponse` structs, snake_case JSON tags; validation lives in `binding`
-  tags, not in handler code.
-  → `base-server/docs/HANDLERS.md#requestresponse-structs`
-- **A-9** `go:generate mockgen` directive at the top of every processor/handler file that defines
-  an interface others must mock.
-  → `base-server/docs/HANDLERS.md#handler-template`
+A service cannot import the `internal/` packages of another service, because Go refuses an `internal/` import from outside its parent folder. A cross-service call uses the typed client in `contracts/<svc>api/`. Shared code is in `platform/`.
 
-Cite the rule ID when you flag a violation — `A-3: store interface declared in the store package`
-is reviewable; "interface placement issue" is not.
+## Rules
+
+- **A-1** Keep the three layers separate. The handler does HTTP input and output only, the processor holds the business logic and the store does database operations only. `→ services/core/docs/ARCHITECTURE.md#layered-architecture`
+- **A-2** Use constructor-based dependency injection (`New(...)`) in every package. Do not use global state or singletons, because a test cannot replace them with a mock. `→ services/core/docs/ARCHITECTURE.md#dependency-injection`
+- **A-3** Keep each interface minimal and declare it in the consumer package. The processor declares its store interface, and the handler declares its processor interface. Do not declare it in the producer package, because each consumer must state only the methods that it calls. `→ services/core/docs/HANDLERS.md#processor-template`
+- **A-4** Name variables in camelCase, exported names in PascalCase and error variables with an `Err` prefix. Write error codes in `UPPER_SNAKE_CASE` and file names in `snake_case.go`. `→ services/core/docs/ARCHITECTURE.md#naming-conventions`
+- **A-5** Pass `ctx` down every call. Before you log, add the log fields to the context with `observability.WithFields`. Write log field keys in `snake_case`, such as `account_id`. `→ services/core/docs/ARCHITECTURE.md#context-usage`
+- **A-6** Register each route in the `RegisterRoutes()` function of `api.go`, in the correct group. A public route goes in `apiGroup`. A route that needs a JSON Web Token (JWT) goes in `protectedGroup` or `v1Group`. `→ services/core/docs/HANDLERS.md#route-registration`
+- **A-7** To add a feature module, add a `Dependencies` field, the constructor calls in `bootstrap.go` and one parameter on `api.New`. `→ services/core/docs/HANDLERS.md#bootstrap-wiring`
+- **A-8** Name request and response structs `XxxRequest` and `XxxResponse`, with snake_case JSON tags. Put validation in `binding` tags, not in handler code. Gin then rejects a bad request at the bind step. `→ services/core/docs/HANDLERS.md#requestresponse-structs`
+- **A-9** Put a `go:generate mockgen` directive at the top of each processor or handler file that declares an interface for other packages to mock. `→ services/core/docs/HANDLERS.md#handler-template`
+
+## Gotchas
+
+- A stale mock no longer implements a changed interface. The test package does not compile until `go generate ./...` runs again.
+- A route in `apiGroup` gets no JWT check. If you register a protected route there by mistake, anyone can call it.
+- A call to `context.Background()` inside a request path drops the log fields and the cancellation of the request. The request `ctx` keeps both.
+
+## Findings
+
+When you flag a violation, cite the rule ID, for example `A-3: store interface declared in the store package`. A reviewer can check a finding that names a rule ID. A finding such as "interface placement issue" names no rule, so a reviewer cannot check it.

@@ -1,0 +1,830 @@
+#!/usr/bin/env python3
+"""Merge a PR and watch the test jobs of the push-to-main workflow runs it starts.
+
+    scripts/ship [--wait-deploy] [--no-ci] [--revert-reason TEXT] [PR]
+
+PR is a number, URL or branch; the default is the PR for the current branch.
+
+1. Refuses when the PR's branch has uncommitted or unpushed work.
+2. Builds the squash commit and refuses when it breaks the ticket rules (see COMMITS.md):
+   - The PR title is the subject, so it must match `<type>(<KEY>): <subject>`.
+   - The PR body is the message, plus one `Ticket: <KEY>` line for the title key and for each
+     key in the branch commits' `Ticket:` trailers. Aijira closes tickets from these lines.
+   - Each of those tickets was claimed in Aijira at least once (read from its public API).
+   Verifies content-fingerprinted gate (`go`, `frontend`) and QA review stamps for product changes.
+   It first fetches the PR's base branch (and the head commit if it is missing), then diffs the
+   head against origin/<base>. scripts/gate and scripts/review-stamp default to origin/main; for
+   another base, pass them --base origin/<base>. Each fingerprint includes the merge-base, so a
+   merge of the base into the branch, or a rebase onto it, needs a new gate run and review.
+   SHIP_SKIP_STAMPS=1 skips this check, for selftests only, and ship says so on stderr.
+   `--revert-reason TEXT` lets an urgent revert merge without stamps. It applies only when every
+   commit from the merge-base to the PR head is a verified revert:
+   - its message has exactly one `This reverts commit <sha>.` line,
+   - <sha> is on origin/<base> and is not itself a revert, and
+   - `git patch-id --stable` of its diff equals that of the inverse diff of <sha>.
+   Ship then skips the gate and QA stamp checks, names the reverted commits on stderr, and adds
+   `Stamps skipped: verified revert of <sha>...` and `Revert reason: TEXT` to the squash body.
+   If any commit fails a rule, ship says why and checks the stamps as usual.
+   `gh pr merge --squash` then merges. It never forces a merge and never bypasses required checks.
+   If a local worktree has the PR's branch checked out, gh cannot delete the local branch. The
+   merge then keeps it, and ship deletes only the remote branch. A failed delete is a warning.
+3. Decides whether CI starts. If every workflow in .github/workflows has push filters (branches,
+   paths, paths-ignore) that none of the PR's files match, there is no CI and ship exits 0 at
+   once. If a workflow has no filter, or ship cannot parse it, ship looks for runs.
+   `--no-ci` skips the CI watch.
+4. Finds the workflow runs for the resulting main commit. Only workflows whose paths matched
+   start, so no runs after the wait means "no CI for this change" and exits 0.
+5. Polls each run's jobs. A job whose name matches SHIP_DEPLOY_JOBS is a deploy job; every other
+   job is a test job. Ship exits 0 when every test job passed and prints each run's URL: the
+   deploy continues asynchronously. `--wait-deploy` waits for every job, deploy jobs included.
+6. Exits 1 as soon as a test job fails, after it prints the last 60 lines of that job's log.
+
+The full test suite (store, integration, runner) runs only in these main workflows; there is no
+PR test workflow. If main's run fails, open a fix card or revert.
+
+gh reads retry 3 times, with backoff, on HTTP 5xx and timeouts. `gh pr merge` never retries.
+
+Env SHIP_WAIT_SECONDS (default 120) and SHIP_POLL_SECONDS (default 5) tune the run lookup.
+Env SHIP_WATCH_POLL_SECONDS (default 15) sets the job poll interval.
+Env SHIP_DEPLOY_JOBS (default `(?i)deploy|migrat|grafana|dashboard|release|rollout`) is the
+regex for deploy job names. Env SHIP_RETRY_BASE_SECONDS (default 1) is the first retry delay.
+Env AIJIRA_URL (default https://aijira.protoapp.xyz) names the Aijira server.
+Exit 0 shipped or no CI, 1 refused or failed.
+"""
+
+from __future__ import annotations
+
+import glob
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+
+_LIB_DIR = os.path.join(os.path.dirname(os.path.realpath(__file__)), "lib")
+if _LIB_DIR not in sys.path:
+    sys.path.insert(0, _LIB_DIR)
+import ship_stamp  # noqa: E402
+
+LOG_LINES = 60
+# Keep in step with the subject pattern in .githooks/commit-msg.
+TYPES = "feat|fix|chore|ci|docs|test|refactor|style|perf|build|revert"
+KEY = r"[A-Z]{2,5}-[1-9][0-9]*"
+SUBJECT_RE = re.compile(r"^(?:%s)\((%s)\)!?: \S" % (TYPES, KEY))
+TICKET_LINE_RE = re.compile(r"^Ticket:(.*)$", re.M)
+# A body line already closing tickets: `Ticket: AB-1` or `Ticket: AB-1, AB-2`.
+BODY_TICKET_RE = re.compile(r"^Ticket:[ \t]*(%s(?:[ \t]*,[ \t]*%s)*)[ \t]*$" % (KEY, KEY), re.M)
+KEY_RE = re.compile(KEY)
+AIJIRA_URL = "https://aijira.protoapp.xyz"
+AIJIRA_TIMEOUT_S = 15
+DEPLOY_JOBS = r"(?i)deploy|migrat|grafana|dashboard|release|rollout"
+BAD_CONCLUSIONS = {"failure", "cancelled", "timed_out", "startup_failure", "action_required", "stale"}
+TRANSIENT_RE = re.compile(r"HTTP 5\d\d|\b50[0234]\b|timed? ?out|timeout|connection reset|unexpected EOF|"
+                          r"TLS handshake", re.I)
+RETRIES = 3
+# gh pr view lists at most this many files; a list this long may be cut short.
+MAX_PR_FILES = 100
+SKIP_STAMPS_NOTE = "ship: SHIP_SKIP_STAMPS is set; stamp checks skipped (selftests only)"
+REVERTS_RE = re.compile(r"^This reverts commit ([0-9a-f]{7,64})\.\s*$", re.M)
+TRAILER_RE = re.compile(r"^[A-Za-z-]+: \S")
+
+
+def die(message: str) -> None:
+    print("ship: " + message, file=sys.stderr)
+    sys.exit(1)
+
+
+def run(cmd: list, cwd: str = None) -> tuple:
+    try:
+        p = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
+    except FileNotFoundError:
+        die("%s: command not found" % cmd[0])
+    return p.returncode, p.stdout, p.stderr
+
+
+def gh(args: list) -> tuple:
+    """`gh ARGS`, retried with backoff while it fails with a transient error (HTTP 5xx, timeout)."""
+    base = float(os.environ.get("SHIP_RETRY_BASE_SECONDS", "1"))
+    for attempt in range(RETRIES):
+        code, out, err = run(["gh", *args])
+        if code == 0 or not TRANSIENT_RE.search(err or out) or attempt == RETRIES - 1:
+            return code, out, err
+        delay = base * (2 ** attempt)
+        print("ship: `gh %s` failed (%s); retrying in %gs" % (" ".join(args[:2]), (err or out).strip()[:120], delay),
+              file=sys.stderr)
+        time.sleep(delay)
+    return code, out, err
+
+
+def gh_json(args: list):
+    code, out, err = gh(args)
+    if code != 0:
+        die("`gh %s` failed: %s" % (" ".join(args[:2]), (err or out).strip()))
+    try:
+        return json.loads(out)
+    except ValueError:
+        die("`gh %s` returned unparsable output" % " ".join(args[:2]))
+
+
+def worktree_of(branch: str):
+    """The local worktree that has BRANCH checked out, or None."""
+    code, out, _ = run(["git", "worktree", "list", "--porcelain"])
+    if code != 0:
+        return None
+    path = None
+    for line in out.splitlines():
+        if line.startswith("worktree "):
+            path = line[len("worktree "):]
+        elif line == "branch refs/heads/" + branch:
+            return path
+    return None
+
+
+def remove_merged_worktree(path: str, branch: str) -> None:
+    """After the merge, remove the linked worktree that had BRANCH checked out, and the local branch.
+
+    Stale worktrees piled up (54 under .claude/worktrees/ in one product), and every recursive search
+    walked them. Never the main worktree, never the one ship runs in, never one with changes."""
+    code, out, _ = run(["git", "worktree", "list", "--porcelain"])
+    paths = [l[len("worktree "):] for l in out.splitlines() if l.startswith("worktree ")] if code == 0 else []
+    here = os.path.realpath(os.getcwd())
+    target = os.path.realpath(path)
+    if not paths or os.path.realpath(paths[0]) == target:
+        return
+    if here == target or here.startswith(target + os.sep):
+        print("ship: %s is this shell's checkout, so it stays; from another checkout, run "
+              "scripts/harness/prune-worktrees --apply" % path, file=sys.stderr)
+        return
+    code, out, _ = run(["git", "status", "--porcelain"], cwd=path)
+    if code != 0 or out.strip():
+        print("ship: %s has uncommitted changes, so it stays" % path, file=sys.stderr)
+        return
+    code, _, err = run(["git", "worktree", "remove", path])
+    if code != 0:
+        print("ship: warning: could not remove the worktree %s: %s" % (path, err.strip()), file=sys.stderr)
+        return
+    run(["git", "branch", "-D", branch])
+    print("ship: removed the merged worktree %s and its local branch %s" % (path, branch))
+
+
+def dirty_or_unpushed(branch: str, head_oid: str) -> str:
+    """A reason the branch is not fully on GitHub, or an empty string."""
+    worktree = worktree_of(branch)
+    if worktree:
+        code, out, _ = run(["git", "status", "--porcelain"], cwd=worktree)
+        if code != 0:
+            return "cannot read git status in %s" % worktree
+        if out.strip():
+            return "uncommitted changes in %s; commit them and push" % worktree
+    code, local, _ = run(["git", "rev-parse", "--verify", "--quiet", "refs/heads/" + branch])
+    if code == 0 and local.strip() != head_oid:
+        return "local %s (%s) differs from the PR head (%s); push it" % (branch, local.strip()[:8], head_oid[:8])
+    return ""
+
+
+def ticket_keys(text: str) -> list:
+    """Keys on `Ticket:` lines, in order, without duplicates. Old commits list several per line."""
+    keys = []
+    for rest in TICKET_LINE_RE.findall(text or ""):
+        keys += KEY_RE.findall(rest)
+    return list(dict.fromkeys(keys))
+
+
+def squash_message(title: str, body: str, commits: list) -> tuple:
+    """(subject, body, keys) of the squash commit; dies when the title breaks the rule."""
+    title = title.strip()
+    m = SUBJECT_RE.match(title)
+    if not m:
+        die("the PR title %r does not match <type>(<KEY>): <subject>, for example "
+            "`feat(ABC-123): add run export`. Edit the title, then run ship again." % title)
+    from_commits = []
+    for c in commits:
+        from_commits += ticket_keys(c.get("messageBody") or "")
+    keys = list(dict.fromkeys([m.group(1)] + from_commits))
+    present = {k for line in BODY_TICKET_RE.findall(body or "") for k in KEY_RE.findall(line)}
+    missing = [k for k in keys if k not in present]
+    text = (body or "").rstrip()
+    if missing:
+        # Trailers must stay in one block at the end, so join an existing block without a gap.
+        last = text.splitlines()[-1] if text else ""
+        sep = "" if not text else "\n" if re.match(r"^[A-Za-z-]+: \S", last) else "\n\n"
+        text += sep + "\n".join("Ticket: " + k for k in missing)
+    return title, text + "\n", list(dict.fromkeys(keys + sorted(present)))
+
+
+def unclaimed(keys: list) -> list:
+    """Problems for keys Aijira does not know or that nobody ever claimed."""
+    base = os.environ.get("AIJIRA_URL", AIJIRA_URL).rstrip("/")
+    problems = []
+    for key in keys:
+        try:
+            with urllib.request.urlopen(base + "/api/public/items/" + key, timeout=AIJIRA_TIMEOUT_S) as resp:
+                item = json.load(resp)
+        except urllib.error.HTTPError as exc:
+            problems.append("%s does not exist in Aijira" % key if exc.code == 404
+                            else "cannot read %s from Aijira (HTTP %s)" % (key, exc.code))
+            continue
+        except (OSError, ValueError) as exc:
+            problems.append("cannot read %s from Aijira (%s)" % (key, exc))
+            continue
+        item = item.get("item", item)
+        if "claim" not in [h.get("action") for h in item.get("history") or []]:
+            problems.append("%s was never claimed; run `scripts/tickets claim %s`" % (key, key))
+    return problems
+
+
+def fetch_for_stamps(root: str, base_ref: str, head_ref: str, head_oid: str) -> list:
+    """Fetch origin/BASE_REF, and the PR head when it is missing locally; return problems."""
+    if not base_ref or base_ref.startswith("-"):
+        return ["gh gave no usable base branch for the PR (%r)" % base_ref]
+    code, _, err = run(["git", "fetch", "--quiet", "--no-tags", "origin",
+                        "+refs/heads/%s:refs/remotes/origin/%s" % (base_ref, base_ref)], cwd=root)
+    if code != 0:
+        return ["cannot fetch the PR base origin/%s: %s; run `git fetch origin %s` and retry"
+                % (base_ref, (err or "").strip() or "exit %d" % code, base_ref)]
+    have = lambda: run(["git", "cat-file", "-e", head_oid + "^{commit}"], cwd=root)[0] == 0  # noqa: E731
+    if not have() and head_ref and not head_ref.startswith("-"):
+        run(["git", "fetch", "--quiet", "--no-tags", "origin",
+             "+refs/heads/%s:refs/remotes/origin/%s" % (head_ref, head_ref)], cwd=root)
+    if not have():
+        run(["git", "fetch", "--quiet", "--no-tags", "origin", head_oid], cwd=root)
+    return []
+
+
+def check_ship_stamps(root: str, head_oid: str, base_ref: str = "main", head_ref: str = "") -> list:
+    """Verify content-fingerprinted gate and QA stamps for HEAD_OID against origin/BASE_REF; return problems.
+
+    Any failure in the stamp code is a refusal with a message, never a traceback."""
+    try:
+        return _check_ship_stamps(root, head_oid, base_ref, head_ref)
+    except Exception as exc:  # noqa: BLE001 - fail closed on anything unexpected
+        return ["cannot verify the ship stamps against origin/%s (%s: %s); run `git fetch origin %s` and retry"
+                % (base_ref, type(exc).__name__, exc, base_ref)]
+
+
+def _check_ship_stamps(root: str, head_oid: str, base_ref: str, head_ref: str) -> list:
+    problems = fetch_for_stamps(root, base_ref, head_ref, head_oid)
+    if problems:
+        return problems
+    base = "origin/" + base_ref
+    try:
+        fps = ship_stamp.fingerprints_commit(root, head_oid, base)
+    except ship_stamp.StampError as exc:
+        return ["%s (base %s)" % (exc, base)]
+    if not fps["product"]:
+        return []
+    if fps["go"] and ship_stamp.read_stamp(root, "go", fps["go"]) is None:
+        problems.append("missing passing Go gate stamp; run scripts/gate --changed --integ before shipping")
+    if fps["frontend"] and ship_stamp.read_stamp(root, "frontend", fps["frontend"]) is None:
+        problems.append("missing passing frontend gate stamp; run scripts/gate frontend before shipping")
+    qa = ship_stamp.read_stamp(root, "qa", fps["product"])
+    qa_meta = (qa.get("meta") or {}) if qa is not None else {}
+    qa_reviewers = qa_meta.get("reviewers")
+    qa_verdict = qa_meta.get("verdict")
+    qa_ok = (
+        qa is not None
+        and isinstance(qa_reviewers, list)
+        and all(isinstance(r, str) for r in qa_reviewers)
+        and ship_stamp.REQUIRED_REVIEWERS.issubset(set(qa_reviewers))
+        and qa_verdict in (None, "APPROVE")
+    )
+    uncovered: list = []
+    if not qa_ok:
+        # Per-slice reviews: range stamps that together cover every product commit also pass.
+        try:
+            _, uncovered = ship_stamp.uncovered_commits(root, head_oid, base)
+            qa_ok = not uncovered
+        except ship_stamp.StampError:
+            uncovered = []
+    if not qa_ok:
+        detail = ""
+        if uncovered:
+            detail = " (%d product commit(s) unreviewed, first %s; scripts/review-stamp --uncovered lists them)" % (
+                len(uncovered), uncovered[0][:12])
+        problems.append(
+            "missing QA review stamp%s; run code-reviewer and test-auditor on main...HEAD, "
+            "then scripts/review-stamp --reviewers code-reviewer,test-auditor" % detail
+        )
+    if problems:
+        hint = "stamps are matched against the diff from %s, fetched just now" % base
+        if base_ref != "main":
+            hint += "; pass --base %s to scripts/gate and scripts/review-stamp" % base
+        else:
+            hint += "; if you stamped against a stale origin/main, run `git fetch origin main` and stamp again"
+        problems.append(hint)
+        problems.append("a merge of %s into the branch, or a rebase onto it, changes the merge-base; if you "
+                        "merged or rebased after stamping, run the gate and the review again" % base)
+    return problems
+
+
+def git_out(root: str, *args: str):
+    """Stripped stdout of `git ARGS` in ROOT, or None when git fails."""
+    code, out, _ = run(["git", *args], cwd=root)
+    return out.strip() if code == 0 else None
+
+
+def patch_id(root: str, old: str, new: str):
+    """`git patch-id --stable` of the diff OLD..NEW; "" for an empty diff, None when git fails.
+
+    --binary puts binary content in the patch, so two different binary edits never match."""
+    try:
+        diff = subprocess.run(["git", "-C", root, "diff", "--binary", "--no-renames", "--no-ext-diff",
+                               "--no-textconv", "--no-color", old, new], capture_output=True)
+        if diff.returncode != 0:
+            return None
+        if not diff.stdout.strip():
+            return ""
+        pid = subprocess.run(["git", "-C", root, "patch-id", "--stable"], input=diff.stdout, capture_output=True)
+    except OSError:
+        return None
+    fields = pid.stdout.split()
+    return fields[0].decode("ascii") if pid.returncode == 0 and fields else None
+
+
+def verified_revert(root: str, head_oid: str, base_ref: str, head_ref: str) -> tuple:
+    """(reverted shas, "") when every PR commit is a verified revert, else ([], why the path does not apply)."""
+    problems = fetch_for_stamps(root, base_ref, head_ref, head_oid)
+    if problems:
+        return [], problems[0]
+    base = "origin/" + base_ref
+    merge_base = git_out(root, "merge-base", head_oid, base)
+    if not merge_base:
+        return [], "cannot resolve the merge-base of the PR head and %s" % base
+    listing = git_out(root, "rev-list", "--reverse", "--parents", "%s..%s" % (merge_base, head_oid))
+    if not listing:
+        return [], "the PR has no commits after the merge-base"
+    reverted = []
+    for line in listing.splitlines():
+        commit, *parents = line.split()
+        short = commit[:12]
+        if len(parents) != 1:
+            return [], "commit %s is a merge commit, not a revert" % short
+        message = git_out(root, "log", "-1", "--format=%B", commit) or ""
+        named = REVERTS_RE.findall(message)
+        if len(named) != 1:
+            return [], ("commit %s is not a revert: its message has no `This reverts commit <sha>.` line" % short
+                        if not named else "commit %s names more than one reverted commit" % short)
+        target = git_out(root, "rev-parse", "--verify", "--quiet", named[0] + "^{commit}")
+        if not target:
+            return [], "commit %s reverts %s, which is not in this repository" % (short, named[0])
+        if run(["git", "merge-base", "--is-ancestor", target, base], cwd=root)[0] != 0:
+            return [], "commit %s reverts %s, which is not on %s" % (short, target[:12], base)
+        if REVERTS_RE.search(git_out(root, "log", "-1", "--format=%B", target) or ""):
+            return [], ("commit %s reverts %s, which is itself a revert; a re-land needs the gate and "
+                        "QA review" % (short, target[:12]))
+        mine = patch_id(root, parents[0], commit)
+        inverse = patch_id(root, target, target + "^")
+        if not mine or mine != inverse:
+            return [], ("the diff of commit %s is not the exact inverse of %s (git patch-id differs)"
+                        % (short, target[:12]))
+        reverted.append(target)
+    return list(dict.fromkeys(reverted)), ""
+
+
+def with_revert_note(body: str, reverted: list, reason: str) -> str:
+    """BODY with a `Stamps skipped` paragraph placed before its closing trailer block."""
+    note = ["Stamps skipped: verified revert of " + ", ".join(reverted),
+            "Revert reason: " + " ".join(reason.split())]
+    lines = body.rstrip("\n").splitlines()
+    cut = len(lines)
+    while cut > 0 and TRAILER_RE.match(lines[cut - 1]):
+        cut -= 1
+    if cut == len(lines) or (cut > 0 and lines[cut - 1].strip()):
+        cut = len(lines)  # no trailer block after a blank line: append at the end
+    head = lines[:cut]
+    while head and not head[-1].strip():
+        head.pop()
+    tail = lines[cut:]
+    out = head + ([""] if head else []) + note + ([""] + tail if tail else [])
+    return "\n".join(out) + "\n"
+
+
+def find_runs(sha: str) -> list:
+    wait = float(os.environ.get("SHIP_WAIT_SECONDS", "120"))
+    poll = float(os.environ.get("SHIP_POLL_SECONDS", "5"))
+    deadline = time.monotonic() + wait
+    seen: list = []
+    while True:
+        code, out, _ = gh(["run", "list", "--branch", "main", "--commit", sha,
+                           "--json", "databaseId,workflowName,status,conclusion"])
+        runs = []
+        if code == 0:
+            try:
+                runs = json.loads(out)
+            except ValueError:
+                runs = []
+        # Workflows start a moment apart; keep polling until the set stops growing.
+        if runs and len(runs) == len(seen):
+            return runs
+        seen = runs
+        if time.monotonic() >= deadline:
+            return seen
+        time.sleep(poll)
+
+
+# --- Workflow push filters -----------------------------------------------------------------------
+# A small, conservative reader for the `on.push` filters of a GitHub workflow. workflow_starts
+# answers True (this push starts the workflow), False (it provably does not) or None (unsure).
+# YAML it does not fully understand is None, so ship then looks for runs as before.
+
+class Unparsable(Exception):
+    pass
+
+
+ANY = ("(?:.*/)?", ".*", "[^/]*")
+
+
+def glob_regex(pattern: str):
+    """GitHub filter-pattern semantics: `*` stays inside one path segment, `**` crosses
+    segments, `?` and `+` repeat the preceding character, `[...]` is a character class."""
+    atoms: list = []
+    i = 0
+    while i < len(pattern):
+        c = pattern[i]
+        if pattern.startswith("**/", i):
+            atoms.append(ANY[0])
+            i += 3
+        elif pattern.startswith("**", i):
+            atoms.append(ANY[1])
+            i += 2
+        elif c == "*":
+            atoms.append(ANY[2])
+            i += 1
+        elif c in "?+":
+            if not atoms or atoms[-1] in ANY:
+                raise Unparsable(pattern)
+            atoms[-1] = "(?:%s)%s" % (atoms[-1], c)
+            i += 1
+        elif c == "[":
+            end = pattern.find("]", i + 1)
+            if end <= i + 1:
+                raise Unparsable(pattern)
+            atoms.append("[" + pattern[i + 1:end].replace("\\", "\\\\") + "]")
+            i = end + 1
+        else:
+            atoms.append(re.escape(c))
+            i += 1
+    return re.compile("".join(atoms) + r"\Z")
+
+
+def filter_includes(patterns: list, value: str) -> bool:
+    """Patterns apply in order and a `!pattern` excludes again: the last match wins."""
+    included = False
+    for p in patterns:
+        negate = p.startswith("!")
+        if glob_regex(p[1:] if negate else p).match(value):
+            included = not negate
+    return included
+
+
+def scalar(text: str) -> str:
+    text = text.strip()
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in "'\"":
+        return text[1:-1]
+    # An unquoted alias, anchor, tag, block or flow marker is YAML this reader does not handle.
+    if not text or text[0] in "*&!|>{[%@`'\"" or ": " in text:
+        raise Unparsable(text)
+    return text
+
+
+def flow_list(text: str) -> list:
+    text = text.strip()
+    if not (text.startswith("[") and text.endswith("]")):
+        raise Unparsable(text)
+    inner = text[1:-1].strip()
+    return [scalar(x) for x in inner.split(",")] if inner else []
+
+
+def strip_comment(line: str) -> str:
+    quote = None
+    for i, c in enumerate(line):
+        if quote:
+            if c == quote:
+                quote = None
+        elif c in "'\"":
+            quote = c
+        elif c == "#" and (i == 0 or line[i - 1] in " \t"):
+            return line[:i].rstrip()
+    return line.rstrip()
+
+
+def indent_of(line: str) -> int:
+    return len(line) - len(line.lstrip(" "))
+
+
+def children(lines: list, start: int, parent_indent: int) -> tuple:
+    """(the lines of the block under a key, the index after it). A block sequence may sit at
+    its key's own indent."""
+    i = start
+    while i < len(lines) and (indent_of(lines[i]) > parent_indent or
+                              (indent_of(lines[i]) == parent_indent and lines[i].lstrip().startswith("- "))):
+        i += 1
+    return lines[start:i], i
+
+
+def parse_list(inline: str, block: list) -> list:
+    if inline:
+        return flow_list(inline) if inline.startswith("[") else [scalar(inline)]
+    items = []
+    for line in block:
+        item = line.strip()
+        if not item.startswith("- "):
+            raise Unparsable(line)
+        items.append(scalar(item[2:]))
+    if not items:
+        raise Unparsable("empty list")
+    return items
+
+
+def mapping(block: list) -> dict:
+    """{key: (inline value, child lines)} for one mapping level."""
+    out: dict = {}
+    if not block:
+        return out
+    level = indent_of(block[0])
+    i = 0
+    while i < len(block):
+        line = block[i]
+        m = re.match(r"^\s*(['\"]?)([\w-]+)\1:(?:\s+(.*))?$", line)
+        if indent_of(line) != level or not m:
+            raise Unparsable(line)
+        sub, i = children(block, i + 1, level)
+        out[m.group(2)] = ((m.group(3) or "").strip(), sub)
+    return out
+
+
+def push_trigger(text: str):
+    """The workflow's `on.push` filters, {} when push has none, None when it has no push trigger."""
+    lines = [l for l in (strip_comment(l) for l in text.splitlines()) if l.strip()]
+    if any("\t" in l[:indent_of(l) + 1] for l in lines):
+        raise Unparsable("tab indent")
+    for i, line in enumerate(lines):
+        m = re.match(r"""^(?:on|'on'|"on"|true):(?:\s+(.*))?$""", line)
+        if not m:
+            continue
+        inline = (m.group(1) or "").strip()
+        block, _ = children(lines, i + 1, 0)
+        if inline:
+            return {} if "push" in parse_list(inline, []) else None
+        if block and block[0].lstrip().startswith("- "):
+            return {} if "push" in parse_list("", block) else None
+        on = mapping(block)
+        if "push" not in on:
+            return None
+        value, sub = on["push"]
+        if not sub and value in ("", "{}", "null", "~"):
+            return {}
+        if value:
+            raise Unparsable(value)
+        filters = {}
+        for key, (inline_list, items) in mapping(sub).items():
+            if key not in ("branches", "branches-ignore", "tags", "tags-ignore", "paths", "paths-ignore"):
+                raise Unparsable(key)
+            filters[key] = parse_list(inline_list, items)
+        return filters
+    raise Unparsable("no top-level `on:`")
+
+
+def workflow_starts(text: str, files: list, branch: str = "main"):
+    """True when a push of FILES to BRANCH starts this workflow, False when it cannot, None when unsure."""
+    try:
+        f = push_trigger(text)
+        if f is None:
+            return False
+        if ("paths" in f and "paths-ignore" in f) or ("branches" in f and "branches-ignore" in f):
+            return None
+        if "branches" in f and not filter_includes(f["branches"], branch):
+            return False
+        if "branches-ignore" in f and filter_includes(f["branches-ignore"], branch):
+            return False
+        if ("tags" in f or "tags-ignore" in f) and "branches" not in f and "branches-ignore" not in f:
+            return False
+        if "paths" in f:
+            return any(filter_includes(f["paths"], p) for p in files)
+        if "paths-ignore" in f:
+            return any(not filter_includes(f["paths-ignore"], p) for p in files)
+        return True
+    except (Unparsable, re.error):
+        return None
+
+
+def no_workflow_matches(files: list) -> bool:
+    """True only when every workflow provably does not start for a push of FILES to main."""
+    if not files or len(files) >= MAX_PR_FILES:
+        return False
+    code, top, _ = run(["git", "rev-parse", "--show-toplevel"])
+    if code != 0:
+        return False
+    paths = sorted(glob.glob(os.path.join(top.strip(), ".github", "workflows", "*.y*ml")))
+    if not paths:
+        return False
+    for path in paths:
+        try:
+            with open(path, encoding="utf-8") as fh:
+                text = fh.read()
+        except (OSError, UnicodeDecodeError):
+            return False
+        if workflow_starts(text, files) is not False:
+            return False
+    return True
+
+
+# --- Watching runs -------------------------------------------------------------------------------
+
+def failed_log(rid: str, job) -> str:
+    """The failed log of one job, else of the whole run."""
+    if job is not None:
+        code, out, _ = gh(["run", "view", "--job", str(job.get("databaseId")), "--log-failed"])
+        if code == 0 and out.strip():
+            return out
+    _, out, _ = gh(["run", "view", rid, "--log-failed"])
+    return out
+
+
+def watch(runs: list, wait_deploy: bool) -> tuple:
+    """Poll the runs until their test jobs finish (every job, with wait_deploy), or one fails.
+    Returns (failures, deploys). A failure is (run id, workflow, job or None, url). A deploy is
+    (workflow, url, jobs still running) for a run whose test jobs passed."""
+    deploy_re = re.compile(os.environ.get("SHIP_DEPLOY_JOBS", DEPLOY_JOBS))
+    poll = float(os.environ.get("SHIP_WATCH_POLL_SECONDS", "15"))
+    todo = {str(r["databaseId"]): r.get("workflowName") or "?" for r in runs}
+    for rid, name in todo.items():
+        print("ship: watching %s (run %s)" % (name, rid), flush=True)
+    deploys = []
+    while True:
+        failures = []
+        for rid in list(todo):
+            name = todo[rid]
+            view = gh_json(["run", "view", rid, "--json", "jobs,status,conclusion,url"])
+            url = view.get("url") or ""
+            jobs = view.get("jobs") or []
+            watched = [j for j in jobs if wait_deploy or not deploy_re.search(j.get("name") or "")]
+            rest = [j for j in jobs if j not in watched]
+            failures += [(rid, name, j, url) for j in watched
+                         if j.get("status") == "completed" and j.get("conclusion") in BAD_CONCLUSIONS]
+            run_done = view.get("status") == "completed"
+            if run_done and view.get("conclusion") in BAD_CONCLUSIONS and not jobs:
+                failures.append((rid, name, None, url))
+            # The jobs API lists a job only once its `needs` finish, so finished test jobs alone can
+            # mean the rest are not listed yet (detect-affected done, tests not created). Exit early
+            # only once a deploy job is listed: deploys need the tests, so every test job is listed.
+            if run_done or (rest and all(j.get("status") == "completed" for j in watched)):
+                del todo[rid]
+                bad = [j.get("name") or "?" for j in rest if j.get("conclusion") in BAD_CONCLUSIONS]
+                if bad:
+                    print("ship: warning: deploy job(s) failed in %s: %s; see %s"
+                          % (name, ", ".join(bad), url or rid), file=sys.stderr)
+                running = [j for j in rest if j.get("status") != "completed"]
+                if running:
+                    deploys.append((name, url, running))
+        if failures or not todo:
+            return failures, deploys
+        time.sleep(poll)
+
+
+def main(argv: list) -> int:
+    if any(a in ("-h", "--help") for a in argv):
+        print(__doc__)
+        return 0
+    wait_deploy = "--wait-deploy" in argv
+    no_ci = "--no-ci" in argv
+    revert_reason = None
+    rest = []
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg == "--revert-reason":
+            if i + 1 >= len(argv):
+                die("--revert-reason needs the reason as its value")
+            revert_reason = argv[i + 1]
+            i += 2
+            continue
+        if arg.startswith("--revert-reason="):
+            revert_reason = arg.split("=", 1)[1]
+        elif arg not in ("--wait-deploy", "--no-ci"):
+            rest.append(arg)
+        i += 1
+    if revert_reason is not None and not revert_reason.strip():
+        die("--revert-reason needs a non-empty reason")
+    target = rest
+    if len(target) > 1 or any(a.startswith("-") for a in target):
+        print(__doc__)
+        return 1
+    pr = gh_json(["pr", "view", *target, "--json", "number,baseRefName,headRefName,headRefOid,state,title,body,commits"])
+    number = str(pr["number"])
+    if pr["state"] != "MERGED":
+        if pr["state"] != "OPEN":
+            die("PR #%s is %s; nothing to merge" % (number, pr["state"]))
+        reason = dirty_or_unpushed(pr["headRefName"], pr["headRefOid"])
+        if reason:
+            die("refusing to merge PR #%s: %s" % (number, reason))
+        subject, body, keys = squash_message(pr.get("title") or "", pr.get("body") or "", pr.get("commits") or [])
+        problems = unclaimed(keys)
+        if problems:
+            die("refusing to merge PR #%s:\n  " % number + "\n  ".join(problems))
+        skip_env = os.environ.get("SHIP_SKIP_STAMPS") == "1"
+        root = ""
+        if revert_reason is not None or not skip_env:
+            code, top, err = run(["git", "rev-parse", "--show-toplevel"])
+            if code != 0 or not top.strip():
+                detail = (err or "").strip()
+                msg = "cannot resolve git repository root for stamp verification"
+                if detail:
+                    msg += ": " + detail
+                die("refusing to merge PR #%s:\n  %s" % (number, msg))
+            root = top.strip()
+        reverted, why_not = [], ""
+        if revert_reason is not None:
+            reverted, why_not = verified_revert(root, pr["headRefOid"], pr.get("baseRefName") or "",
+                                                pr["headRefName"])
+        if reverted:
+            print("ship: --revert-reason: every commit is a verified revert of %s; gate and QA stamp checks "
+                  "skipped" % ", ".join(r[:12] for r in reverted), file=sys.stderr)
+            body = with_revert_note(body, reverted, revert_reason)
+        elif skip_env:
+            print(SKIP_STAMPS_NOTE, file=sys.stderr)
+        else:
+            stamp_problems = check_ship_stamps(root, pr["headRefOid"], pr.get("baseRefName") or "",
+                                               pr["headRefName"])
+            if why_not:
+                note = "the revert path does not apply: %s; stamps were checked as usual" % why_not
+                if stamp_problems:
+                    stamp_problems.insert(0, note)
+                else:
+                    print("ship: " + note, file=sys.stderr)
+            if stamp_problems:
+                die("refusing to merge PR #%s:\n  " % number + "\n  ".join(stamp_problems))
+        # After the merge gh deletes the local branch, which fails when a worktree has it checked out.
+        local = worktree_of(pr["headRefName"])
+        cmd = ["gh", "pr", "merge", number, "--squash", "--subject", subject, "--body", body]
+        code, out, err = run(cmd if local else cmd + ["--delete-branch"])
+        sys.stdout.write(out)
+        if code != 0:
+            state = gh_json(["pr", "view", number, "--json", "state"])["state"]
+            if state != "MERGED":
+                die("gh pr merge failed; the PR is not merged and no check was bypassed:\n" + (err or out).strip())
+            print("ship: merged, but gh reported: " + err.strip(), file=sys.stderr)
+        if local:
+            code, out, err = gh(["api", "-X", "DELETE", "repos/{owner}/{repo}/git/refs/heads/" + pr["headRefName"]])
+            if code != 0 and re.search(r"HTTP 422|Reference does not exist", err or out):
+                pass  # GitHub's auto-delete on merge already removed it
+            elif code != 0:
+                print("ship: warning: could not delete the remote branch %s: %s"
+                      % (pr["headRefName"], (err or out).strip()), file=sys.stderr)
+            else:
+                print("ship: deleted the remote branch %s" % pr["headRefName"])
+            remove_merged_worktree(local, pr["headRefName"])
+
+    sha = ""
+    for _ in range(10):
+        sha = ((gh_json(["pr", "view", number, "--json", "mergeCommit"]).get("mergeCommit")) or {}).get("oid") or ""
+        if sha:
+            break
+        time.sleep(float(os.environ.get("SHIP_POLL_SECONDS", "5")))
+    if not sha:
+        die("PR #%s merged, but GitHub gave no merge commit; find main's run with `gh run list --branch main`" % number)
+    print("ship: PR #%s merged as %s" % (number, sha[:10]))
+
+    if no_ci:
+        print("ship: --no-ci: not watching CI for %s." % sha[:10])
+        return 0
+    files = [f.get("path") for f in (gh_json(["pr", "view", number, "--json", "files"]).get("files") or [])]
+    if no_workflow_matches([f for f in files if f]):
+        print("ship: no workflow matches these paths; no CI for this change.")
+        return 0
+
+    runs = find_runs(sha)
+    if not runs:
+        print("ship: no workflow run started for %s; no CI for this change." % sha[:10])
+        return 0
+
+    failures, deploys = watch(runs, wait_deploy)
+    if failures:
+        for rid, name, job, url in failures:
+            what = "job %s" % (job.get("name") or "?") if job else "the run"
+            log = failed_log(rid, job)
+            print("\n--- %s (run %s): %s failed; last %d log lines ---" % (name, rid, what, LOG_LINES))
+            if url:
+                print(url)
+            print("\n".join(log.splitlines()[-LOG_LINES:]))
+        print("\nship: main's run FAILED: %s" % ", ".join(
+            "%s (%s)%s" % (name, rid, " job " + (job.get("name") or "?") if job else "")
+            for rid, name, job, _ in failures))
+        print("Next step: open a fix card for the failure, or revert the merge commit %s. "
+              "Deploy does not run until the tests pass." % sha[:10])
+        return 1
+    if wait_deploy:
+        print("ship: all %d run(s) on main passed, deploy jobs included." % len(runs))
+        return 0
+    print("ship: the test jobs of all %d run(s) on main passed." % len(runs))
+    for name, url, jobs in deploys:
+        print("ship: %s: deploy continues asynchronously (%s): %s"
+              % (name, ", ".join(j.get("name") or "?" for j in jobs), url))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

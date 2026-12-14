@@ -1,44 +1,40 @@
-# Growth Tools
+# Growth Tools (Meerkat)
 
-Tools for creators to plan, schedule, and auto-publish content across X, LinkedIn, Meta, Threads, TikTok, Pinterest.
+Meerkat watches a founder's GitHub repos, records a video of each change worth announcing, drafts the post with AI, and publishes it to social platforms.
 
-- **App / API**: https://protoapp.xyz
-- **Infra**: https://github.com/OptimusFoundry/base-infra (product stack: `products/protoapp/`)
+- **App and API**: https://meerkat.protoapp.xyz
+- **Infrastructure**: the `infra` repo, in `products/meerkat/`
+- **Guide for coding agents**: [AGENTS.md](AGENTS.md)
 
 ## Layout
 
 ```
 .
-├── base-server/          # Go API (ships as Docker image to ECR 'base-server')
+├── services/core/        # Go API and background workers
+├── database/             # Flyway migrations and the migrator image
 ├── webapp/               # Vite + React SPA
-├── docs/                 # Product & engineering docs
-└── .github/workflows/
-    ├── protoapp-server.yml   # base-server → ECR → ECS service 'api_service'
-    └── protoapp-webapp.yml   # webapp → S3 'protoapp.xyz-webapp' → CloudFront
+├── capture-worker/       # Node worker that records product videos
+├── docs/                 # Product and engineering docs
+├── .harness/             # This product's part of the agent harness
+└── .github/workflows/    # meerkat-server, meerkat-webapp, meerkat-capture-worker
 ```
 
-## How deploys work
+## Deploys
 
-Same pattern as the sibling `launchcamp-stack` repo:
+A push to `main` deploys to production. Each workflow runs only when its paths change. It reads `/meerkat/manifest` from SSM, which Terraform writes, to find the ECR repositories, the ECS cluster, the S3 bucket and the CloudFront distribution.
 
-1. Workflows auth to AWS via OIDC using `PRODUCT_SLUG=protoapp` + `DEPLOY_ROLE` + `AWS_REGION` at the top.
-2. Fetch `/protoapp/manifest` from SSM — JSON written by Terraform containing ECR repo, ECS cluster/service, S3 bucket, CloudFront id, SSM path prefixes, domain.
-3. Deploy steps use those values.
-
-Infra changes (rename a resource, bump task def env) → `terraform apply` in `base-infra/products/protoapp/` → manifest updates automatically → next deploy here picks it up.
+`meerkat-server` runs the migrator as an ECS task before it deploys the API. If a migration fails, the API does not deploy.
 
 ## Local development
 
+The API reads `services/core/env.local`, which is not in git. `services/core/env.local.example` lists the variables.
+
 ```bash
-# API
-cd base-server && make services-up && go run main.go
+# API: starts the database and Kafka, then the server and the Stripe listener
+cd services/core && make dev-up && make dev-run
 
 # Webapp
 cd webapp && npm ci && npm run dev
 ```
 
-`base-server/env.local` contains the full dev env var set. See `base-server/CLAUDE.md` for conventions.
-
-## DB migrations (prod)
-
-Run `base-server/dbmigrator.dockerfile` against the shared RDS through an SSM port-forward. See [base-infra RUNBOOK](https://github.com/OptimusFoundry/base-infra) for the exact sequence.
+To run the CI checks locally, run `scripts/gate all`. Add `--full` to include the store and integration tests, which need Docker.

@@ -1,0 +1,6 @@
+- **Go backend conventions:** [services/core/AGENTS.md](services/core/AGENTS.md)
+- **React frontend conventions:** [webapp/AGENTS.md](webapp/AGENTS.md)
+- **UI design language (authoritative for any frontend change):** quiet (`@optimusfoundry/quiet`) ships its docs in `webapp/vendor/quiet/DESIGN.md` and `webapp/vendor/quiet/docs/guidelines/`. The app uses the built-in `foundry` and `foundry-dark` themes. Template-only patterns are in [webapp/docs/TEMPLATE-PATTERNS.md](webapp/docs/TEMPLATE-PATTERNS.md).
+- **Product docs:** [docs/PRD.md](docs/PRD.md), and [docs/platform-apis/](docs/platform-apis/) for the API of each social platform.
+- **Move to saas-template 2.0:** [the design](docs/superpowers/specs/2026-12-14-template-v2-migration-design.md) lists the seven steps and their order.
+- **Commit message convention:** [COMMITS.md](COMMITS.md). Run `./.githooks/install.sh` one time for each clone.

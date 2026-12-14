@@ -1,0 +1,140 @@
+#!/usr/bin/env python3
+"""Remove stale docker test stacks, from every repo on this machine.
+
+A failed `scripts/gate --full` leaves its stack up for inspection, and a deleted
+worktree leaves its stack behind for good. Nothing removed either, and on
+2026-10-25 eight idle stacks (16 Postgres + Kafka containers) shared 10 CPUs.
+
+A test stack is any compose project started from a docker-compose.test.yml. It
+is stale when its working directory is gone, when none of its containers runs,
+or when its running containers started more than GATE_STALE_HOURS (default 2)
+ago. Removal deletes its containers, volumes and networks by compose label, so
+it needs no compose file.
+
+A stale stack that is still in use stays up: a running db container with a
+client session open in pg_stat_activity, or one whose sessions cannot be read.
+A full gate once removed a stack, up for more than 2 hours, while a job in
+another checkout ran against it.
+
+    scripts/env/test-stack-reap                 # remove stale stacks
+    scripts/env/test-stack-reap --dry-run       # list them only
+    scripts/env/test-stack-reap --keep <name>   # never touch this project
+
+scripts/gate --full runs it while it holds the machine-wide full-gate lock.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+from datetime import datetime, timezone
+
+PROJECT = "com.docker.compose.project"
+CONFIG = "com.docker.compose.project.config_files"
+WORKDIR = "com.docker.compose.project.working_dir"
+SERVICE = "com.docker.compose.service"
+SESSIONS_SQL = ("SELECT count(*) FROM pg_stat_activity "
+                "WHERE backend_type = 'client backend' AND pid <> pg_backend_pid()")
+
+
+def docker(*args: str) -> str:
+    return subprocess.run(["docker", *args], capture_output=True, text=True,
+                          timeout=120, check=True).stdout
+
+
+def started(iso: str) -> datetime:
+    # Docker prints nanoseconds; fromisoformat on 3.9 takes at most microseconds.
+    head, _, frac = iso.rstrip("Z").partition(".")
+    return datetime.fromisoformat(f"{head}.{(frac + '000000')[:6]}").replace(tzinfo=timezone.utc)
+
+
+def test_stacks() -> dict[str, list[dict]]:
+    ids = docker("ps", "-aq", "--filter", f"label={PROJECT}").split()
+    stacks: dict[str, list[dict]] = {}
+    for c in json.loads(docker("inspect", *ids)) if ids else []:
+        labels = c["Config"]["Labels"] or {}
+        if "docker-compose.test.yml" in labels.get(CONFIG, ""):
+            stacks.setdefault(labels[PROJECT], []).append(c)
+    return stacks
+
+
+def stale_reason(containers: list[dict], max_age_h: float) -> str | None:
+    workdir = (containers[0]["Config"]["Labels"] or {}).get(WORKDIR, "")
+    if workdir and not os.path.isdir(workdir):
+        return f"worktree gone ({workdir})"
+    running = [c for c in containers if c["State"]["Running"]]
+    if not running:
+        return "nothing running"
+    now = datetime.now(timezone.utc)
+    age_h = min((now - started(c["State"]["StartedAt"])).total_seconds() for c in running) / 3600
+    if age_h > max_age_h:
+        return f"up {age_h:.1f}h"
+    return None
+
+
+def in_use(containers: list[dict]) -> str | None:
+    """Why a running stack counts as in use, or None when no client holds a database session.
+    A database whose sessions cannot be read counts as in use: a wrong removal costs a job."""
+    dbs = [c for c in containers
+           if (c["Config"]["Labels"] or {}).get(SERVICE) == "db" and c["State"]["Running"]]
+    if not dbs:
+        return None
+    env = dict(e.split("=", 1) for e in dbs[0]["Config"].get("Env") or [] if "=" in e)
+    try:
+        out = docker("exec", dbs[0]["Id"], "psql", "-U", env.get("POSTGRES_USER", "postgres"),
+                     "-d", "postgres", "-tAc", SESSIONS_SQL)
+        sessions = int(out.strip())
+    except (OSError, subprocess.SubprocessError, ValueError) as e:
+        return f"its database sessions could not be read ({str(e).strip() or type(e).__name__})"
+    return f"{sessions} open database session(s)" if sessions > 0 else None
+
+
+def remove(project: str) -> None:
+    label = f"label={PROJECT}={project}"
+    containers = docker("ps", "-aq", "--filter", label).split()
+    if containers:
+        docker("rm", "-f", "-v", *containers)
+    volumes = docker("volume", "ls", "-q", "--filter", label).split()
+    if volumes:
+        docker("volume", "rm", "-f", *volumes)
+    networks = docker("network", "ls", "-q", "--filter", label).split()
+    if networks:
+        docker("network", "rm", *networks)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--keep", action="append", default=[], help="project name to leave alone")
+    args = ap.parse_args()
+    max_age_h = float(os.environ.get("GATE_STALE_HOURS", "2"))
+    try:
+        stacks = test_stacks()
+    except (OSError, subprocess.SubprocessError, ValueError) as e:
+        print(f"test-stack-reap: skipped — {e}", file=sys.stderr)
+        return 0
+    for project, containers in sorted(stacks.items()):
+        if project in args.keep:
+            continue
+        reason = stale_reason(containers, max_age_h)
+        if not reason:
+            continue
+        busy = in_use(containers)
+        if busy:
+            print(f"test-stack-reap: keeping {project} — {reason}, but in use: {busy}", file=sys.stderr)
+            continue
+        print(f"test-stack-reap: {'would remove' if args.dry_run else 'removing'} {project} — {reason}",
+              file=sys.stderr)
+        if not args.dry_run:
+            try:
+                remove(project)
+            except subprocess.SubprocessError as e:
+                print(f"test-stack-reap: could not remove {project} — {e}", file=sys.stderr)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

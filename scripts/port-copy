@@ -1,0 +1,168 @@
+#!/usr/bin/env python3
+"""port-copy — copy the Go files of one package into a package of a card, and rewrite the imports.
+
+    scripts/port-copy --card KEY --from SRC_DIR --to DST_DIR [--map OLD=NEW ...] [--package NAME]
+                      [--tests] [--only GLOB ...] [--force]
+
+A card that moves or copies existing code names the source package in its `### Mirrors`. A builder
+or a test writer runs this script first, and then changes only what differs. It reads less and
+types less than a copy by hand.
+
+- It copies each `.go` file directly in SRC_DIR to DST_DIR. It leaves `_test.go` files out unless
+  `--tests` is given. `--only GLOB` (repeatable) keeps only the matching file names.
+- `--map OLD=NEW` (repeatable) rewrites each import path that is OLD or starts with `OLD/`.
+- `--package NAME` rewrites the `package` clause. An external test package keeps its `_test` suffix.
+- KEY is the card or lane key of `scripts/card-start`. Each written file must be in the scope of
+  that card (scripts/lib/card_scope.py), the same rule that write-scope-guard applies.
+- It does not overwrite a file unless `--force` is given.
+
+Output: one line for each written file, and one line for each file that it left out.
+Exit 0 one or more files written; 1 nothing written; 2 usage, a path out of scope, or a file error.
+Env HARNESS_STATE_DIR overrides .claude/state. Stdlib only.
+"""
+
+from __future__ import annotations
+
+import fnmatch
+import os
+import re
+import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "lib"))
+import card_scope  # noqa: E402
+
+ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+USAGE = __doc__.split("\n\n")[1]
+PACKAGE = re.compile(r"^package\s+(\w+)", re.MULTILINE)
+IMPORT = re.compile(r'"([^"\s]+)"')
+
+
+class UsageError(Exception):
+    pass
+
+
+def parse(argv: list) -> dict:
+    opts = {"card": None, "from": None, "to": None, "map": [], "package": None, "tests": False,
+            "only": [], "force": False}
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg in ("--tests", "--force"):
+            opts[arg[2:]] = True
+            i += 1
+            continue
+        if arg not in ("--card", "--from", "--to", "--map", "--package", "--only") or i + 1 >= len(argv):
+            raise UsageError(f"bad argument: {arg}")
+        value = argv[i + 1]
+        if arg == "--map":
+            if "=" not in value or not all(value.split("=", 1)):
+                raise UsageError("--map needs OLD=NEW")
+            opts["map"].append(tuple(value.split("=", 1)))
+        elif arg == "--only":
+            opts["only"].append(value)
+        else:
+            opts[arg[2:]] = value
+        i += 2
+    if not (opts["card"] and opts["from"] and opts["to"]):
+        raise UsageError("--card, --from and --to are required")
+    return opts
+
+
+def rel_dir(path: str) -> str:
+    full = os.path.realpath(path if os.path.isabs(path) else os.path.join(ROOT, path))
+    if full != ROOT and not full.startswith(ROOT + os.sep):
+        raise UsageError(f"{path} is outside the repository")
+    return os.path.relpath(full, ROOT)
+
+
+def rewrite_imports(text: str, maps: list) -> str:
+    """Rewrite import paths inside the import block or the single-line imports of a Go file."""
+    def swap(match: re.Match) -> str:
+        path = match.group(1)
+        for old, new in maps:
+            if path == old or path.startswith(old + "/"):
+                return f'"{new}{path[len(old):]}"'
+        return match.group(0)
+
+    out, in_block = [], False
+    for line in text.split("\n"):
+        stripped = line.strip()
+        if in_block:
+            if stripped.startswith(")"):
+                in_block = False
+            else:
+                line = IMPORT.sub(swap, line)
+        elif stripped.startswith("import ("):
+            in_block = True
+        elif stripped.startswith("import "):
+            line = IMPORT.sub(swap, line)
+        out.append(line)
+    return "\n".join(out)
+
+
+def rewrite_package(text: str, name: str) -> str:
+    def swap(match: re.Match) -> str:
+        return f"package {name}_test" if match.group(1).endswith("_test") else f"package {name}"
+    return PACKAGE.sub(swap, text, count=1)
+
+
+def main(argv: list) -> int:
+    try:
+        opts = parse(argv)
+        src, dst = rel_dir(opts["from"]), rel_dir(opts["to"])
+    except UsageError as exc:
+        print(f"port-copy: {exc}\n{USAGE}", file=sys.stderr)
+        return 2
+    try:
+        card = card_scope.load_card(opts["card"], ROOT)
+    except (OSError, ValueError) as exc:
+        print(f"port-copy: cannot read the card json of {opts['card']}: {exc}", file=sys.stderr)
+        return 2
+    if card is None:
+        print(f"port-copy: no card json for {opts['card']}; run `scripts/card-start {opts['card']}` first",
+              file=sys.stderr)
+        return 2
+    files, packages = card_scope.card_files(card), card_scope.card_packages(card)
+    src_full = os.path.join(ROOT, src)
+    if not os.path.isdir(src_full):
+        print(f"port-copy: {src} is not a directory", file=sys.stderr)
+        return 2
+    names = sorted(n for n in os.listdir(src_full)
+                   if n.endswith(".go") and os.path.isfile(os.path.join(src_full, n)))
+    written = 0
+    for name in names:
+        if name.endswith("_test.go") and not opts["tests"]:
+            print(f"left out {name}: a test file; give --tests to copy it")
+            continue
+        if opts["only"] and not any(fnmatch.fnmatch(name, g) for g in opts["only"]):
+            continue
+        target = os.path.normpath(os.path.join(dst, name))
+        if not card_scope.allowed(target, files, packages):
+            print(f"port-copy: {target} is outside the scope of {opts['card']}", file=sys.stderr)
+            return 2
+        target_full = os.path.join(ROOT, target)
+        if os.path.exists(target_full) and not opts["force"]:
+            print(f"left out {name}: {target} exists; give --force to replace it")
+            continue
+        try:
+            with open(os.path.join(src_full, name), encoding="utf-8") as fh:
+                text = fh.read()
+            text = rewrite_imports(text, opts["map"])
+            if opts["package"]:
+                text = rewrite_package(text, opts["package"])
+            os.makedirs(os.path.dirname(target_full), exist_ok=True)
+            with open(target_full, "w", encoding="utf-8") as fh:
+                fh.write(text)
+        except OSError as exc:
+            print(f"port-copy: {name}: {exc}", file=sys.stderr)
+            return 2
+        print(f"wrote {target}")
+        written += 1
+    if not written:
+        print("port-copy: nothing written")
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

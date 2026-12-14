@@ -1,0 +1,466 @@
+#!/usr/bin/env python3
+"""Start named Claude Code sessions in new Ghostty panes, next to the pane that calls this script.
+
+Ghostty 1.3+ on macOS has an AppleScript dictionary with a `split` command. This script uses it to
+split a pane and type `claude -n <name> ...` into the new pane's shell. The session name becomes
+the pane title, so other commands find a pane by its name.
+
+    gspawn new <name> [-d right|down|left|up] [-p PROMPT] [-w] [--from PANE] [--focus] [-- CLAUDE_ARGS]
+    gspawn grid <COLS>x<ROWS> <name>... [-p PROMPT] [-w] [--from PANE] [-- CLAUDE_ARGS]
+    gspawn send <PANE> <text>...        # type text into a pane and press Enter ("-" reads stdin)
+    gspawn list                         # every pane: window, tab, id, title (* marks this pane)
+    gspawn self                         # the id of the pane this script runs in
+    gspawn --selftest                   # check the layout, title and quoting logic
+
+PANE is a pane id (a UUID) or a session name. `grid` keeps the calling pane at the top-left cell and
+fills the other cells with new sessions, row by row, then makes the splits equal.
+
+To give a session a task and get its result back, use Claude Code's SendMessage with the session
+name. `send` only types into the pane, so the session cannot reply through it.
+
+How the calling pane is found: Ghostty gives a shell no pane id, and its "focused terminal" is the
+pane you look at, not the pane that runs this script. So the script walks up the process tree to
+the first process with a tty, writes a unique title to that tty, asks Ghostty which pane has that
+title, then writes the old title back. Set GSPAWN_PANE to a pane id to skip this lookup.
+
+Exit 0 on success, 1 when Ghostty or a lookup fails, 2 on a usage error.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import shlex
+import subprocess
+import sys
+import time
+import uuid
+
+DIRECTIONS = ("right", "down", "left", "up")
+NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,47}")
+UUID_RE = re.compile(r"[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}")
+MAX_GRID_SIDE = 4
+
+
+class GspawnError(Exception):
+    """A failure to report to the user, with exit code 1."""
+
+
+# --- Pure logic (covered by --selftest) -------------------------------------------------------
+
+
+def title_matches(title: str, name: str) -> bool:
+    """True if a pane title shows session `name`. Claude Code puts a status glyph before the name."""
+    return re.fullmatch(r"(?:\S )?" + re.escape(name), title) is not None
+
+
+def claude_command(name: str, prompt: str | None, worktree: bool, extra: list[str]) -> str:
+    """The shell line that starts the named session."""
+    argv = ["claude", "-n", name]
+    if worktree:
+        argv += ["--worktree", name]
+    argv += extra
+    if prompt:
+        argv.append(prompt)
+    return shlex.join(argv)
+
+
+def parse_grid(spec: str) -> tuple[int, int]:
+    """Parse "COLSxROWS", for example "2x2"."""
+    match = re.fullmatch(r"([1-9])x([1-9])", spec)
+    if not match:
+        raise ValueError(f"grid must be COLSxROWS, for example 2x2, not {spec!r}")
+    cols, rows = int(match[1]), int(match[2])
+    if cols > MAX_GRID_SIDE or rows > MAX_GRID_SIDE:
+        raise ValueError(f"grid side must be {MAX_GRID_SIDE} or less")
+    return cols, rows
+
+
+def grid_plan(cols: int, rows: int, count: int) -> list[tuple[tuple[int, int], tuple[int, int], str]]:
+    """Return the splits that build the grid, in order, as (new cell, cell to split, direction).
+
+    Cell (0, 0) is the calling pane. New cells fill row by row. Row 0 is built first by splitting
+    right, so each column exists before its lower cells are split down from the cell above.
+    """
+    cells = [(r, c) for r in range(rows) for c in range(cols)][1:]
+    if not 1 <= count <= len(cells):
+        raise ValueError(f"a {cols}x{rows} grid holds 1 to {len(cells)} new sessions, not {count}")
+    filled = cells[:count]
+    plan = [((0, c), (0, c - 1), "right") for (r, c) in filled if r == 0]
+    for c in range(cols):
+        plan += [((r, c), (r - 1, c), "down") for (r, cc) in filled if cc == c and r > 0]
+    return plan
+
+
+def check_names(names: list[str], titles: list[str]) -> None:
+    """Refuse a name that is malformed, repeated, or already the title of an open pane."""
+    for name in names:
+        if not NAME_RE.fullmatch(name):
+            raise ValueError(f"name {name!r} must be 1-48 of A-Z a-z 0-9 . _ - and start with a letter or digit")
+        if UUID_RE.fullmatch(name):
+            raise ValueError(f"name {name!r} looks like a pane id")
+    repeated = sorted({n for n in names if names.count(n) > 1})
+    if repeated:
+        raise ValueError(f"names repeat: {', '.join(repeated)}")
+    taken = [n for n in names if any(title_matches(t, n) for t in titles)]
+    if taken:
+        raise ValueError(f"a pane already has the name: {', '.join(taken)}")
+
+
+# --- Ghostty --------------------------------------------------------------------------------------
+
+
+def osa(script: str, *args: str) -> str:
+    """Run AppleScript. Values go in as `argv`, so they need no quoting."""
+    result = subprocess.run(["osascript", "-", *args], input=script, text=True, capture_output=True)
+    if result.returncode != 0:
+        raise GspawnError(f"Ghostty AppleScript failed: {result.stderr.strip()}")
+    return result.stdout.rstrip("\n")
+
+
+LIST_SCRIPT = """
+on run argv
+  -- Inside the tell block, `tab` names Ghostty's tab class, not the tab character.
+  set sep to character id 9
+  set out to ""
+  tell application "Ghostty"
+    repeat with w in windows
+      repeat with tb in tabs of w
+        repeat with t in terminals of tb
+          set out to out & (id of w) & sep & (index of tb) & sep & (id of t) & sep & (name of t) & linefeed
+        end repeat
+      end repeat
+    end repeat
+  end tell
+  return out
+end run
+"""
+
+SPLIT_SCRIPT = """
+on run argv
+  set anchorId to item 1 of argv
+  set dirName to item 2 of argv
+  set cwd to item 3 of argv
+  set cmd to item 4 of argv
+  tell application "Ghostty"
+    set cfg to new surface configuration
+    set initial working directory of cfg to cwd
+    set initial input of cfg to cmd & return
+    set a to terminal id anchorId
+    if dirName is "right" then
+      set t to split a direction right with configuration cfg
+    else if dirName is "down" then
+      set t to split a direction down with configuration cfg
+    else if dirName is "left" then
+      set t to split a direction left with configuration cfg
+    else
+      set t to split a direction up with configuration cfg
+    end if
+    return id of t
+  end tell
+end run
+"""
+
+SEND_SCRIPT = """
+on run argv
+  tell application "Ghostty"
+    set t to terminal id (item 1 of argv)
+    input text (item 2 of argv) to t
+    delay 0.3
+    send key "enter" to t
+  end tell
+end run
+"""
+
+EQUALIZE_SCRIPT = """
+on run argv
+  tell application "Ghostty" to perform action "equalize_splits" on terminal id (item 1 of argv)
+end run
+"""
+
+FOCUS_SCRIPT = """
+on run argv
+  tell application "Ghostty" to focus terminal id (item 1 of argv)
+end run
+"""
+
+
+_PANES: list[dict[str, str]] | None = None
+
+
+def panes(fresh: bool = False) -> list[dict[str, str]]:
+    """Every pane. Each osascript call costs about 100 ms, so one run reuses the last list unless
+    `fresh` asks for titles that may have changed."""
+    global _PANES
+    if _PANES is None or fresh:
+        rows = []
+        for line in osa(LIST_SCRIPT).splitlines():
+            window, tab, pane_id, title = (line.split("\t", 3) + [""] * 4)[:4]
+            rows.append({"window": window, "tab": tab, "id": pane_id, "title": title})
+        _PANES = rows
+    return _PANES
+
+
+def tty_of(processes: dict[int, tuple[str, int]], pid: int) -> str | None:
+    """The tty of the nearest ancestor of `pid`, itself included, that has one.
+    `processes` maps pid -> (tty, ppid), as `ps -A -o pid=,ppid=,tty=` lists them."""
+    seen = set()
+    while pid > 1 and pid in processes and pid not in seen:
+        seen.add(pid)
+        tty, ppid = processes[pid]
+        if tty not in ("??", "?", "-"):
+            return tty if tty.startswith("/dev/") else f"/dev/{tty}"
+        pid = ppid
+    return None
+
+
+def caller_tty() -> str:
+    # One ps for the whole table instead of one per ancestor.
+    out = subprocess.run(["ps", "-A", "-o", "pid=,ppid=,tty="], text=True, capture_output=True).stdout
+    processes = {}
+    for line in out.splitlines():
+        fields = line.split()
+        if len(fields) == 3 and fields[0].isdigit() and fields[1].isdigit():
+            processes[int(fields[0])] = (fields[2], int(fields[1]))
+    tty = tty_of(processes, os.getpid())
+    if tty is None:
+        raise GspawnError("no tty in the parent processes; run this inside Ghostty or set GSPAWN_PANE")
+    return tty
+
+
+def set_title(tty: str, title: str) -> None:
+    with open(tty, "w") as handle:
+        handle.write(f"\033]2;{title}\007")
+
+
+def self_pane() -> str:
+    if os.environ.get("GSPAWN_PANE"):
+        return os.environ["GSPAWN_PANE"]
+    if os.environ.get("TERM_PROGRAM") != "ghostty":
+        raise GspawnError("TERM_PROGRAM is not ghostty; run this inside Ghostty or set GSPAWN_PANE")
+    tty = caller_tty()
+    before = {p["id"]: p["title"] for p in panes()}
+    found: list[str] = []
+    try:
+        for _ in range(3):
+            marker = f"gspawn-{uuid.uuid4().hex[:12]}"
+            set_title(tty, marker)
+            time.sleep(0.1)
+            found = [p["id"] for p in panes(fresh=True) if p["title"] == marker]
+            if found:
+                break
+    finally:
+        # Never leave the marker as the title. With no pane found the old title is unknown, so
+        # clear it; the shell or Claude Code sets it again.
+        old = before.get(found[0], "") if found else ""
+        set_title(tty, old)
+        for p in _PANES or []:
+            if found and p["id"] == found[0]:
+                p["title"] = old
+    if not found:
+        raise GspawnError("could not find this pane by its title; set GSPAWN_PANE to its id")
+    return found[0]
+
+
+def resolve(ref: str | None) -> str:
+    """A pane id from an id, a session name, or None for the calling pane."""
+    if ref is None:
+        return self_pane()
+    if UUID_RE.fullmatch(ref):
+        return ref.upper()
+    found = [p["id"] for p in panes() if title_matches(p["title"], ref)]
+    if len(found) != 1:
+        raise GspawnError(f"{len(found)} panes have the name {ref!r}; give a pane id from `gspawn list`")
+    return found[0]
+
+
+def split(anchor: str, direction: str, cwd: str, command: str) -> str:
+    return osa(SPLIT_SCRIPT, anchor, direction, cwd, command)
+
+
+# --- Commands -------------------------------------------------------------------------------------
+
+
+def cmd_new(args: argparse.Namespace, extra: list[str]) -> None:
+    check_names([args.name], [p["title"] for p in panes()])
+    anchor = resolve(args.source)
+    pane = split(anchor, args.direction, args.cwd, claude_command(args.name, args.prompt, args.worktree, extra))
+    if not args.focus:
+        osa(FOCUS_SCRIPT, anchor)
+    print(f"{args.name}\t{pane}")
+
+
+def cmd_grid(args: argparse.Namespace, extra: list[str]) -> None:
+    cols, rows = parse_grid(args.spec)
+    plan = grid_plan(cols, rows, len(args.names))
+    check_names(args.names, [p["title"] for p in panes()])
+    anchor = resolve(args.source)
+    ids = {(0, 0): anchor}
+    for (cell, source, direction), name in zip(plan, args.names):
+        command = claude_command(name, args.prompt, args.worktree, extra)
+        ids[cell] = split(ids[source], direction, args.cwd, command)
+        print(f"{name}\t{ids[cell]}", flush=True)
+    osa(EQUALIZE_SCRIPT, anchor)
+    osa(FOCUS_SCRIPT, anchor)
+
+
+def cmd_send(args: argparse.Namespace, _extra: list[str]) -> None:
+    text = sys.stdin.read().rstrip("\n") if args.text == ["-"] else " ".join(args.text)
+    if not text:
+        raise GspawnError("nothing to send")
+    osa(SEND_SCRIPT, resolve(args.pane), text)
+
+
+def cmd_list(_args: argparse.Namespace, _extra: list[str]) -> None:
+    try:
+        me = self_pane()
+    except GspawnError:
+        me = ""
+    for p in panes():
+        mark = "*" if p["id"] == me else " "
+        print(f"{mark} {p['window']}\t{p['tab']}\t{p['id']}\t{p['title']}")
+
+
+def cmd_self(_args: argparse.Namespace, _extra: list[str]) -> None:
+    print(self_pane())
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="gspawn", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--selftest", action="store_true", help="check the pure logic and exit")
+    sub = parser.add_subparsers(dest="command")
+
+    def spawn_options(p: argparse.ArgumentParser) -> None:
+        p.add_argument("-p", "--prompt", help="first prompt for each new session")
+        p.add_argument("-w", "--worktree", action="store_true", help="give each session a git worktree with its name")
+        p.add_argument("--from", dest="source", metavar="PANE", help="pane to split: id or name (default: this pane)")
+        p.add_argument("--cwd", default=os.getcwd(), help="working directory (default: the current one)")
+
+    new = sub.add_parser("new", help="split one pane and start a named session")
+    new.add_argument("name")
+    new.add_argument("-d", "--direction", choices=DIRECTIONS, default="right")
+    new.add_argument("--focus", action="store_true", help="leave focus on the new pane")
+    spawn_options(new)
+    new.set_defaults(run=cmd_new)
+
+    grid = sub.add_parser("grid", help="fill a COLSxROWS grid around this pane with named sessions")
+    grid.add_argument("spec", metavar="COLSxROWS")
+    grid.add_argument("names", nargs="+")
+    spawn_options(grid)
+    grid.set_defaults(run=cmd_grid)
+
+    send = sub.add_parser("send", help="type text into a pane and press Enter (no reply; prefer SendMessage)")
+    send.add_argument("pane")
+    send.add_argument("text", nargs="+")
+    send.set_defaults(run=cmd_send)
+
+    sub.add_parser("list", help="list every pane").set_defaults(run=cmd_list)
+    sub.add_parser("self", help="print the id of this pane").set_defaults(run=cmd_self)
+    return parser
+
+
+# --- Selftest -------------------------------------------------------------------------------------
+
+
+def selftest() -> int:
+    failures: list[str] = []
+
+    def check(label: str, got: object, want: object) -> None:
+        if got != want:
+            failures.append(f"{label}: got {got!r}, want {want!r}")
+
+    def raises(label: str, fn, *a) -> None:
+        try:
+            fn(*a)
+        except ValueError:
+            return
+        failures.append(f"{label}: no ValueError")
+
+    check("title plain", title_matches("grid-test", "grid-test"), True)
+    check("title glyph", title_matches("✳ grid-test", "grid-test"), True)
+    check("title spinner", title_matches("◐ api", "api"), True)
+    check("title prefix only", title_matches("✳ api-v2", "api"), False)
+    check("title regex chars", title_matches("✳ a.b", "a-b"), False)
+
+    check("command bare", claude_command("api", None, False, []), "claude -n api")
+    check(
+        "command full",
+        claude_command("api", "fix the 'x' bug", True, ["--model", "opus"]),
+        "claude -n api --worktree api --model opus 'fix the '\"'\"'x'\"'\"' bug'",
+    )
+
+    check("grid parse", parse_grid("3x2"), (3, 2))
+    raises("grid parse word", parse_grid, "two")
+    raises("grid parse big", parse_grid, "5x1")
+
+    check("grid 2x1", grid_plan(2, 1, 1), [((0, 1), (0, 0), "right")])
+    check("grid 1x3", grid_plan(1, 3, 2), [((1, 0), (0, 0), "down"), ((2, 0), (1, 0), "down")])
+    check(
+        "grid 2x2",
+        grid_plan(2, 2, 3),
+        [((0, 1), (0, 0), "right"), ((1, 0), (0, 0), "down"), ((1, 1), (0, 1), "down")],
+    )
+    check(
+        "grid 3x2 partial",
+        grid_plan(3, 2, 3),
+        [((0, 1), (0, 0), "right"), ((0, 2), (0, 1), "right"), ((1, 0), (0, 0), "down")],
+    )
+    raises("grid too many", grid_plan, 2, 2, 4)
+    raises("grid none", grid_plan, 2, 2, 0)
+    for cols, rows in [(2, 2), (3, 3), (4, 2), (1, 4)]:
+        for count in range(1, cols * rows):
+            built = {(0, 0)}
+            for cell, source, _ in grid_plan(cols, rows, count):
+                if source not in built:
+                    failures.append(f"grid {cols}x{rows}/{count}: {cell} splits {source} before it exists")
+                built.add(cell)
+            check(f"grid {cols}x{rows}/{count} size", len(built), count + 1)
+
+    check_names(["a", "b-2"], ["✳ other"])
+    raises("names bad char", check_names, ["a b"], [])
+    raises("names repeat", check_names, ["a", "a"], [])
+    raises("names taken", check_names, ["api"], ["✳ api"])
+    raises("names uuid", check_names, ["A9FCE470-4B8A-4671-89B7-F94728B4B856"], [])
+
+    table = {50: ("??", 40), 40: ("ttys003", 30), 30: ("ttys001", 1), 60: ("??", 60), 70: ("??", 1)}
+    check("tty self", tty_of(table, 40), "/dev/ttys003")
+    check("tty ancestor", tty_of(table, 50), "/dev/ttys003")
+    check("tty none", tty_of(table, 70), None)
+    check("tty loop", tty_of(table, 60), None)
+    check("tty unknown pid", tty_of(table, 99), None)
+
+    for failure in failures:
+        print(f"FAIL {failure}")
+    print(f"gspawn selftest: {'FAIL' if failures else 'ok'} ({len(failures)} failed)")
+    return 1 if failures else 0
+
+
+def main(argv: list[str]) -> int:
+    extra: list[str] = []
+    if "--" in argv:
+        cut = argv.index("--")
+        argv, extra = argv[:cut], argv[cut + 1 :]
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.selftest:
+        return selftest()
+    if not args.command:
+        parser.print_help()
+        return 2
+    if sys.platform != "darwin":
+        print("gspawn: needs macOS and Ghostty 1.3 or later", file=sys.stderr)
+        return 1
+    try:
+        args.run(args, extra)
+    except ValueError as error:
+        print(f"gspawn: {error}", file=sys.stderr)
+        return 2
+    except (GspawnError, OSError) as error:
+        print(f"gspawn: {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

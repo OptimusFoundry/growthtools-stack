@@ -1,0 +1,838 @@
+#!/usr/bin/env python3
+"""Offline selftest for Planning v2 tools and Aijira v3/v2 compatibility.
+
+Covers:
+  - AC1: scripts/plan-recon (Go packages, owners.yml, next migration, routes/hooks, symbol callers)
+  - AC2: scripts/plan-dag (Go import-driven Depends-on, parallel package overlap, cycles, waves.py reuse)
+  - Wiring Rule 1: scripts/waves (v3 ?view=summary / batch-get + v2 fallback)
+  - AC3: scripts/plan-lint --fragments (offline & server rules sync, plan-dag, callers, lean 5-section cards)
+  - AC4: scripts/plan-assemble (lean cards, structured fields, blueprint sync, v2 fallback, card-start compat)
+  - AC5: scripts/tickets (--view, --slice, batch-patch, blueprint, template {card,blueprint,gate}, v2 fallback)
+
+Exit 0 when every check passes, 1 on any failure. Python 3 stdlib only.
+"""
+
+from __future__ import annotations
+
+import http.server
+import json
+import os
+import socketserver
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.parse
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent.parent
+SCRIPTS = ROOT / "scripts"
+PYTHON = sys.executable
+
+FAILURES: list[str] = []
+
+
+def check(name: str, ok: bool, detail: str = "") -> None:
+    if ok:
+        print(f"ok   {name}")
+    else:
+        print(f"FAIL {name}")
+        if detail:
+            for line in str(detail).splitlines()[:10]:
+                print(f"     {line}")
+        FAILURES.append(name)
+
+
+def run(cmd: list[str], cwd: Path, env: dict | None = None) -> subprocess.CompletedProcess:
+    full_env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
+    if env:
+        for k, v in env.items():
+            if v is None:
+                full_env.pop(k, None)
+            else:
+                full_env[k] = v
+    return subprocess.run(cmd, cwd=str(cwd), capture_output=True, text=True, env=full_env, timeout=60)
+
+
+class StubServer:
+    """Minimal threaded HTTP stub for offline Aijira v3 and pre-v3 server tests."""
+
+    def __init__(self):
+        self.routes: dict[tuple[str, str], object] = {}
+        self.requests: list[dict] = []
+        parent = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def _handle(self, method: str):
+                length = int(self.headers.get("Content-Length") or 0)
+                raw = self.rfile.read(length) if length else b""
+                parsed_body = None
+                if raw:
+                    try:
+                        parsed_body = json.loads(raw.decode("utf-8"))
+                    except ValueError:
+                        parsed_body = raw.decode("utf-8", errors="replace")
+                parsed_url = urllib.parse.urlsplit(self.path)
+                req_rec = {
+                    "method": method,
+                    "path": parsed_url.path,
+                    "query": parsed_url.query,
+                    "full_path": self.path,
+                    "body": parsed_body,
+                }
+                parent.requests.append(req_rec)
+
+                target = parent.routes.get((method, self.path))
+                if target is None:
+                    target = parent.routes.get((method, parsed_url.path))
+                if target is None:
+                    status, resp = 404, {"code": "NOT_FOUND", "error": f"not found: {self.path}"}
+                elif callable(target):
+                    status, resp = target(req_rec)
+                else:
+                    status, resp = target
+
+                if isinstance(resp, bytes):
+                    data = resp
+                    ctype = "text/markdown; charset=utf-8"
+                elif isinstance(resp, str):
+                    data = resp.encode("utf-8")
+                    ctype = "text/markdown; charset=utf-8"
+                else:
+                    data = json.dumps(resp).encode("utf-8")
+                    ctype = "application/json"
+                self.send_response(status)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def do_GET(self):
+                self._handle("GET")
+
+            def do_POST(self):
+                self._handle("POST")
+
+            def do_PATCH(self):
+                self._handle("PATCH")
+
+            def do_DELETE(self):
+                self._handle("DELETE")
+
+        self._srv = socketserver.ThreadingTCPServer(("127.0.0.1", 0), Handler)
+        self._srv.daemon_threads = True
+        self.url = f"http://127.0.0.1:{self._srv.server_address[1]}"
+        self._thread = threading.Thread(target=self._srv.serve_forever, daemon=True)
+        self._thread.start()
+
+    def close(self):
+        self._srv.shutdown()
+        self._srv.server_close()
+
+
+def make_synthetic_go_repo(base: Path) -> Path:
+    """Create a small synthetic Go + webapp repo for plan-recon, plan-dag, and plan-lint tests."""
+    repo = base / "repo"
+    (repo / "services/core/internal/store").mkdir(parents=True)
+    (repo / "services/core/internal/handler").mkdir(parents=True)
+    (repo / "services/core/internal/workers/ingest").mkdir(parents=True)
+    (repo / "services/core/tests/testenv").mkdir(parents=True)
+    (repo / "services/core/tests/integ").mkdir(parents=True)
+    (repo / "contracts/widgets").mkdir(parents=True)
+    (repo / "platform/log").mkdir(parents=True)
+    (repo / "database/migrations").mkdir(parents=True)
+    (repo / "webapp/src/routes").mkdir(parents=True)
+    (repo / "webapp/src/hooks").mkdir(parents=True)
+    (repo / "webapp/e2e").mkdir(parents=True)
+    (repo / "tests").mkdir(parents=True)
+    (repo / "scripts").mkdir(parents=True)
+    (repo / ".github/workflows").mkdir(parents=True)
+    (repo / ".claude/skills/demo-rules").mkdir(parents=True)
+    (repo / ".claude/agents").mkdir(parents=True)
+    (repo / "docs/briefs").mkdir(parents=True)
+
+    (repo / "contracts/widgets/go.mod").write_text("module example.com/contracts/widgets\n\ngo 1.22\n", encoding="utf-8")
+    (repo / "contracts/widgets/types.go").write_text(
+        "package widgets\n\n// TargetSymbol contract type\ntype WidgetDTO struct{ ID string }\n",
+        encoding="utf-8",
+    )
+    (repo / "platform/log/log.go").write_text("// TargetSymbol logger\npackage log\n", encoding="utf-8")
+    (repo / "services/core/go.mod").write_text(
+        "module example.com/core\n\ngo 1.22\n\n"
+        "require example.com/contracts/widgets v0.0.0\n\n"
+        "replace example.com/contracts/widgets => ../../contracts/widgets\n",
+        encoding="utf-8",
+    )
+    (repo / "services/core/internal/store/store.go").write_text(
+        'package store\n\nimport "example.com/contracts/widgets"\n\n'
+        "type Widget struct{ ID string }\n\n"
+        "func TargetSymbol() Widget { _ = widgets.WidgetDTO{}; return Widget{} }\n",
+        encoding="utf-8",
+    )
+    (repo / "services/core/internal/store/store_test.go").write_text(
+        "package store\n\nimport \"testing\"\n\nfunc TestTargetSymbol(t *testing.T) {}\n",
+        encoding="utf-8",
+    )
+    (repo / "services/core/internal/handler/api.go").write_text(
+        'package handler\n\nimport "example.com/core/internal/store"\n\n'
+        'type Router struct{}\nfunc (r *Router) GET(p string) {}\n'
+        'func Register(r *Router) { _ = store.TargetSymbol(); r.GET("/api/widgets") }\n',
+        encoding="utf-8",
+    )
+    (repo / "services/core/internal/workers/ingest/consumer.go").write_text(
+        "package ingest\n\nfunc NewConsumer() {}\n",
+        encoding="utf-8",
+    )
+    (repo / "services/core/tests/testenv/fake.go").write_text(
+        "package testenv\n\ntype FakeUpstream struct{}\nfunc NewFakeUpstream() *FakeUpstream { return nil }\n",
+        encoding="utf-8",
+    )
+    (repo / "services/core/tests/integ/api_test.go").write_text(
+        '//go:build integration\n\npackage integ_test\n\n'
+        'import (\n\t"testing"\n\t"example.com/core/tests/testenv"\n)\n\n'
+        'func TestIntegAPI(t *testing.T) { _ = testenv.NewFakeUpstream() }\n',
+        encoding="utf-8",
+    )
+    (repo / "database/owners.yml").write_text("core:\n  - widgets\n  - accounts\n", encoding="utf-8")
+    (repo / "database/migrations/V0001__init.sql").write_text("CREATE TABLE accounts (id uuid);\n", encoding="utf-8")
+    (repo / "database/migrations/V0002__widgets.sql").write_text("CREATE TABLE widgets (id uuid);\n", encoding="utf-8")
+    (repo / "webapp/src/routes/widgets.tsx").write_text("export function WidgetsPage() { return null; }\n", encoding="utf-8")
+    (repo / "webapp/src/hooks/useWidgets.ts").write_text("// TargetSymbol hook\nexport function useWidgets() { return []; }\n", encoding="utf-8")
+    (repo / "webapp/e2e/widgets.spec.ts").write_text("// calls TargetSymbol\n", encoding="utf-8")
+    (repo / "tests/integration.go").write_text("// TargetSymbol integration test\n", encoding="utf-8")
+    (repo / "scripts/check-widgets.sh").write_text("# TargetSymbol helper\n", encoding="utf-8")
+    (repo / ".github/workflows/ci.yml").write_text("# runs TargetSymbol check\n", encoding="utf-8")
+    (repo / ".claude/skills/demo-rules/SKILL.md").write_text(
+        "# Demo Rules\n\n- **S-1** — Always scope queries by account_id.\n",
+        encoding="utf-8",
+    )
+    (repo / ".claude/agents/routing.yml").write_text(
+        "layers:\n  db: backend-builder\n  api: backend-builder\n  fe: frontend-builder\n",
+        encoding="utf-8",
+    )
+    (repo / "docs/briefs/widgets.md").write_text(
+        "# Widgets Brief\n\n## Acceptance checks\n- [ ] AC1: Store widget\n- [ ] AC2: Serve widget\n",
+        encoding="utf-8",
+    )
+    return repo
+
+
+def test_plan_recon(repo: Path):
+    t0 = time.monotonic()
+    res = run(
+        [PYTHON, str(SCRIPTS / "plan-recon"), "--root", str(repo), "--symbols", "TargetSymbol", "--json"],
+        cwd=ROOT,
+    )
+    elapsed = time.monotonic() - t0
+    check("plan-recon exits 0 in under 15s", res.returncode == 0 and elapsed < 15.0, f"{elapsed:.2f}s {res.stderr}")
+    data = json.loads(res.stdout) if res.returncode == 0 else {}
+    pkg_dirs = {p["dir"] for p in data.get("go_packages", [])}
+    check(
+        "plan-recon lists Go packages from go list",
+        "services/core/internal/store" in pkg_dirs and "services/core/internal/handler" in pkg_dirs,
+        str(pkg_dirs),
+    )
+    check("plan-recon reads database/owners.yml", "widgets" in (data.get("table_owners", {}).get("core") or []), str(data.get("table_owners")))
+    check("plan-recon computes next migration V0003", data.get("migrations", {}).get("next") == "V0003", str(data.get("migrations")))
+    wiring = data.get("wiring", {})
+    check(
+        "plan-recon collects routes, consumers, testenv, and webapp routes/hooks",
+        any("/api/widgets" in r for r in wiring.get("backend_routes", []))
+        and "services/core/internal/workers/ingest/consumer.go" in wiring.get("consumers", [])
+        and any("FakeUpstream" in f for f in wiring.get("testenv_fakes", []))
+        and "webapp/src/routes/widgets.tsx" in wiring.get("webapp_routes", [])
+        and "webapp/src/hooks/useWidgets.ts" in wiring.get("webapp_hooks", []),
+        str(wiring),
+    )
+    store_pkg = next((p for p in data.get("go_packages", []) if p["dir"] == "services/core/internal/store"), {})
+    check(
+        "plan-recon preserves cross-module internal_imports",
+        "example.com/contracts/widgets" in (store_pkg.get("internal_imports") or []),
+        str(store_pkg.get("internal_imports")),
+    )
+    callers = set(data.get("callers", {}).get("TargetSymbol", []))
+    expected_callers = {
+        "services/core/internal/store/store.go",
+        "services/core/internal/handler/api.go",
+        "contracts/widgets/types.go",
+        "platform/log/log.go",
+        "tests/integration.go",
+        "scripts/check-widgets.sh",
+        ".github/workflows/ci.yml",
+        "webapp/src/hooks/useWidgets.ts",
+        "webapp/e2e/widgets.spec.ts",
+    }
+    check(
+        "plan-recon sweeps symbol callers across services/, platform/, contracts/, tests/, scripts/, .github/, webapp/src/, webapp/e2e/",
+        expected_callers.issubset(callers),
+        f"missing={expected_callers - callers}",
+    )
+    md_res = run(
+        [PYTHON, str(SCRIPTS / "plan-recon"), "--root", str(repo), "--symbols", "TargetSymbol"],
+        cwd=ROOT,
+    )
+    check("plan-recon markdown output has Fact Sheet and Callers", md_res.returncode == 0 and "# Repo Fact Sheet" in md_res.stdout and "### Callers" in md_res.stdout, md_res.stdout)
+
+
+def test_plan_dag(repo: Path):
+    cards_file = repo / "cards.json"
+    # 1. Derive Go import-driven edge: handler imports store -> B2 requires B1
+    cards_file.write_text(json.dumps({
+        "cards": [
+            {"id": "B1", "packages": ["services/core/internal/store"], "depends_on": []},
+            {"id": "B2", "packages": ["services/core/internal/handler"], "depends_on": []},
+        ]
+    }), encoding="utf-8")
+    res = run([PYTHON, str(SCRIPTS / "plan-dag"), "--cards-json", str(cards_file), "--root", str(repo), "--json"], cwd=ROOT)
+    data = json.loads(res.stdout) if res.stdout.strip() else {}
+    check(
+        "plan-dag derives Go import-driven Depends-on and waves via waves.py",
+        res.returncode == 0 and data.get("derived_deps", {}).get("B2") == ["B1"] and data.get("waves") == [["B1"], ["B2"]],
+        res.stdout + res.stderr,
+    )
+
+    # 2. --check rejects missing Go import-driven Depends-on
+    res_check = run([PYTHON, str(SCRIPTS / "plan-dag"), "--cards-json", str(cards_file), "--root", str(repo), "--check"], cwd=ROOT)
+    check("plan-dag --check fails when import-driven Depends-on is missing", res_check.returncode == 1 and "B2 imports a Go package owned by B1" in res_check.stderr, res_check.stderr)
+
+    # 3. --check passes when Depends-on includes B1
+    cards_file.write_text(json.dumps({
+        "cards": [
+            {"id": "B1", "packages": ["services/core/internal/store"], "depends_on": []},
+            {"id": "B2", "packages": ["services/core/internal/handler"], "depends_on": ["B1"]},
+        ]
+    }), encoding="utf-8")
+    res_ok = run([PYTHON, str(SCRIPTS / "plan-dag"), "--cards-json", str(cards_file), "--root", str(repo), "--check"], cwd=ROOT)
+    check("plan-dag --check passes when import-driven Depends-on is present", res_ok.returncode == 0, res_ok.stderr)
+
+    # 4. Rejects parallel package overlap
+    cards_file.write_text(json.dumps({
+        "cards": [
+            {"id": "B1", "packages": ["services/core/internal/store"], "depends_on": []},
+            {"id": "B2", "packages": ["services/core/internal/store"], "depends_on": []},
+        ]
+    }), encoding="utf-8")
+    res_ov = run([PYTHON, str(SCRIPTS / "plan-dag"), "--cards-json", str(cards_file), "--root", str(repo)], cwd=ROOT)
+    check("plan-dag rejects parallel package overlaps", res_ov.returncode == 1 and "parallel package overlap" in res_ov.stderr, res_ov.stderr)
+
+    # 5. Fails on dependency cycle
+    cards_file.write_text(json.dumps({
+        "cards": [
+            {"id": "B1", "packages": ["services/core/internal/store"], "depends_on": ["B2"]},
+            {"id": "B2", "packages": ["services/core/internal/handler"], "depends_on": ["B1"]},
+        ]
+    }), encoding="utf-8")
+    res_cyc = run([PYTHON, str(SCRIPTS / "plan-dag"), "--cards-json", str(cards_file), "--root", str(repo)], cwd=ROOT)
+    check("plan-dag fails on dependency cycles", res_cyc.returncode == 1 and "dependency cycle" in res_cyc.stderr, res_cyc.stderr)
+
+    # 6. Captures XTestImports and //go:build integration packages
+    cards_file.write_text(json.dumps({
+        "cards": [
+            {"id": "B1", "packages": ["services/core/tests/testenv"], "depends_on": []},
+            {"id": "B2", "packages": ["services/core/tests/integ"], "depends_on": []},
+        ]
+    }), encoding="utf-8")
+    res_integ = run([PYTHON, str(SCRIPTS / "plan-dag"), "--cards-json", str(cards_file), "--root", str(repo), "--check"], cwd=ROOT)
+    check(
+        "plan-dag captures XTestImports and //go:build integration dependencies",
+        res_integ.returncode == 1 and "B2 imports a Go package owned by B1" in res_integ.stderr,
+        res_integ.stderr,
+    )
+
+
+def test_waves_v3_and_v2_fallback(stub: StubServer, repo: Path):
+    env = {"AIJIRA_URL": stub.url, "AIJIRA_PRODUCT": "acme", "AIJIRA_AGENT": "selftest"}
+
+    # The real Aijira summary has packages and depends_on, but no body, extra_files or tests. Each card
+    # needs its full ticket, or its files are lost.
+    def summary(key, pkg, deps=()):
+        return {"key": key, "kind": "task", "status": "ready", "shape": "store", "packages": [pkg], "depends_on": list(deps)}
+
+    def full(item, *paths, tests=()):
+        listed = "".join(f"- `{p}`\n" for p in paths)
+        rows = "".join(f"| `{t}` | x |\n" for t in tests)
+        return (200, {**item, "extra_files": [], "body": f"## Package\n`{item['packages'][0]}`\n\n## Files\n{listed}\n"
+                                                         f"## Key tests\n| Name | Proves |\n|---|---|\n{rows}"})
+
+    s4 = summary("ACM-4", "services/core/internal/store")
+    s5 = summary("ACM-5", "services/core/internal/handler")
+    s6 = summary("ACM-6", "services/core/internal/workers")
+    details = {
+        ("GET", "/api/public/items/ACM-4"): full(s4, "services/core/api.go", tests=["TestStore"]),
+        ("GET", "/api/public/items/ACM-5"): full(s5, "services/core/api.go", tests=["TestHandler"]),
+        ("GET", "/api/public/items/ACM-6"): full(s6),
+    }
+    stub.requests.clear()
+    stub.routes = {("GET", "/api/public/items/ACM-3/children?view=summary"): (200, [s4, s5, s6]), **details}
+    res = run([PYTHON, str(SCRIPTS / "waves"), "--epic", "ACM-3"], cwd=repo, env=env)
+    check(
+        "waves --epic reads the Files of a card whose summary has packages, and separates a shared file",
+        res.returncode == 0 and "wave 1: ACM-4 ACM-6" in res.stdout and "wave 2: ACM-5" in res.stdout,
+        res.stdout + res.stderr,
+    )
+
+    # scripts/lanes reads the cards the same way: without the full ticket, a lane loses its files and
+    # its tests, and then skips the test writer.
+    state = repo / "lanes-state"
+    res_ln = run([PYTHON, str(SCRIPTS / "lanes"), "start", "--name", "sum", "--epic", "ACM-3"], cwd=repo,
+                 env={**env, "HARNESS_STATE_DIR": str(state), "LANES_ROOT": str(repo)})
+    saved = state / "lanes/sum.json"
+    cards = json.loads(saved.read_text())["cards"] if saved.exists() else {}
+    check(
+        "lanes start gets the files and tests of a card from a summary without them",
+        res_ln.returncode == 0 and cards.get("ACM-4", {}).get("files") == ["services/core/api.go"]
+        and cards["ACM-4"]["tests"] == ["TestStore"] and cards["ACM-5"]["tests"] == ["TestHandler"],
+        res_ln.stdout + res_ln.stderr + json.dumps(cards),
+    )
+
+    # A card that is done or canceled is skipped, so its full ticket is not read.
+    stub.requests.clear()
+    stub.routes = {("GET", "/api/public/items/ACM-3/children?view=summary"): (200, [{**s4, "status": "done"}, s6]),
+                   ("GET", "/api/public/items/ACM-6"): full(s6)}
+    res_done = run([PYTHON, str(SCRIPTS / "waves"), "--epic", "ACM-3"], cwd=repo, env=env)
+    check("waves does not read the full ticket of a done card",
+          res_done.returncode == 0 and "wave 1: ACM-6" in res_done.stdout
+          and not any(r["path"] == "/api/public/items/ACM-4" for r in stub.requests), res_done.stdout + res_done.stderr)
+
+    # v3 key list uses POST /api/public/items/batch-get with view=summary and ItemRef depends_on
+    dep = summary("ACM-5", "services/core/internal/handler",
+                  [{"key": "ACM-4", "title": "Store", "kind": "task", "status": "ready"}])
+    stub.requests.clear()
+    stub.routes = {("POST", "/api/public/items/batch-get"): (200, {"items": [s4, dep], "missing": []}),
+                   ("GET", "/api/public/items/ACM-4"): full(s4), ("GET", "/api/public/items/ACM-5"): full(dep)}
+    res_bg = run([PYTHON, str(SCRIPTS / "waves"), "ACM-4", "ACM-5"], cwd=repo, env=env)
+    used_bg = any(r["path"] == "/api/public/items/batch-get" and (r["body"] or {}).get("view") == "summary" for r in stub.requests)
+    check(
+        "waves KEY... uses v3 batch-get?view=summary",
+        res_bg.returncode == 0 and used_bg and "wave 1: ACM-4" in res_bg.stdout and "wave 2: ACM-5" in res_bg.stdout,
+        res_bg.stdout + res_bg.stderr,
+    )
+
+    # Pre-v3 fallback (404 on /children and /batch-get -> falls back to v2 GET + markdown parsing)
+    stub.requests.clear()
+    stub.routes = {
+        ("GET", "/api/public/items/ACM-3"): (200, {"key": "ACM-3", "kind": "epic", "children": [{"key": "ACM-4"}, {"key": "ACM-5"}]}),
+        ("GET", "/api/public/items/ACM-4"): (200, {"key": "ACM-4", "kind": "task", "status": "ready", "body": "## Package\nservices/core/internal/store\n\n## Files\n- `services/core/internal/store/a.go`\n", "blocked_by": []}),
+        ("GET", "/api/public/items/ACM-5"): (200, {"key": "ACM-5", "kind": "task", "status": "ready", "body": "## Package\nservices/core/internal/store\n\n## Files\n- `services/core/internal/store/b.go`\n", "blocked_by": []}),
+    }
+    res_fb = run([PYTHON, str(SCRIPTS / "waves"), "--epic", "ACM-3"], cwd=repo, env=env)
+    check(
+        "waves falls back cleanly to v2 GET + markdown on pre-v3 server",
+        res_fb.returncode == 0 and "wave 1: ACM-4" in res_fb.stdout and "wave 2: ACM-5" in res_fb.stdout,
+        res_fb.stdout + res_fb.stderr,
+    )
+
+
+def test_plan_lint_fragments(stub: StubServer, repo: Path):
+    env = {"AIJIRA_URL": stub.url, "AIJIRA_PRODUCT": "acme", "AIJIRA_AGENT": "selftest"}
+    frags = repo / "docs/plans/.fragments/demo"
+    frags.mkdir(parents=True, exist_ok=True)
+    head = """# Widgets — Tech Plan
+
+**Epic:** ACM-3   **Brief:** docs/briefs/widgets.md   **Scope:** backend-only
+
+## Tickets
+| Ticket | Epic | Layer | Depends-on | AC refs | Status |
+|--------|------|-------|-----------|---------|--------|
+| B1 | ACM-3 | db | — | AC1 | Todo |
+| B2 | ACM-3 | api | B1 | AC2 | Todo |
+
+## Slices
+| Slice | Goal | Tickets |
+|---|---|---|
+| S1 | Widgets | B1, B2 |
+
+## Shared contract
+### Entities
+`widgets`: id uuid
+### Callers
+- `services/core/internal/store/store.go` — B1
+- `services/core/internal/handler/api.go` — B2
+- `tests/integration.go` — unchanged: signature stays compatible
+"""
+    db_frag = """## B1 — Store: widget lookup
+**Rules:** demo-rules:S-1
+**Shape:** store
+
+### Goal
+Update widget store lookup.
+
+### Package
+services/core/internal/store
+
+### Files
+- `services/core/internal/store/store.go`
+- `services/core/internal/store/store_test.go`
+
+### Mirrors
+`services/core/internal/store/store.go#TargetSymbol`, `services/core/internal/store/store_test.go#TestTargetSymbol`
+
+### Contract
+Contract refs: Entities
+
+### Behavior
+1. TargetSymbol: return Widget scoped to account.
+
+### Key tests
+| name | setup | helpers | call | expect |
+|---|---|---|---|---|
+| TestTargetSymbol | seed | SetupTestStore | TargetSymbol() | ok |
+
+### Acceptance
+| AC | outcome | proven by |
+|---|---|---|
+| AC1 | Store returns widget | TestTargetSymbol |
+"""
+    api_frag = """## B2 — Handler: widget endpoint
+**Rules:** demo-rules:S-1
+**Shape:** handler
+
+### Goal
+Serve widget endpoint.
+
+### Package
+services/core/internal/handler
+
+### Files
+- `services/core/internal/handler/api.go`
+
+### Mirrors
+`services/core/internal/store/store.go#TargetSymbol`, `services/core/internal/store/store_test.go#TestTargetSymbol`
+
+### Behavior
+1. Register: wire GET /api/widgets.
+
+### Key tests
+| name | setup | helpers | call | expect |
+|---|---|---|---|---|
+| TestRegister | none | NewTestRouter | GET /api/widgets | 200 |
+
+### Acceptance
+| AC | outcome | proven by |
+|---|---|---|
+| AC2 | Handler serves widget | TestRegister |
+"""
+    (frags / "_head.md").write_text(head, encoding="utf-8")
+    (frags / "db.md").write_text(db_frag, encoding="utf-8")
+    (frags / "api.md").write_text(api_frag, encoding="utf-8")
+
+    # 1. Clean pass with server rules JSON sync
+    stub.requests.clear()
+    stub.routes = {
+        ("GET", "/api/public/rules?format=json"): (200, {
+            "rules": [{"name": "diff_or_function_body", "severity": "error"}],
+            "shapes": ["contract", "store", "handler", "migration"],
+        }),
+    }
+    res = run([PYTHON, str(SCRIPTS / "plan-lint"), "--fragments", "demo", "--root", str(repo)], cwd=ROOT, env=env)
+    fetched_rules = any(r["full_path"] == "/api/public/rules?format=json" for r in stub.requests)
+    check(
+        "plan-lint --fragments passes lean 5-section cards and syncs /api/public/rules?format=json",
+        res.returncode == 0 and fetched_rules,
+        res.stdout + res.stderr,
+    )
+
+    # 2. Offline mode passes without contacting Aijira
+    res_off = run([PYTHON, str(SCRIPTS / "plan-lint"), "--fragments", "demo", "--root", str(repo), "--offline"], cwd=ROOT, env={"AIJIRA_URL": "http://127.0.0.1:1"})
+    check("plan-lint --fragments --offline works without Aijira", res_off.returncode == 0, res_off.stdout + res_off.stderr)
+
+    # 3. Catches missing Go import-driven Depends-on via plan-dag
+    (frags / "_head.md").write_text(head.replace("| B2 | ACM-3 | api | B1 |", "| B2 | ACM-3 | api | — |"), encoding="utf-8")
+    res_dag = run([PYTHON, str(SCRIPTS / "plan-lint"), "--fragments", "demo", "--root", str(repo), "--offline"], cwd=ROOT)
+    check("plan-lint --fragments catches missing Go import Depends-on", res_dag.returncode == 1 and "plan-dag:" in res_dag.stdout, res_dag.stdout)
+
+    # 4. Catches unmapped caller under ### Callers
+    (frags / "_head.md").write_text(head + "- `scripts/check-widgets.sh` — TODO\n", encoding="utf-8")
+    res_cal = run([PYTHON, str(SCRIPTS / "plan-lint"), "--fragments", "demo", "--root", str(repo), "--offline"], cwd=ROOT)
+    check("plan-lint --fragments catches unmapped caller in ### Callers", res_cal.returncode == 1 and "scripts/check-widgets.sh" in res_cal.stdout, res_cal.stdout)
+
+    # 5. Catches Go function body in card (diff_or_function_body)
+    (frags / "_head.md").write_text(head, encoding="utf-8")
+    (frags / "api.md").write_text(api_frag + "\nfunc BadInline() {\n}\n", encoding="utf-8")
+    res_fn = run([PYTHON, str(SCRIPTS / "plan-lint"), "--fragments", "demo", "--root", str(repo), "--offline"], cwd=ROOT)
+    check("plan-lint --fragments catches diff_or_function_body", res_fn.returncode == 1 and "diff_or_function_body" in res_fn.stdout, res_fn.stdout)
+    (frags / "api.md").write_text(api_frag, encoding="utf-8")
+
+
+def test_plan_assemble_and_card_start(stub: StubServer, repo: Path):
+    env = {"AIJIRA_URL": stub.url, "AIJIRA_PRODUCT": "acme", "AIJIRA_AGENT": "selftest"}
+    # Copy scripts/plan-assemble and scripts/lib into repo so plan-assemble resolves ROOT=repo cleanly
+    import shutil
+    shutil.copy(SCRIPTS / "plan-assemble", repo / "scripts/plan-assemble")
+    shutil.copy(SCRIPTS / "card-start", repo / "scripts/card-start")
+    shutil.copytree(SCRIPTS / "lib", repo / "scripts/lib", dirs_exist_ok=True)
+    (repo / "docs/plans").mkdir(parents=True, exist_ok=True)
+
+    # v3 server: blueprint sync runs AFTER batch succeeds and preserves existing acs[] and slices[]
+    existing_acs = [{"id": "AC1", "text": "Store widget", "slice": "S1", "proven_by": []}]
+    existing_slices = [{"id": "S1", "goal": "Widgets", "deploy_order": 1, "status": "active", "gates": []}]
+    stub.requests.clear()
+    stub.routes = {
+        ("GET", "/api/public/items/ACM-3"): (200, {
+            "key": "ACM-3", "kind": "epic", "status": "backlog", "product": "acme",
+            "blueprint": "old blueprint", "blueprint_version": 1,
+            "acs": existing_acs, "slices": existing_slices,
+        }),
+        ("PATCH", "/api/agent/items/ACM-3/blueprint"): (200, {"item": {"key": "ACM-3", "blueprint_version": 2}}),
+        ("POST", "/api/agent/products/acme/items/batch"): (201, {
+            "items": [
+                {"ref": "B1", "key": "ACM-4", "version": 1},
+                {"ref": "B2", "key": "ACM-5", "version": 1},
+            ],
+            "warnings": [],
+        }),
+    }
+    res = run([PYTHON, str(repo / "scripts/plan-assemble"), "demo", "--out", "docs/plans/demo.md", "--keep"], cwd=repo, env=env)
+    paths_order = [r["path"] for r in stub.requests]
+    batch_reqs = [r for r in stub.requests if r["path"] == "/api/agent/products/acme/items/batch"]
+    bp_reqs = [r for r in stub.requests if r["path"] == "/api/agent/items/ACM-3/blueprint"]
+    b1 = (batch_reqs[0]["body"]["items"][0]) if batch_reqs else {}
+    bp_after_batch = (
+        "/api/agent/products/acme/items/batch" in paths_order
+        and "/api/agent/items/ACM-3/blueprint" in paths_order
+        and paths_order.index("/api/agent/products/acme/items/batch") < paths_order.index("/api/agent/items/ACM-3/blueprint")
+    )
+    check(
+        "plan-assemble syncs Epic Blueprint AFTER batch, preserves acs/slices, and sends structured fields",
+        res.returncode == 0
+        and len(bp_reqs) == 1
+        and bp_after_batch
+        and (bp_reqs[0]["body"] or {}).get("acs") == existing_acs
+        and (bp_reqs[0]["body"] or {}).get("slices") == existing_slices
+        and b1.get("shape") == "store"
+        and b1.get("slice") == "S1"
+        and b1.get("packages") == ["services/core/internal/store"]
+        and b1.get("contract_version") == 2
+        and "services/core/internal/store/store.go#TargetSymbol" in (b1.get("mirrors") or [])
+        and "## Mirror code" not in b1.get("body", "")
+        and "`widgets`: id uuid" not in b1.get("body", ""),
+        res.stderr + json.dumps(b1),
+    )
+
+    # Atomicity: when POST /items/batch fails, PATCH /blueprint MUST NOT be called
+    (repo / "docs/plans/demo.md").unlink()
+    stub.requests.clear()
+    stub.routes[("POST", "/api/agent/products/acme/items/batch")] = (400, {"code": "BATCH_FAILED", "error": "bad", "details": {"errors": []}})
+    res_fail = run([PYTHON, str(repo / "scripts/plan-assemble"), "demo", "--out", "docs/plans/demo.md", "--keep"], cwd=repo, env=env)
+    check(
+        "plan-assemble does not mutate Epic Blueprint when POST /items/batch fails",
+        res_fail.returncode == 3 and not any(r["path"] == "/api/agent/items/ACM-3/blueprint" for r in stub.requests),
+        str([r["path"] for r in stub.requests]),
+    )
+
+    # Verify scripts/card-start works cleanly on the lean assembled card body INCLUDING ## Key tests!
+    pkg_file = repo / "card-pkg.md"
+    pkg_file.write_text(f"# ACM-4 — {b1.get('title', '')}\n\n{b1.get('body', '')}\n", encoding="utf-8")
+    state_dir = repo / "state"
+    cs_res = run(
+        [PYTHON, str(repo / "scripts/card-start"), "ACM-4"],
+        cwd=repo,
+        env={"CARD_START_PACKAGE_FILE": str(pkg_file), "HARNESS_STATE_DIR": str(state_dir)},
+    )
+    card_json = json.loads((state_dir / "cards/ACM-4.json").read_text(encoding="utf-8")) if (state_dir / "cards/ACM-4.json").is_file() else {}
+    check(
+        "scripts/card-start parses packages, files, and ## Key tests from lean assembled cards",
+        cs_res.returncode == 0
+        and card_json.get("packages") == ["services/core/internal/store"]
+        and "services/core/internal/store/store.go" in (card_json.get("files") or [])
+        and card_json.get("tests") == ["TestTargetSymbol"],
+        cs_res.stderr + json.dumps(card_json),
+    )
+
+    # Pre-v3 server fallback: /items/batch rejects unknown v3 fields on first attempt, accepts stripped v2 payload
+    if (repo / "docs/plans/demo.md").exists():
+        (repo / "docs/plans/demo.md").unlink()
+    stub.requests.clear()
+    attempts = {"n": 0}
+
+    def batch_v2_only(req):
+        attempts["n"] += 1
+        items = (req["body"] or {}).get("items") or []
+        if any("contract_version" in it or "packages" in it for it in items):
+            return 400, {"code": "BAD_REQUEST", "error": "unknown field contract_version"}
+        return 201, {
+            "items": [
+                {"ref": "B1", "key": "ACM-4", "version": 1},
+                {"ref": "B2", "key": "ACM-5", "version": 1},
+            ],
+            "warnings": [],
+        }
+
+    stub.routes = {
+        ("GET", "/api/public/items/ACM-3"): (200, {"key": "ACM-3", "kind": "epic", "status": "backlog", "product": "acme"}),
+        ("POST", "/api/agent/products/acme/items/batch"): batch_v2_only,
+    }
+    res_v2 = run([PYTHON, str(repo / "scripts/plan-assemble"), "demo", "--out", "docs/plans/demo.md", "--keep"], cwd=repo, env=env)
+    check(
+        "plan-assemble falls back to v2 payload when pre-v3 server rejects structured fields",
+        res_v2.returncode == 0 and attempts["n"] == 2,
+        f"attempts={attempts['n']} stderr={res_v2.stderr}",
+    )
+
+
+def test_tickets_v3_and_v2_fallback(stub: StubServer, repo: Path):
+    env = {"AIJIRA_URL": stub.url, "AIJIRA_PRODUCT": "acme", "AIJIRA_AGENT": "selftest"}
+    tcli = [PYTHON, str(SCRIPTS / "tickets")]
+    products_route = ("GET", "/api/public/products"), (200, [{"slug": "acme", "code": "ACM"}])
+
+    # 1. show --epic --view critic --slice S1 (real Aijira v3: bare JSON array + list of {name, body} sections)
+    stub.requests.clear()
+    stub.routes = {
+        products_route[0]: products_route[1],
+        ("GET", "/api/public/items/ACM-3/children?view=critic&slice=S1"): (200, [{
+            "key": "ACM-4", "kind": "task", "title": "Store widget", "status": "ready",
+            "slice": "S1", "layer": "db", "shape": "store", "packages": ["services/core/internal/store"],
+            "depends_on": [], "ac_refs": ["AC1"], "version": 1,
+            "sections": [
+                {"name": "Goal", "body": "Store widget."},
+                {"name": "Acceptance", "body": "AC1 passes."},
+            ],
+        }]),
+    }
+    res_txt = run([*tcli, "show", "--epic", "ACM-3", "--view", "critic", "--slice", "S1"], cwd=repo, env=env)
+    res_js = run([*tcli, "--json", "show", "--epic", "ACM-3", "--view", "critic", "--slice", "S1"], cwd=repo, env=env)
+    check(
+        "tickets show --epic --view critic renders real Aijira v3 list-shaped sections",
+        res_txt.returncode == 0 and "## Goal" in res_txt.stdout and "Store widget." in res_txt.stdout
+        and res_js.returncode == 0 and '"name": "Goal"' in res_js.stdout,
+        res_txt.stdout + res_txt.stderr,
+    )
+
+    # 1b. show --epic --view builder uses single-call /children?view=builder and preserves full body
+    stub.requests.clear()
+    stub.routes = {
+        products_route[0]: products_route[1],
+        ("GET", "/api/public/items/ACM-3/children?view=builder"): (200, [{
+            "key": "ACM-4", "kind": "task", "title": "Store widget", "status": "ready",
+            "version": 1, "rules": [], "body": "## Goal\nStore.\n\n## Package\nservices/core/internal/store\n",
+        }]),
+    }
+    res_b = run([*tcli, "show", "--epic", "ACM-3", "--view", "builder"], cwd=repo, env=env)
+    check(
+        "tickets show --epic --view builder uses /children?view=builder and prints full body",
+        res_b.returncode == 0 and "## Package" in res_b.stdout and "services/core/internal/store" in res_b.stdout,
+        res_b.stdout + res_b.stderr,
+    )
+
+    # 2. show --epic --view critic fallback on pre-v3 server (404 on /children)
+    stub.requests.clear()
+    stub.routes = {
+        products_route[0]: products_route[1],
+        ("GET", "/api/public/items/ACM-3"): (200, {"key": "ACM-3", "kind": "epic", "children": [{"key": "ACM-4"}]}),
+        ("GET", "/api/public/items/ACM-4"): (200, {
+            "key": "ACM-4", "kind": "task", "title": "Legacy card", "status": "ready", "version": 2,
+            "body": "**Shape:** store\n\n## Goal\nLegacy goal.\n\n## Mirror code\n```go\nfunc x(){}\n```\n\n## Acceptance\nAC1.\n",
+        }),
+    }
+    res_fb = run([*tcli, "--json", "show", "--epic", "ACM-3", "--view", "critic"], cwd=repo, env=env)
+    check(
+        "tickets show --epic --view critic falls back to v2 and strips Mirror code",
+        res_fb.returncode == 0 and "Legacy goal." in res_fb.stdout and "func x()" not in res_fb.stdout,
+        res_fb.stdout + res_fb.stderr,
+    )
+
+    # 3. next --slice S1 --ignore-package-locks (v3 + v2 fallback)
+    stub.requests.clear()
+    stub.routes = {
+        products_route[0]: products_route[1],
+        ("GET", "/api/agent/next?scope=ACM-3&slice=S1&ignore_package_locks=true"): (200, [
+            {"key": "ACM-4", "kind": "task", "layer": "db", "agent": "backend-builder", "slice": "S1", "title": "Store widget"},
+        ]),
+    }
+    res_n = run([*tcli, "next", "ACM-3", "--slice", "S1", "--ignore-package-locks"], cwd=repo, env=env)
+    check(
+        "tickets next sends --slice and --ignore-package-locks",
+        res_n.returncode == 0 and "ACM-4" in res_n.stdout and "[S1]" in res_n.stdout,
+        res_n.stdout + res_n.stderr,
+    )
+
+    # 4. batch-patch --file --dry-run
+    patch_file = repo / "patches.json"
+    patch_file.write_text(json.dumps({"patches": [{"key": "ACM-4", "version": 1, "patch_sections": {"Goal": "Updated."}}]}), encoding="utf-8")
+    stub.requests.clear()
+    stub.routes = {
+        products_route[0]: products_route[1],
+        ("POST", "/api/agent/products/acme/items/batch-patch?dry_run=true"): (200, {
+            "items": [{"key": "ACM-4", "version": 2, "warnings": []}],
+            "dry_run": True,
+        }),
+    }
+    res_bp = run([*tcli, "batch-patch", "--file", str(patch_file), "--dry-run"], cwd=repo, env=env)
+    check(
+        "tickets batch-patch --dry-run calls v3 endpoint",
+        res_bp.returncode == 0 and "[dry-run] ACM-4 v2" in res_bp.stderr,
+        res_bp.stdout + res_bp.stderr,
+    )
+
+    # 5. blueprint read and write (preserves existing acs[] and slices[] when omitted)
+    bp_file = repo / "blueprint.md"
+    bp_file.write_text("# Epic Blueprint\n\n## Shared contract\n", encoding="utf-8")
+    existing_acs = [{"id": "AC1", "text": "Keep me", "slice": "S1", "proven_by": []}]
+    existing_slices = [{"id": "S1", "goal": "Core", "deploy_order": 1, "status": "active", "gates": []}]
+    stub.requests.clear()
+    stub.routes = {
+        products_route[0]: products_route[1],
+        ("GET", "/api/public/items/ACM-3"): (200, {
+            "key": "ACM-3", "kind": "epic", "blueprint": "# BP", "blueprint_version": 1,
+            "acs": existing_acs, "slices": existing_slices,
+        }),
+        ("PATCH", "/api/agent/items/ACM-3/blueprint"): (200, {"item": {"key": "ACM-3", "blueprint_version": 2}}),
+    }
+    res_br = run([*tcli, "blueprint", "ACM-3"], cwd=repo, env=env)
+    res_bw = run([*tcli, "blueprint", "ACM-3", "--version", "1", "--file", str(bp_file)], cwd=repo, env=env)
+    patch_reqs = [r for r in stub.requests if r["method"] == "PATCH" and r["path"] == "/api/agent/items/ACM-3/blueprint"]
+    check(
+        "tickets blueprint reads and patches Epic Blueprint while preserving acs[] and slices[]",
+        res_br.returncode == 0 and "# BP" in res_br.stdout
+        and res_bw.returncode == 0 and "blueprint v2" in res_bw.stderr
+        and len(patch_reqs) == 1
+        and (patch_reqs[0]["body"] or {}).get("acs") == existing_acs
+        and (patch_reqs[0]["body"] or {}).get("slices") == existing_slices,
+        res_br.stdout + res_bw.stderr + json.dumps(patch_reqs),
+    )
+
+    # 6. template {card, blueprint, gate} with pre-v3 fallback
+    stub.requests.clear()
+    stub.routes = {
+        products_route[0]: products_route[1],
+        ("GET", "/api/public/templates/card?format=body&shape=contract"): (200, "**Shape:** contract\n\n## Goal\n"),
+    }
+    res_tc = run([*tcli, "template", "card", "--shape", "contract"], cwd=repo, env=env)
+    res_tb = run([*tcli, "template", "blueprint"], cwd=repo, env=env)
+    res_tg = run([*tcli, "template", "gate"], cwd=repo, env=env)
+    check(
+        "tickets template supports card(--shape), blueprint, and gate with pre-v3 fallback",
+        res_tc.returncode == 0 and "**Shape:** contract" in res_tc.stdout
+        and res_tb.returncode == 0 and "Epic Blueprint" in res_tb.stdout
+        and res_tg.returncode == 0 and "## Acceptance" in res_tg.stdout,
+        res_tc.stderr + res_tb.stderr + res_tg.stderr,
+    )
+
+
+def main() -> int:
+    stub = StubServer()
+    try:
+        with tempfile.TemporaryDirectory(prefix="planning-v2-selftest-") as tmp:
+            repo = make_synthetic_go_repo(Path(tmp))
+            test_plan_recon(repo)
+            test_plan_dag(repo)
+            test_waves_v3_and_v2_fallback(stub, repo)
+            test_plan_lint_fragments(stub, repo)
+            test_plan_assemble_and_card_start(stub, repo)
+            test_tickets_v3_and_v2_fallback(stub, repo)
+    finally:
+        stub.close()
+
+    if FAILURES:
+        print(f"\n{len(FAILURES)} failure(s)", file=sys.stderr)
+        return 1
+    print("planning-v2-selftest: PASS")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

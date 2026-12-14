@@ -1,0 +1,14 @@
+# This product's routing. harness-sync merges it over foundry-harness .claude/agents/routing.base.yml
+# and writes .claude/agents/routing.yml. A map merges key by key and this file wins; a list keeps
+# the base items and adds these. Use the parsing subset described in routing.base.yml.
+
+heads:
+  node: node-service-code-editor
+  capture: node-service-code-editor
+
+paths:
+  owned:
+    services/core: backend-builder
+    database/migrations: backend-builder
+    webapp: frontend-builder
+    capture-worker: node-service-code-editor

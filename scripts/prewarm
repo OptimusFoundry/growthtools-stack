@@ -1,0 +1,174 @@
+#!/usr/bin/env python3
+"""Warm an epic worktree while plan-writer runs, so the first builders start with no cold start.
+
+    scripts/prewarm            # everything below, in parallel
+    scripts/prewarm --no-stack # skip the docker test stack
+
+feature-flow starts this in the background before it dispatches plan-writer. Planning takes
+15 minutes or more, and these steps cost the first slice several minutes when they run late:
+- stack:  `make test-up` (Postgres, Kafka, Flyway) in each service whose Makefile has a
+          `test-up` target, one service at a time. `scripts/gate --integ` and integration
+          `scripts/check` runs need the stack.
+- go:     in every Go module, `go vet ./...`, then `go test -exec true -run '^$' ./...`. The
+          second command compiles and links every test binary, and `-exec true` keeps them from
+          running, so no TestMain touches a database. In each service with a tests/ folder, it
+          does the same with `-tags=integration ./tests/...`. A new worktree path misses the
+          shared build cache until it compiles once.
+- stubs:  each service's integration stubs (tests/testenv/cmd/buildstubs), built into the
+          cache that `scripts/gate --integ` and `scripts/check` reuse.
+- webapp: `npm ci --prefer-offline` when webapp/node_modules is missing. Builders cannot
+          install packages, and `scripts/check` skips a frontend folder without them.
+
+Each step that does not apply (no services/core Makefile, no Go module, no webapp/) is skipped.
+A failed step prints its last lines. Exit status: 0 every step passed or was skipped, 1 a step
+failed. A failure here blocks nothing: the gate reports the same problem later.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import subprocess
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+_LIB_DIR = os.path.join(os.path.dirname(os.path.realpath(__file__)), "lib")
+if _LIB_DIR not in sys.path:
+    sys.path.insert(0, _LIB_DIR)
+
+ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+TAIL = 10
+STEP_TIMEOUT_S = 1800
+
+
+def run(label: str, cmd: list[str], cwd: str) -> tuple[str, bool, str]:
+    start = time.monotonic()
+    try:
+        p = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=STEP_TIMEOUT_S)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return label, False, str(exc)
+    took = f"{time.monotonic() - start:.0f}s"
+    if p.returncode == 0:
+        return label, True, took
+    tail = "\n".join((p.stdout + p.stderr).strip().splitlines()[-TAIL:])
+    return label, False, f"exit {p.returncode} after {took}\n{tail}"
+
+
+def go_modules(root: str) -> list[str]:
+    try:
+        import affected
+        return affected.find_modules(root)
+    except Exception:  # noqa: BLE001 - fall back to a plain walk
+        return sorted(os.path.relpath(d, root) for d, _s, f in os.walk(root)
+                      if "go.mod" in f and "/." not in d and "node_modules" not in d)
+
+
+COMPILE_TESTS = ["go", "test", "-exec", "true", "-run", "^$", "-count", "1"]
+
+
+def go_services(root: str) -> list:
+    try:
+        import services
+    except ImportError:
+        return []
+    try:
+        return list(services.services(root))
+    except Exception:  # noqa: BLE001 - a layout problem is the gate's to report; warm what is on disk
+        return [services.Service(name) for name in services.discovered(root)]
+
+
+def warm_go(root: str, modules: list[str], svcs: list) -> tuple[str, bool, str]:
+    # One command at a time: parallel builds fight over the same CPUs and cache locks.
+    failed = []
+    start = time.monotonic()
+    cmds = []
+    for mod in modules:
+        cmds.append((f"go:{mod}", ["go", "vet", "./..."], mod))
+        cmds.append((f"go-test:{mod}", COMPILE_TESTS + ["./..."], mod))
+    for svc in svcs:
+        if os.path.isdir(os.path.join(root, svc.tests)):
+            cmds.append((f"go-integ:{svc.name}", COMPILE_TESTS + ["-tags=integration", "./tests/..."], svc.root))
+    for label, cmd, where in cmds:
+        label, ok, detail = run(label, cmd, os.path.join(root, where))
+        if not ok:
+            failed.append(f"{label}: {detail}")
+    took = f"{time.monotonic() - start:.0f}s"
+    if failed:
+        return "go", False, "\n".join(failed)
+    return "go", True, f"{len(modules)} module(s), {took}"
+
+
+def make_targets(makefile: str) -> set[str]:
+    try:
+        with open(makefile, encoding="utf-8") as f:
+            return {line.split(":", 1)[0].strip() for line in f if ":" in line and not line.startswith(("\t", " ", "#"))}
+    except OSError:
+        return set()
+
+
+def warm_stack(root: str, svcs: list) -> tuple[str, bool, str]:
+    dirs = [svc.root for svc in svcs] or ["services/core"]
+    dirs = [d for d in dirs if "test-up" in make_targets(os.path.join(root, d, "Makefile"))]
+    failed, done = [], []
+    for d in dirs:
+        label, ok, detail = run(f"stack:{d}", ["make", "test-up"], os.path.join(root, d))
+        (done if ok else failed).append(f"{label}: {detail}" if not ok else d)
+    if failed:
+        return "stack", False, "\n".join(failed)
+    return "stack", True, ", ".join(done) or "no test-up target"
+
+
+def warm_stubs(root: str, svcs: list) -> tuple[str, bool, str]:
+    try:
+        import stubs
+    except ImportError:
+        return "stubs", True, "skipped (no stubs library)"
+    failed, built = [], []
+    for svc in svcs:
+        if not svc.has_stubs(root):
+            continue
+        _dir, err = stubs.build(root, svc.root, dict(os.environ))
+        if err:
+            failed.append(f"stubs:{svc.name}: " + "\n".join(err[-TAIL:]))
+        else:
+            built.append(svc.name)
+    if failed:
+        return "stubs", False, "\n".join(failed)
+    return "stubs", True, ", ".join(built) or "none"
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="prewarm", description=__doc__.split("\n\n")[0])
+    ap.add_argument("--no-stack", action="store_true", help="skip the docker test stack")
+    args = ap.parse_args(argv)
+
+    jobs = []
+    svcs = go_services(ROOT)
+    if not args.no_stack:
+        targets = [svc.root for svc in svcs] or ["services/core"]
+        if any("test-up" in make_targets(os.path.join(ROOT, d, "Makefile")) for d in targets):
+            jobs.append(lambda: warm_stack(ROOT, svcs))
+    modules = go_modules(ROOT)
+    if modules:
+        jobs.append(lambda: warm_go(ROOT, modules, svcs))
+    if any(svc.has_stubs(ROOT) for svc in svcs):
+        jobs.append(lambda: warm_stubs(ROOT, svcs))
+    web = os.path.join(ROOT, "webapp")
+    if os.path.isfile(os.path.join(web, "package.json")) and not os.path.isdir(os.path.join(web, "node_modules")):
+        jobs.append(lambda: run("webapp", ["npm", "ci", "--prefer-offline", "--no-audit", "--no-fund"], web))
+    if not jobs:
+        print("prewarm: nothing to warm")
+        return 0
+
+    with ThreadPoolExecutor(max_workers=len(jobs)) as pool:
+        results = list(pool.map(lambda job: job(), jobs))
+    failed = False
+    for label, ok, detail in results:
+        print(f"{'PASS' if ok else 'FAIL'}  {label}  {detail}")
+        failed |= not ok
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

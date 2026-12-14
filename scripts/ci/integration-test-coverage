@@ -1,0 +1,261 @@
+#!/usr/bin/env python3
+"""Check that a moved integration test keeps the HTTP statuses and error codes of the one it replaces.
+
+    scripts/ci/integration-test-coverage --base <ref> --map <ledger.tsv> <domain-dir>
+
+The ledger is the PR's row ledger: tab-separated `old file, old test function, new file, new
+test function`, plus an optional fifth column listing comma-separated statuses or codes the
+new test no longer asserts itself because a fixture builder now does (a setup POST's 201,
+say); blank and `#` lines are skipped, and a first row starting `old file` is a header.
+<domain-dir> must be under the tests/ of a service that .harness/config.json declares
+(scripts/lib/services.py). Old files are paths under that service's tests/ (a repo-relative
+services/<svc>/tests/... path also works) and are read at <ref> with `git show`. New files are
+relative to <domain-dir>.
+
+For each row the old function body yields every http.Status* name, every 3-digit status
+passed to RequireStatus/AssertStatus/AssertStatusCode or set in an expectedStatus/wantStatus/
+expectStatus field, and every UPPER_SNAKE string literal (error codes). The new function must
+contain all of them. Exit 0 ok, 1 on a missing status or code or an unfound function, 2 on usage.
+
+Status-reason coverage per row remains a reviewed per-PR ledger; this catches dropped
+statuses and codes mechanically.
+"""
+
+from __future__ import annotations
+
+import http
+import importlib.machinery
+import importlib.util
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+SCRIPTS = Path(__file__).resolve().parent
+ROOT = SCRIPTS.parent.parent
+sys.path.insert(0, str(SCRIPTS.parent / "lib"))
+import services  # noqa: E402
+
+CODE = re.compile(r"^[A-Z][A-Z0-9]*(_[A-Z0-9]+)+$")
+STATUS_CALLS = {"RequireStatus": 0, "AssertStatus": 0, "AssertStatusCode": 2}
+STATUS_FIELDS = frozenset({"expectedStatus", "wantStatus", "expectStatus"})
+GO_ONLY_STATUSES = {
+    "StatusRequestEntityTooLarge": 413,
+    "StatusRequestURITooLong": 414,
+    "StatusRequestedRangeNotSatisfiable": 416,
+    "StatusUnprocessableEntity": 422,
+    "StatusTeapot": 418,
+}
+
+
+def load_lint():
+    sys.dont_write_bytecode = True
+    loader = importlib.machinery.SourceFileLoader("integration_test_lint", str(SCRIPTS / "integration-test-lint"))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[loader.name] = module
+    loader.exec_module(module)
+    return module
+
+
+def status_table() -> dict:
+    table = {}
+    for status in http.HTTPStatus:
+        table["Status" + re.sub(r"[^A-Za-z0-9]", "", status.phrase)] = int(status)
+    table.update(GO_ONLY_STATUSES)
+    return table
+
+
+def call_args(lint, body: list, open_idx: int) -> list:
+    close = lint.closing(body, open_idx)
+    if close < 0:
+        return []
+    args: list = []
+    cur: list = []
+    nest = 0
+    for t in body[open_idx + 1:close]:
+        if t.kind == "p" and t.text in "([{":
+            nest += 1
+        elif t.kind == "p" and t.text in ")]}":
+            nest -= 1
+        if nest == 0 and lint.is_p(t, ","):
+            args.append(cur)
+            cur = []
+        else:
+            cur.append(t)
+    if cur:
+        args.append(cur)
+    return args
+
+
+def extract(lint, body: list, table: dict):
+    statuses: set = set()
+    codes: set = set()
+    n = len(body)
+    for i, t in enumerate(body):
+        if t.kind in ("str", "raw"):
+            if CODE.match(t.text):
+                codes.add(t.text)
+        elif t.kind != "id":
+            continue
+        elif t.text == "http" and i + 2 < n and lint.is_p(body[i + 1], ".") and body[i + 2].kind == "id" and body[i + 2].text.startswith("Status") and body[i + 2].text != "StatusText":
+            name = body[i + 2].text
+            statuses.add(str(table.get(name, name)))
+        elif t.text in STATUS_CALLS and i + 1 < n and lint.is_p(body[i + 1], "("):
+            args = call_args(lint, body, i + 1)
+            idx = STATUS_CALLS[t.text]
+            if idx < len(args) and len(args[idx]) == 1 and re.fullmatch(r"\d{3}", args[idx][0].text):
+                statuses.add(args[idx][0].text)
+        elif t.text in STATUS_FIELDS and i + 2 < n and lint.is_p(body[i + 1], ":") and body[i + 2].kind == "num" and re.fullmatch(r"\d{3}", body[i + 2].text):
+            statuses.add(body[i + 2].text)
+    return statuses, codes
+
+
+def function_body(lint, toks: list, name: str):
+    for i, t in enumerate(toks):
+        if not (t.kind == "id" and t.text == "func" and i + 2 < len(toks) and toks[i + 1].kind == "id" and toks[i + 1].text == name and lint.is_p(toks[i + 2], "(")):
+            continue
+        params = lint.closing(toks, i + 2)
+        j = params + 1
+        while params >= 0 and j < len(toks):
+            if lint.is_p(toks[j], "{") and not (toks[j - 1].kind == "id" and toks[j - 1].text in ("interface", "struct")):
+                end = lint.closing(toks, j)
+                return toks[j + 1:end] if end >= 0 else None
+            j += 1
+        return None
+    return None
+
+
+def old_source(ref: str, rel: str, tests_rel: str) -> str:
+    path = rel if rel.startswith(services.SERVICES_DIR + "/") else "%s/%s" % (tests_rel, rel)
+    out = subprocess.run(["git", "show", "%s:%s" % (ref, path)], cwd=str(ROOT), capture_output=True, text=True, encoding="utf-8", errors="replace")
+    if out.returncode != 0:
+        raise LookupError("cannot read %s at %s: %s" % (path, ref, out.stderr.strip()))
+    return out.stdout
+
+
+def new_source(domain_dir: Path, rel: str, tests_rel: str) -> str:
+    for cand in (domain_dir / rel, Path(rel), ROOT / rel, ROOT / tests_rel / rel):
+        if cand.is_file():
+            return cand.read_text(encoding="utf-8", errors="replace")
+    raise LookupError("cannot find %s under %s" % (rel, domain_dir))
+
+
+def read_ledger(path: Path) -> list:
+    rows = []
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        if not raw.strip() or raw.lstrip().startswith("#"):
+            continue
+        cols = [c.strip() for c in raw.split("\t")]
+        if len(cols) < 4:
+            cols = raw.split()
+        if cols[0].lower() == "old file":
+            continue
+        if len(cols) < 4:
+            raise ValueError("ledger row needs 4 columns: %r" % raw)
+        moved = frozenset(t.strip() for t in cols[4].split(",") if t.strip()) if len(cols) > 4 else frozenset()
+        rows.append((*cols[:4], moved))
+    return rows
+
+
+def parse(argv: list):
+    base = ledger = None
+    positional: list = []
+    i = 0
+    while i < len(argv):
+        if argv[i] in ("--base", "--map") and i + 1 < len(argv):
+            if argv[i] == "--base":
+                base = argv[i + 1]
+            else:
+                ledger = argv[i + 1]
+            i += 2
+        elif argv[i].startswith("--"):
+            return None
+        else:
+            positional.append(argv[i])
+            i += 1
+    if base is None or ledger is None or len(positional) != 1:
+        return None
+    return base, ledger, positional[0]
+
+
+def sort_key(value: str):
+    return (not value.isdigit(), int(value) if value.isdigit() else 0, value)
+
+
+def main(argv: list) -> int:
+    args = parse(argv)
+    if args is None:
+        print(__doc__, file=sys.stderr)
+        return 2
+    base, ledger_arg, domain_arg = args
+    ledger = Path(ledger_arg)
+    domain_dir = Path(domain_arg)
+    if not domain_dir.is_dir():
+        domain_dir = ROOT / domain_arg
+    if not ledger.is_file() or not domain_dir.is_dir():
+        print("integration-test-coverage: ledger or domain dir not found", file=sys.stderr)
+        return 2
+    try:
+        domain_rel = domain_dir.resolve().relative_to(ROOT.resolve()).as_posix()
+    except ValueError:
+        domain_rel = ""
+    try:
+        svc = services.service_of(str(ROOT), domain_rel) if domain_rel else None
+    except services.LayoutError as err:
+        print("integration-test-coverage: the Go services in .harness/config.json do not match services/*/go.mod:", file=sys.stderr)
+        print("\n".join("    %s" % line for line in err.problems), file=sys.stderr)
+        return 2
+    if svc is None or not services.in_tests(str(ROOT), domain_rel):
+        print("integration-test-coverage: %s is not under a declared service's tests/" % domain_arg, file=sys.stderr)
+        return 2
+    try:
+        rows = read_ledger(ledger)
+    except ValueError as err:
+        print("integration-test-coverage: %s" % err, file=sys.stderr)
+        return 2
+
+    lint = load_lint()
+    table = status_table()
+    cache: dict = {}
+
+    def tokens(side: str, name: str):
+        key = (side, name)
+        if key not in cache:
+            src = old_source(base, name, svc.tests) if side == "old" else new_source(domain_dir, name, svc.tests)
+            cache[key] = lint.tokenize(src)
+        return cache[key]
+
+    failures = 0
+    for old_file, old_fn, new_file, new_fn, moved in rows:
+        label = "%s:%s -> %s:%s" % (old_file, old_fn, new_file, new_fn)
+        bodies = []
+        for side, fname, fn in (("old", old_file, old_fn), ("new", new_file, new_fn)):
+            try:
+                body = function_body(lint, tokens(side, fname), fn)
+            except LookupError as err:
+                print("ERROR %s: %s" % (label, err))
+                failures += 1
+                break
+            if body is None:
+                print("ERROR %s: %s function %s not found in %s" % (label, side, fn, fname))
+                failures += 1
+                break
+            bodies.append(body)
+        if len(bodies) != 2:
+            continue
+        old_statuses, old_codes = extract(lint, bodies[0], table)
+        new_statuses, new_codes = extract(lint, bodies[1], table)
+        missing_statuses = sorted(old_statuses - new_statuses - moved, key=sort_key)
+        missing_codes = sorted(old_codes - new_codes - moved)
+        if missing_statuses or missing_codes:
+            print("FAIL %s missing statuses [%s] missing codes [%s]" % (label, ", ".join(missing_statuses), ", ".join(missing_codes)))
+            failures += 1
+    if failures:
+        return 1
+    print("integration-test-coverage: ok (%d functions)" % len(rows))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

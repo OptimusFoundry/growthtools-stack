@@ -1,0 +1,180 @@
+#!/usr/bin/env python3
+"""prune-worktrees — list, then remove, linked worktrees that are merged or abandoned.
+
+    scripts/harness/prune-worktrees [--apply | --count] [--no-fetch]
+
+A linked worktree is stale when it has no changes (git status --porcelain is empty) and one of
+these is true:
+
+- upstream gone: its branch's upstream is gone. scripts/ship squash-merges and deletes the remote
+  branch, and `git fetch --prune` then marks the local branch [gone].
+- merged and idle: its HEAD is an ancestor of origin/main (0 commits ahead), and it had no activity
+  for PRUNE_GRACE_HOURS (default 24). This catches Claude Code worktrees (.claude/worktrees/agent-*),
+  local branches and detached HEADs, which never get an upstream. Activity is the newest mtime of
+  HEAD, index and logs/HEAD in the worktree's admin folder (<git-common-dir>/worktrees/<name>).
+  A new worktree with no commits also looks merged; the grace window keeps it.
+
+Without --apply it prints `remove <path>  (<branch>: <reason>)` for each stale worktree and changes
+nothing. With --apply it runs `git worktree remove` and deletes the local branch. --count prints
+only the number of stale worktrees and changes nothing (the SessionStart check uses it). It never
+touches the main worktree, the worktree it runs in, a locked worktree or a worktree with changes.
+It first runs `git fetch --prune origin` unless --no-fetch is given; a failed fetch is a warning.
+
+Exit 0 ok, 1 a removal failed, 2 usage or not a git repository.
+"""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+import time
+
+DEFAULT_GRACE_HOURS = 24.0
+TARGET = "origin/main"
+
+
+def git(*args, cwd=None):
+    p = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True)
+    return p.returncode, p.stdout, p.stderr
+
+
+def worktrees():
+    code, out, _ = git("worktree", "list", "--porcelain")
+    if code != 0:
+        return None
+    items, cur = [], {}
+    for line in out.splitlines() + [""]:
+        if not line:
+            if cur:
+                items.append(cur)
+            cur = {}
+        elif line.startswith("worktree "):
+            cur["path"] = line[len("worktree "):]
+        elif line.startswith("branch refs/heads/"):
+            cur["branch"] = line[len("branch refs/heads/"):]
+        elif line.startswith("HEAD "):
+            cur["head"] = line[len("HEAD "):]
+        elif line == "locked" or line.startswith("locked "):
+            cur["locked"] = line[len("locked "):] or "locked"
+    return items
+
+
+def gone_branches() -> set:
+    """Local branches whose upstream is [gone], from one for-each-ref call."""
+    _, out, _ = git("for-each-ref", "--format=%(refname) %(upstream:track)", "refs/heads")
+    return {ref[len("refs/heads/"):] for ref, _, track in (line.partition(" ") for line in out.splitlines())
+            if track.strip() == "[gone]"}
+
+
+def grace_hours() -> float:
+    try:
+        hours = float(os.environ.get("PRUNE_GRACE_HOURS", DEFAULT_GRACE_HOURS))
+    except ValueError:
+        return DEFAULT_GRACE_HOURS
+    return hours if hours >= 0 else DEFAULT_GRACE_HOURS
+
+
+def admin_dir(path: str) -> str:
+    """The worktree's folder under <git-common-dir>/worktrees, from the `gitdir:` line in <path>/.git."""
+    try:
+        with open(os.path.join(path, ".git"), encoding="utf-8") as fh:
+            line = fh.readline().strip()
+        if line.startswith("gitdir: "):
+            return os.path.normpath(os.path.join(path, line[len("gitdir: "):]))
+    except OSError:
+        pass
+    code, out, _ = git("rev-parse", "--absolute-git-dir", cwd=path)
+    return out.strip() if code == 0 else ""
+
+
+def idle_hours(path: str, now: float):
+    """Hours since the newest of HEAD, index and logs/HEAD in the admin folder; None when none exists."""
+    folder = admin_dir(path)
+    if not folder:
+        return None
+    stamps = []
+    for name in ("HEAD", "index", os.path.join("logs", "HEAD")):
+        try:
+            stamps.append(os.stat(os.path.join(folder, name)).st_mtime)
+        except OSError:
+            continue
+    return (now - max(stamps)) / 3600 if stamps else None
+
+
+def stale_reason(item, gone: set, has_target: bool, grace: float, now: float) -> str:
+    branch = item.get("branch")
+    label = branch or "detached"
+    if branch and branch in gone:
+        return f"{label}: upstream gone"
+    if not has_target or not item.get("head"):
+        return ""
+    idle = idle_hours(item["path"], now)
+    if idle is None or idle < grace:
+        return ""
+    if git("merge-base", "--is-ancestor", item["head"], TARGET)[0] != 0:
+        return ""
+    return f"{label}: merged into {TARGET}, idle {idle:.0f}h"
+
+
+def main(argv) -> int:
+    flags = ("--apply", "--count", "--no-fetch")
+    if any(a not in flags for a in argv) or ("--apply" in argv and "--count" in argv):
+        print(__doc__.strip().splitlines()[2].strip(), file=sys.stderr)
+        return 2
+    apply, count, fetch = "--apply" in argv, "--count" in argv, "--no-fetch" not in argv
+    say = (lambda *a, **k: None) if count else print
+    if fetch:
+        code, _, err = git("fetch", "--prune", "--quiet", "origin")
+        if code != 0:
+            print(f"prune-worktrees: warning: git fetch failed: {err.strip()}", file=sys.stderr)
+    items = worktrees()
+    if items is None:
+        print("prune-worktrees: not a git repository", file=sys.stderr)
+        return 2
+    _, here, _ = git("rev-parse", "--show-toplevel")
+    here = os.path.realpath(here.strip()) if here.strip() else ""
+    gone = gone_branches()
+    has_target = git("rev-parse", "--verify", "--quiet", TARGET)[0] == 0
+    grace, now = grace_hours(), time.time()
+    failed = found = 0
+    for item in items[1:]:
+        path = item["path"]
+        if os.path.realpath(path) == here or not os.path.isdir(path):
+            continue
+        reason = stale_reason(item, gone, has_target, grace, now)
+        if not reason:
+            continue
+        if item.get("locked"):
+            say(f"keep    {path}  ({reason}, but it is locked: {item['locked']})")
+            continue
+        # --no-optional-locks: a status that refreshes the index would reset the idle clock.
+        code, out, _ = git("--no-optional-locks", "status", "--porcelain", cwd=path)
+        if code != 0 or out.strip():
+            say(f"keep    {path}  ({reason}, but it has changes)")
+            continue
+        found += 1
+        if not apply:
+            say(f"remove  {path}  ({reason})")
+            continue
+        code, _, err = git("worktree", "remove", path)
+        if code != 0:
+            failed += 1
+            print(f"failed  {path}: {err.strip()}", file=sys.stderr)
+            continue
+        if item.get("branch"):
+            git("branch", "-D", item["branch"])
+        print(f"removed {path}  ({reason})")
+    if count:
+        print(found)
+        return 0
+    git("worktree", "prune")
+    if not found:
+        print("prune-worktrees: no stale worktrees")
+    elif not apply:
+        print(f"prune-worktrees: {found} stale; run with --apply to remove them")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

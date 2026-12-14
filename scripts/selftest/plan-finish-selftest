@@ -1,0 +1,122 @@
+#!/usr/bin/env python3
+"""Selftest for scripts/plan-finish: runs a copy of it beside stub plan-dag, plan-lint and plan-assemble.
+
+Each stub appends its arguments to a log and exits with the code that a file named `<stub>.exit`
+holds. Covers the step order, the stop at the first failed step, the exit code for each step, the
+--dry-run and --ignore pass-through, and the last line. Exit 0 when every case passes. Stdlib only.
+"""
+
+from __future__ import annotations
+
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+FINISH = Path(__file__).resolve().parent.parent / "plan-finish"
+
+STUB = '''#!/usr/bin/env python3
+import sys
+from pathlib import Path
+here = Path(__file__).resolve().parent
+name = Path(__file__).name
+with open(here / "calls.log", "a") as f:
+    f.write(name + " " + " ".join(sys.argv[1:]) + "\\n")
+kind = "fragments" if "--fragments" in sys.argv else "plan"
+code = here / (name + "." + kind + ".exit")
+if not code.exists():
+    code = here / (name + ".exit")
+print(name + " output line")
+print("WARN " + name + " warning line")
+sys.exit(int(code.read_text()) if code.exists() else 0)
+'''
+
+FAILED: list[str] = []
+
+
+def case(name: str, ok: bool, detail: str = "") -> None:
+    print(("ok   " if ok else "FAIL ") + name)
+    if not ok:
+        FAILED.append(name)
+        if detail:
+            print(detail)
+
+
+def run(box: Path, *args: str) -> tuple[int, str, list[str]]:
+    log = box / "calls.log"
+    if log.exists():
+        log.unlink()
+    proc = subprocess.run([sys.executable, str(box / "plan-finish"), "demo", *args],
+                          capture_output=True, text=True)
+    calls = log.read_text().splitlines() if log.exists() else []
+    return proc.returncode, proc.stdout + proc.stderr, calls
+
+
+def set_exit(box: Path) -> None:
+    """Make every stub pass again."""
+    for path in box.glob("*.exit"):
+        path.unlink()
+
+
+def main() -> int:
+    with tempfile.TemporaryDirectory() as tmp:
+        box = Path(tmp)
+        shutil.copy(FINISH, box / "plan-finish")
+        for name in ("plan-dag", "plan-lint", "plan-assemble"):
+            (box / name).write_text(STUB)
+
+        set_exit(box)
+        code, out, calls = run(box, "--out", "docs/plans/demo.md")
+        case("all four steps run in order",
+             code == 0 and [c.split()[0] for c in calls] == ["plan-dag", "plan-lint", "plan-assemble", "plan-lint"],
+             out + "\n".join(calls))
+        case("the last line names the plan", out.rstrip().splitlines()[-1] == "PLAN docs/plans/demo.md", out)
+        case("the plan path goes to plan-assemble and to the last plan-lint",
+             "plan-assemble demo --out docs/plans/demo.md" in calls and calls[-1] == "plan-lint docs/plans/demo.md",
+             "\n".join(calls))
+        case("a warning line of a passed step is kept", "WARN plan-dag warning line" in out, out)
+        case("the output of a passed step is not printed", "plan-dag output line" not in out, out)
+
+        (box / "plan-dag.exit").write_text("1")
+        code, out, calls = run(box)
+        case("a plan-dag failure stops the run with exit 1",
+             code == 1 and len(calls) == 1 and "FAIL 1. plan-dag --check" in out and "plan-dag output line" in out,
+             out)
+
+        set_exit(box)
+        (box / "plan-lint.fragments.exit").write_text("1")
+        code, out, calls = run(box)
+        case("a fragment lint failure stops the run with exit 2",
+             code == 2 and len(calls) == 2 and "FAIL 2. plan-lint --fragments" in out, out)
+
+        set_exit(box)
+        (box / "plan-assemble.exit").write_text("3")
+        code, out, calls = run(box)
+        case("a plan-assemble failure stops the run with exit 3",
+             code == 3 and len(calls) == 3 and "FAIL 3. plan-assemble (exit 3)" in out, out)
+
+        set_exit(box)
+        (box / "plan-lint.plan.exit").write_text("1")
+        code, out, calls = run(box)
+        case("a plan lint failure gives exit 4", code == 4 and len(calls) == 4 and "FAIL 4." in out, out)
+
+        set_exit(box)
+        code, out, calls = run(box, "--dry-run", "--ignore", "webapp/", "--ignore", "ios/")
+        case("--dry-run and --ignore go to plan-assemble",
+             code == 0 and any(c.startswith("plan-assemble demo --out docs/plans/") and
+                               c.endswith("--dry-run --ignore webapp/ --ignore ios/") for c in calls),
+             "\n".join(calls))
+        case("--dry-run skips the last plan-lint",
+             len(calls) == 3 and out.rstrip().splitlines()[-1] == "DRY RUN passed", out)
+
+        code, out, calls = run(box)
+        case("the default plan path has the date and the slug",
+             any(c.startswith("plan-lint docs/plans/20") and c.endswith("-demo.md") for c in calls), "\n".join(calls))
+
+    print(("passed" if not FAILED else f"FAILED ({len(FAILED)})") + ": plan-finish-selftest")
+    return 1 if FAILED else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

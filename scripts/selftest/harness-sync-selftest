@@ -1,0 +1,613 @@
+#!/usr/bin/env python3
+"""Selftest for scripts/harness/harness-sync, run against a throwaway harness and product.
+
+Covers the four file classes (managed, rendered, merged, overlay), placeholder declarations and
+values, --init, --lint, the lock, the inputs hash, hand edits, overlay clashes, deletes, and the
+offline and source checks, and --tag. It runs the script as a command, as a product does. No network.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent.parent
+sys.path.insert(0, str(ROOT / "scripts" / "lib"))
+import agy  # noqa: E402
+
+SCRIPT = ROOT / "scripts" / "harness" / "harness-sync"
+FAILS = []
+
+
+def expect(cond, label, detail=""):
+    print("%s %s" % ("ok  " if cond else "FAIL", label) + ("" if cond else "\n     " + str(detail)[-600:]))
+    if not cond:
+        FAILS.append(label)
+
+
+def write(root: Path, files: dict):
+    for rel, text in files.items():
+        p = root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text if isinstance(text, str) else json.dumps(text, indent=2))
+
+
+MANIFEST = {
+    "version": 2,
+    "managed": [".claude/agents", ".claude/settings.base.json", "scripts"],
+    "rendered": {"AGENTS.md": "templates/AGENTS.md"},
+    "merged": {
+        ".claude/agents/routing.yml": {"merge": "routing", "base": ".claude/agents/routing.base.yml",
+                                       "local": "routing.yml"},
+        ".claude/settings.json": {"merge": "json", "base": ".claude/settings.base.json", "local": "settings.json"},
+    },
+    "overlay": {"rules": ".claude/rules", "scripts": "scripts"},
+    "placeholders": {
+        "product_name": {"source": "config", "required": True, "description": "Product name"},
+        "summary": {"source": "content", "required": True, "description": "One paragraph"},
+        "notes": {"source": "content", "required": False, "default": "", "description": "Extra notes"},
+    },
+    "ignore": ["__pycache__", "*.pyc"],
+}
+
+HARNESS = {
+    "harness.json": MANIFEST,
+    "templates/AGENTS.md": "# {{product_name}}\n\n{{summary}}\n\n{{notes}}\n\n## End\n",
+    "templates/.harness/routing.yml": "# routing\n",
+    "templates/.harness/settings.json": "{}\n",
+    ".claude/agents/routing.base.yml": "heads:\n  be: backend-builder\npaths:\n  exempt:\n    - docs/\n",
+    ".claude/agents/a.md": "agent a\n",
+    ".claude/settings.base.json": {"permissions": {"allow": ["Read"]}, "model": "opus"},
+    "scripts/tool": "#!/bin/sh\necho tool\n",
+    "scripts/__pycache__/x.pyc": "junk",
+}
+
+PRODUCT = {
+    ".harness/config.json": {"vars": {"product_name": "Demo"}},
+    ".harness/content/summary.md": "<!-- what the product is -->\nDemo ships a thing.\n",
+    ".harness/routing.yml": "heads:\n  fe: frontend-builder\npaths:\n  exempt:\n    - landing/\n",
+    ".harness/settings.json": {"permissions": {"allow": ["Bash(make:*)"]}, "model": "sonnet"},
+    ".harness/rules/product.md": "# product rule\n",
+    ".harness/scripts/ci/product-check": "#!/bin/sh\n",
+}
+
+
+def run(source: Path, target: Path, *args):
+    p = subprocess.run([sys.executable, str(SCRIPT), "--source", str(source), "--target", str(target), *args],
+                       capture_output=True, text=True)
+    return p.returncode, p.stdout + p.stderr
+
+
+def fresh(tmp: Path, harness=None, product=None):
+    src, dst = tmp / "harness", tmp / "product"
+    for d in (src, dst):
+        shutil.rmtree(d, ignore_errors=True)
+        d.mkdir(parents=True)
+    write(src, harness if harness is not None else HARNESS)
+    write(dst, product if product is not None else PRODUCT)
+    (src / "scripts" / "tool").chmod(0o755)
+    return src, dst
+
+
+AGY = {"agents": ".agents/agents", "rules": ".agents/rules", "hooks": ".agents/hooks.json",
+       "skills": ".agents/skills.json", "skills_local": "agy-skills.json",
+       "mcp": ".agents/mcp_config.json", "mcp_local": "agy-mcp.json", "claude_rule": "claude-harness.md"}
+PLUGIN_MAP = {"browser@m": {"mcp": {"browser": {"command": "npx", "args": ["browser-mcp"]}}},
+              "skills@m": {"install": "https://example.com/skills", "name": "skills"}, "lsp@m": {},
+              "off@m": {"mcp": {"off": {"command": "off"}}}}
+HOOK = "sh -c 'r=$(git rev-parse --show-toplevel); f=\"$r/.claude/hooks/%s\"; python3 \"$f\" || exit 0'"
+AGY_SETTINGS = {"hooks": {
+    "PreToolUse": [{"matcher": "Agent|Task", "hooks": [{"type": "command", "command": HOOK % "guard.py", "timeout": 10}]},
+                   {"matcher": "Grep", "hooks": [{"type": "command", "command": HOOK % "grep.py"}]},
+                   {"matcher": "Bash", "hooks": [{"type": "command", "command": HOOK % "guards/bash-write-guard.py"},
+                                                 {"type": "command", "command": HOOK % "guards/poll-guard.py"}]}],
+    "PostToolUse": [{"matcher": "Edit|Write", "hooks": [{"type": "command", "command": HOOK % "fmt.py"}]}],
+    "SessionStart": [{"matcher": "startup", "hooks": [{"type": "command", "command": HOOK % "start.sh"}]},
+                     {"matcher": "compact", "hooks": [{"type": "command", "command": HOOK % "compact.py"}]}],
+    "SubagentStop": [{"hooks": [{"type": "command", "command": HOOK % "ledger.py"}]}],
+}}
+
+
+def git(repo: Path, *args):
+    subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false",
+                    "-c", "tag.gpgsign=false", *args], check=True, capture_output=True)
+
+
+def check_tag(tmp: Path):
+    src, dst = fresh(tmp)
+    git(src, "init", "-q")
+    git(src, "add", "-A")
+    git(src, "commit", "-qm", "one")
+    git(src, "tag", "-a", "v1.0.0", "-m", "v1")
+    (src / ".claude/agents/a.md").write_text("agent a v2\n")
+    git(src, "commit", "-qam", "two")
+    git(src, "tag", "v2.0.0")
+    (src / ".claude/agents/a.md").write_text("uncommitted\n")
+    head = subprocess.run(["git", "-C", str(src), "rev-parse", "HEAD"], capture_output=True, text=True).stdout
+
+    rc, out = run(src, dst, "--tag", "v1.0.0")
+    expect(rc == 0 and "source v1.0.0" in out, "--tag syncs and reports the tag", out)
+    expect((dst / ".claude/agents/a.md").read_text() == "agent a\n", "--tag reads the tagged files, not the working tree")
+    expect((dst / "scripts/tool").stat().st_mode & 0o111, "--tag keeps the file mode")
+    expect(json.loads((dst / ".harness/lock.json").read_text())["source_version"] == "v1.0.0", "the lock records the tag")
+    rc, out = run(src, dst, "--check", "--tag", "v1.0.0")
+    expect(rc == 0 and "in sync" in out, "--check --tag passes against the same tag", out)
+    rc, out = run(src, dst, "--check", "--tag", "v2.0.0")
+    expect(rc == 1 and ".claude/agents/a.md" in out, "--check --tag sees a newer tag", out)
+    rc, out = run(src, dst, "--tag", "v2.0.0")
+    expect(rc == 0 and (dst / ".claude/agents/a.md").read_text() == "agent a v2\n"
+           and "source v2.0.0" in out, "--tag moves to a lightweight tag", out)
+    rc, out = run(src, dst, "--tag", "v9.9.9")
+    expect(rc == 2 and "tag v9.9.9 not found" in out and "fetch --tags" in out, "a missing tag names the fix", out)
+    rc, out = run(src, dst, "--tag", "main")
+    expect(rc == 2 and "not found" in out, "--tag takes only a tag, not a branch", out)
+    rc, out = run(src, dst, "--lint", "--tag", "v1.0.0")
+    expect(rc == 2 and "does not take --tag" in out, "--lint refuses --tag", out)
+    after = subprocess.run(["git", "-C", str(src), "rev-parse", "HEAD"], capture_output=True, text=True).stdout
+    expect(after == head and (src / ".claude/agents/a.md").read_text() == "uncommitted\n",
+           "--tag never changes the source checkout")
+
+
+def check_agy(tmp: Path):
+    harness = dict(HARNESS)
+    harness["harness.json"] = {**MANIFEST, "agy": AGY, "overlay": {**MANIFEST["overlay"], "agents": ".claude/agents"},
+                               "managed": [*MANIFEST["managed"], ".claude/skills"],
+                               "rendered": {**MANIFEST["rendered"], "CLAUDE.md": "templates/CLAUDE.md"}}
+    harness["templates/CLAUDE.md"] = ("@AGENTS.md\n\n# Harness for {{product_name}}\n\nDispatch supervisors.\n\n"
+                                      "# Compact instructions\n\nKeep the branch.\n")
+    harness[".claude/agents/a.md"] = ("---\nname: builder\ndescription: Builds things.\n"
+                                      "tools: Read, Grep, Bash, Agent(x, y), LSP, Skill\nmodel: claude-opus-5-5\n"
+                                      "skills: [house-rules]\nhooks:\n  PreToolUse:\n    - matcher: \"Bash\"\n---\n\nBuild it.\n")
+    harness[".claude/agents/lead.md"] = "---\nname: lead\ndescription: Leads.\ntools: Read, Agent(worker)\n---\nLead.\n"
+    harness[".claude/agents/worker.md"] = "---\nname: worker\ndescription: Works.\nmodel: claude-sonnet-5-5\neffort: high\ntools: Read\n---\nWork.\n"
+    harness[".claude/agents/README.md"] = "# roster\n"
+    harness[".claude/settings.base.json"] = {**AGY_SETTINGS, "enabledPlugins": {
+        "browser@m": True, "skills@m": True, "lsp@m": True, "off@m": False}}
+    harness["scripts/lib/agy-plugins.json"] = PLUGIN_MAP
+    harness[".claude/skills/house-rules/SKILL.md"] = "---\nname: house-rules\ndescription: Rules.\n---\n"
+    product = {**PRODUCT,
+               ".harness/settings.json": {},
+               ".harness/rules/scoped.md": "---\npaths:\n  - \"web/**\"\n  - api/**\n---\n\n# scoped\n",
+               ".harness/agents/helper.md": "---\nname: helper\ndescription: Helps.\nmodel: haiku\n---\nHelp.\n",
+               ".harness/agy-skills.json": {"entries": [{"path": "vendor/skills"}]},
+               ".harness/agy-mcp.json": {"mcpServers": {"db": {"command": "db-mcp"}}}}
+    src, dst = fresh(tmp, harness=harness, product=product)
+    rc, out = run(src, dst)
+    expect(rc == 0, "agy: sync succeeds", out)
+    builder = (dst / ".agents/agents/builder.md").read_text()
+    front = builder.split("---")[1]
+    expect("model: pro" in front and "  - read_file\n  - run_command\n  - manage_task\n  - invoke_subagent" in front,
+           "agy: an agent's model and tools are mapped", builder)
+    expect('Model \\"Gemini 4 Hydrogen (Medium)\\"' in front,
+           "agy: an opus agent with no effort names Gemini 4 Hydrogen (Medium) as its Model", builder)
+    expect("LSP" not in front and "Skill" not in front and "hooks" not in front,
+           "agy: tools and fields with no agy match are dropped", builder)
+    expect("`.claude/skills/house-rules/SKILL.md`" in builder and builder.rstrip().endswith("Build it."),
+           "agy: preloaded skills become a read step and the body is kept", builder)
+    helper = (dst / ".agents/agents/helper.md").read_text()
+    expect("model: flash" in helper and "tools:" not in helper,
+           "agy: an overlay agent is generated; no tools line means all tools", helper)
+    expect("Hydrogen" not in helper, "agy: a haiku agent names no Model", helper)
+    expect(not (dst / ".agents/agents/README.md").exists(), "agy: the roster README is not an agent")
+    lead_front = (dst / ".agents/agents/lead.md").read_text().split("---")[1]
+    worker_front = (dst / ".agents/agents/worker.md").read_text().split("---")[1]
+    expect("mainAgent: true" in lead_front and "mainAgent: false" in worker_front,
+           "agy: an agent that another agent dispatches is not selectable as main", lead_front + worker_front)
+    expect("model: flash" in worker_front and "model: inherit" in lead_front,
+           "agy: sonnet maps to flash and unset model maps to inherit", lead_front + worker_front)
+    expect('Model \\"Gemini 4 Hydrogen (High)\\"' in worker_front and "Hydrogen" not in lead_front,
+           "agy: a sonnet agent names Gemini 4 Hydrogen at its effort as the invoke_subagent Model",
+           lead_front + worker_front)
+    rule = (dst / ".agents/rules/scoped.md").read_text()
+    expect(rule.startswith('---\ntrigger: glob\nglobs: "web/**, api/**"\n---') and "# scoped" in rule,
+           "agy: paths become a glob trigger", rule)
+    hooks = json.loads((dst / ".agents/hooks.json").read_text())["foundry-harness"]
+    pre = hooks.get("PreToolUse", [])
+    cmd = pre[0]["hooks"][0]["command"] if pre else ""
+    expect([g["matcher"] for g in pre] == ["invoke_subagent", "run_command"]
+           and '.claude/hooks/agy/bridge.py" PreToolUse "$r/.claude/hooks/guard.py"' in cmd,
+           "agy: a tool hook runs its Claude script through the bridge; unmatched tools are dropped", pre)
+    guard = pre[0]["hooks"][0]
+    expect(guard["timeout"] == 15 and "--timeout 10" in cmd and cmd.rstrip().endswith('|| echo "{}"\''),
+           "agy: the handler timeout is the hook timeout plus the margin, and the bridge gets the hook timeout", guard)
+    bash_cmds = [h["command"] for h in pre[1]["hooks"]] if len(pre) > 1 else []
+    expect(len(bash_cmds) == 2 and "--fail-closed" in bash_cmds[0] and "bash-write-guard.py" in bash_cmds[0]
+           and "--fail-closed" not in bash_cmds[1] and "poll-guard.py" in bash_cmds[1] and "--fail-closed" not in cmd,
+           "agy: a safety guard gets --fail-closed and every other hook does not", bash_cmds)
+    # The bridge cannot run (no repo, or a nested repo without bridge.py): a safety guard denies,
+    # every other hook prints {}.
+    if len(bash_cmds) == 2:
+        nested = dst / "nested-no-bridge"
+        nested.mkdir(exist_ok=True)
+        subprocess.run(["git", "init", "-q", str(nested)], check=True)
+        norepo = Path(tempfile.mkdtemp())
+        for where in (nested, norepo):
+            outs = [subprocess.run(c, shell=True, input="{}", capture_output=True, text=True, cwd=where,
+                                   timeout=20).stdout.strip() for c in bash_cmds]
+            expect(json.loads(outs[0]) == {"decision": "deny", "reason": "harness guard bridge failed"}
+                   and json.loads(outs[1]) == {},
+                   "agy: when the bridge cannot run, a safety guard denies and another hook allows (%s)"
+                   % where.name, outs)
+        shutil.rmtree(norepo)
+    plain = hooks["PostToolUse"][0]["hooks"][0]
+    expect(plain.get("timeout") == 30 and "--timeout 25" in plain.get("command", ""),
+           "agy: a hook with no timeout uses 25 for the bridge and 30 for agy", plain)
+    expect(hooks["PostToolUse"][0]["matcher"] == "edit_file|write_file", "agy: matchers are mapped", hooks)
+    expect(len(hooks["SessionStart"]) == 1 and "start.sh" in json.dumps(hooks["SessionStart"])
+           and "SubagentStop" not in hooks, "agy: only startup and tool hooks are carried over", hooks)
+    skills = json.loads((dst / ".agents/skills.json").read_text())
+    expect(skills == {"entries": [{"path": ".claude/skills"}, {"path": "vendor/skills"}]},
+           "agy: the skills manifest points at .claude/skills plus the product entries", skills)
+    harness_rule = (dst / ".agents/rules/claude-harness.md").read_text()
+    expect(harness_rule.startswith("---\ntrigger: always_on\n---") and "Dispatch supervisors." in harness_rule
+           and "@AGENTS.md" not in harness_rule and "Compact instructions" not in harness_rule
+           and "Antigravity:" in harness_rule
+           and "Do not poll with `manage_subagents(list)`" in harness_rule,
+           "agy: CLAUDE.md becomes an always-on rule, without the import and the compaction notes", harness_rule)
+    servers = json.loads((dst / ".agents/mcp_config.json").read_text())["mcpServers"]
+    expect(servers == {"browser": {"command": "npx", "args": ["browser-mcp"]}, "db": {"command": "db-mcp"}},
+           "agy: MCP servers come from enabled plugins through the map, plus the product's servers", servers)
+    rc, out = run(src, dst, "--check")
+    expect(rc == 0, "agy: check passes after sync", out)
+    (dst / ".agents/agents/builder.md").write_text("hand edit\n")
+    rc, out = run(src, dst, "--check")
+    expect(rc == 1 and ".agents/agents/builder.md" in out, "agy: a hand edit to a generated file is found", out)
+    (dst / ".harness/rules/scoped.md").unlink()
+    rc, out = run(src, dst, "--force")
+    expect(rc == 0 and not (dst / ".agents/rules/scoped.md").exists(), "agy: a removed rule drops its agy copy", out)
+    write(dst, {".harness/agents/dup.md": "---\nname: builder\ndescription: d\n---\n"})
+    rc, out = run(src, dst)
+    expect(rc == 2 and "agent name builder is used by" in out, "agy: a duplicate agent name is refused", out)
+
+
+def check_unowned_merged(tmp: Path):
+    """A product file at a path that sync starts to own is not replaced without --force."""
+    harness = dict(HARNESS)
+    manifest = json.loads(json.dumps(MANIFEST))
+    manifest["managed"].append(".mcp.base.json")
+    manifest["merged"][".mcp.json"] = {"merge": "json", "base": ".mcp.base.json", "local": "mcp.json"}
+    harness["harness.json"] = manifest
+    harness[".mcp.base.json"] = {"mcpServers": {"lsp": {"command": "lsp"}}}
+    product = dict(PRODUCT)
+    product[".mcp.json"] = {"mcpServers": {"mine": {"command": "mine"}}}
+    src, dst = fresh(tmp, harness, product)
+    rc, out = run(src, dst)
+    kept = json.loads((dst / ".mcp.json").read_text())["mcpServers"]
+    expect(rc != 0 and ".mcp.json" in out and "does not own" in out and kept == {"mine": {"command": "mine"}},
+           "sync refuses to replace a product file at a merged path that it does not own yet", out)
+    write(dst, {".harness/mcp.json": {"mcpServers": {"mine": {"command": "mine"}}}})
+    rc, out = run(src, dst)
+    servers = json.loads((dst / ".mcp.json").read_text())["mcpServers"]
+    expect(rc == 0 and servers == {"lsp": {"command": "lsp"}, "mine": {"command": "mine"}},
+           "after the servers move to .harness/mcp.json, sync replaces the product file with no --force", out)
+    rc, out = run(src, dst)
+    expect(rc == 0, "a later sync owns the merged file and needs no --force", out)
+
+
+def check_agy_external(tmp: Path):
+    ext = ".claude/skills/quiet/skills/quiet-app/SKILL.md"
+    harness = dict(HARNESS)
+    harness["harness.json"] = {**MANIFEST, "agy": AGY, "overlay": {**MANIFEST["overlay"], "agents": ".claude/agents"},
+                               "managed": [*MANIFEST["managed"], ".claude/skills"],
+                               "rendered": {**MANIFEST["rendered"], "CLAUDE.md": "templates/CLAUDE.md"},
+                               "external_skills": {"quiet-app": ext}}
+    harness["templates/CLAUDE.md"] = "# Harness\n"
+    harness[".claude/skills/local-rules/SKILL.md"] = "---\nname: local-rules\ndescription: Rules.\n---\n"
+    harness[".claude/agents/a.md"] = "---\nname: a\ndescription: A.\n---\nA.\n"
+    harness[".claude/agents/fe.md"] = ("---\nname: fe\ndescription: Builds.\nmodel: haiku\n"
+                                       "skills: [quiet-app, local-rules]\n---\nBuild.\n")
+    harness[".claude/settings.base.json"] = {}
+    harness["scripts/lib/agy-plugins.json"] = {}
+    src, dst = fresh(tmp, harness=harness, product=dict(PRODUCT))
+    rc, out = run(src, dst)
+    fe = (dst / ".agents/agents/fe.md").read_text() if (dst / ".agents/agents/fe.md").exists() else ""
+    expect(rc == 0 and "`%s`, `.claude/skills/local-rules/SKILL.md`" % ext in fe,
+           "agy external: a declared skill reads its real path and a local skill reads .claude/skills", out + fe)
+    expect("warning: external skill quiet-app" in out,
+           "agy external: a declared path that is missing in the product prints a warning", out)
+    write(dst, {ext: "---\nname: quiet-app\n---\n"})
+    rc, out = run(src, dst)
+    expect(rc == 0 and "warning" not in out, "agy external: no warning when the path exists", out)
+    # A skill the product keeps directly in .claude/skills, outside sync, is a local skill too.
+    write(dst, {".claude/skills/own/SKILL.md": "---\nname: own\ndescription: Own.\n---\n"})
+    write(src, {".claude/agents/fe.md": "---\nname: fe\ndescription: Builds.\nmodel: haiku\n"
+                                        "skills: [own]\n---\nBuild.\n"})
+    rc, out = run(src, dst)
+    fe = (dst / ".agents/agents/fe.md").read_text() if (dst / ".agents/agents/fe.md").exists() else ""
+    expect(rc == 0 and "`.claude/skills/own/SKILL.md`" in fe,
+           "agy external: a product skill kept in .claude/skills outside sync can be preloaded", out + fe)
+    write(src, {".claude/agents/fe.md": "---\nname: fe\ndescription: Builds.\nmodel: haiku\n"
+                                        "skills: [ghost]\n---\nBuild.\n"})
+    rc, out = run(src, dst)
+    expect(rc == 2 and ".claude/agents/fe.md: preloaded skill ghost is neither in .claude/skills nor in "
+           "harness.json external_skills" in out, "agy external: an unknown skill name is refused", out)
+
+
+def check_agy_limit(tmp: Path):
+    def sync_with(pad: int):
+        harness = dict(HARNESS)
+        harness["harness.json"] = {**MANIFEST, "agy": AGY,
+                                   "rendered": {**MANIFEST["rendered"], "CLAUDE.md": "templates/CLAUDE.md"}}
+        harness.pop(".claude/agents/a.md", None)
+        harness["templates/CLAUDE.md"] = "# Harness\n\n" + "x" * pad + "\n"
+        harness[".claude/settings.base.json"] = AGY_SETTINGS
+        harness["scripts/lib/agy-plugins.json"] = PLUGIN_MAP
+        src, dst = fresh(tmp, harness=harness, product={**PRODUCT, ".harness/settings.json": {}})
+        rc, out = run(src, dst)
+        rule = dst / ".agents/rules/claude-harness.md"
+        return rc, out, (rule.stat().st_size if rule.exists() else 0)
+    rc, out, base = sync_with(1)
+    expect(rc == 0 and base > 0, "agy limit: the baseline rule is generated", out)
+    rc, out, size = sync_with(24_000 - base + 1)
+    expect(rc == 0 and size == 24_000, "agy limit: a rule of 24,000 bytes syncs", "%s %s" % (size, out))
+    rc, out, _ = sync_with(24_001 - base + 1)
+    expect(rc == 2 and "truncates" in out, "agy limit: a rule of 24,001 bytes is refused as truncated", out)
+
+
+# The flags stop at the closing quote or at a shell operator such as `|| exit 0`.
+HOOK_RE = re.compile(r'f="\$r/([^"\s]+\.(?:py|sh))".*?(?:python3|sh|bash) "\$f"([^\'|;&]*)')
+AGY_EVENTS = {"PreToolUse", "PostToolUse"}
+
+
+def hook_uses(text: str):
+    """(script file name, flags) for each hook command in a block of settings or frontmatter text."""
+    return {(m.group(1).rsplit("/", 1)[-1], " ".join(m.group(2).split())) for m in HOOK_RE.finditer(" ".join(text.split()))}
+
+
+def frontmatter_hooks(path: Path):
+    """(agent name, [(event, script file name, flags)]) from the hooks: block of one agent file."""
+    fm, _ = agy.frontmatter_lines(path.read_text(encoding="utf-8"), str(path))
+    name = agy.parse_frontmatter(fm).get("name") or path.stem
+    out, in_hooks, event, chunk = [], False, None, []
+
+    def flush():
+        for script, flags in sorted(hook_uses("\n".join(chunk))):
+            out.append((event, script, flags))
+    for line in fm:
+        if line and line[0] not in " \t":
+            if event:
+                flush()
+            in_hooks, event, chunk = line.split(":", 1)[0].strip() == "hooks", None, []
+        elif in_hooks and line.strip() and len(line) - len(line.lstrip()) == 2:
+            if event:
+                flush()
+            event, chunk = line.strip().rstrip(":"), []
+        elif in_hooks and event:
+            chunk.append(line)
+    if event and in_hooks:
+        flush()
+    return name, out
+
+
+def hook_gap_problems(root: Path):
+    """Problems between the agent frontmatter hooks that agy does not copy and agy-hook-gaps.json."""
+    # settings.base.json holds the commands as JSON strings, so unescape the quotes before matching.
+    raw = (root / ".claude/settings.base.json").read_text() if (root / ".claude/settings.base.json").exists() else ""
+    global_uses = hook_uses(raw.replace('\\"', '"'))
+    need = {}
+    for base in (root / ".claude/agents", root / "templates/.claude/agents"):
+        for path in sorted(base.rglob("*.md")) if base.is_dir() else []:
+            if path.name.startswith("meta-harness-") or path.name in agy.NOT_AGENTS:
+                continue
+            try:
+                name, uses = frontmatter_hooks(path)
+            except agy.AgyError:
+                continue
+            for event, script, flags in uses:
+                if event not in AGY_EVENTS or (script, flags) not in global_uses:
+                    need.setdefault(name, set()).add(script)
+    gaps_file = root / "scripts/lib/agy-hook-gaps.json"
+    if not gaps_file.exists():
+        return ["scripts/lib/agy-hook-gaps.json is missing"]
+    gaps = json.loads(gaps_file.read_text())
+    problems = []
+    for name, scripts in sorted(need.items()):
+        for script in sorted(scripts):
+            if not (gaps.get(name) or {}).get(script):
+                problems.append("%s: hook %s has no agy copy and no entry in agy-hook-gaps.json" % (name, script))
+    for name, entries in sorted(gaps.items()):
+        for script in sorted(entries):
+            if script not in need.get(name, set()):
+                problems.append("%s: agy-hook-gaps.json names %s, which no agent frontmatter wires" % (name, script))
+    return problems
+
+
+def check_hook_gaps(tmp: Path):
+    sh_hook = 'sh -c \'r=$(git rev-parse); f="$r/.claude/hooks/session/start.sh"; [ -r "$f" ] || exit 0; sh "$f" || exit 0\''
+    py_hook = 'sh -c \'r=$(git rev-parse); f="$r/.claude/hooks/guards/g.py"; exec python3 "$f" --scope card\''
+    expect(hook_uses(sh_hook) == {("start.sh", "")} and hook_uses(py_hook) == {("g.py", "--scope card")},
+           "hook gaps: a .sh hook run by sh is found, and the flags stop at a shell operator",
+           (hook_uses(sh_hook), hook_uses(py_hook)))
+    problems = hook_gap_problems(ROOT)
+    expect(not problems, "hook gaps: every agent hook agy does not copy has a record, and none is stale",
+           "\n".join(problems))
+    guard = ('        - type: command\n          command: >-\n            sh -c \'r=$(git rev-parse --show-toplevel);\n'
+             '            f="$r/.claude/hooks/guards/%s"; exec python3 "$f"%s\'\n')
+    base = {"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command":
+            'sh -c \'r=$(git rev-parse); f="$r/.claude/hooks/guards/bash-write-guard.py"; exec python3 "$f"\''}]}]}}
+
+    def agent(hooks_text: str, name="fx"):
+        return "---\nname: %s\ndescription: X.\nhooks:\n  PreToolUse:\n    - matcher: \"Bash\"\n      hooks:\n%s---\nBody.\n" % (
+            name, hooks_text)
+    root = tmp / "hookgaps"
+    write(root, {".claude/settings.base.json": base, "scripts/lib/agy-hook-gaps.json": {},
+                 ".claude/agents/fx.md": agent(guard % ("bash-write-guard.py", ""))})
+    expect(hook_gap_problems(root) == [], "hook gaps: the plain global guard in frontmatter needs no entry",
+           hook_gap_problems(root))
+    write(root, {".claude/agents/fx.md": agent(guard % ("bash-write-guard.py", " --require-search-cap"))})
+    expect(len(hook_gap_problems(root)) == 1, "hook gaps: a flagged guard with no entry fails", hook_gap_problems(root))
+    write(root, {"scripts/lib/agy-hook-gaps.json": {"fx": {"bash-write-guard.py": "accepted: saves tokens"}}})
+    expect(hook_gap_problems(root) == [], "hook gaps: a recorded gap passes", hook_gap_problems(root))
+    write(root, {".claude/agents/fx.md": agent(guard % ("bash-write-guard.py", ""))})
+    expect(len(hook_gap_problems(root)) == 1, "hook gaps: an entry for a hook no longer wired is stale",
+           hook_gap_problems(root))
+    write(root, {".claude/agents/fx.md": agent(guard % ("bash-write-guard.py", " --x")).replace("PreToolUse", "Stop"),
+                 "scripts/lib/agy-hook-gaps.json": {}})
+    expect(len(hook_gap_problems(root)) == 1, "hook gaps: a hook on an event agy lacks needs an entry",
+           hook_gap_problems(root))
+
+
+def main() -> int:
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        src, dst = fresh(tmp)
+        rc, out = run(src, dst)
+        expect(rc == 0, "sync succeeds", out)
+        expect((dst / ".claude/agents/a.md").read_text() == "agent a\n", "managed file copied")
+        expect((dst / "scripts/tool").stat().st_mode & 0o111, "managed file keeps its mode")
+        expect(not (dst / "scripts/__pycache__").exists(), "ignored files skipped")
+        agents = (dst / "AGENTS.md").read_text()
+        expect(agents == "# Demo\n\nDemo ships a thing.\n\n## End\n",
+               "rendered: values filled, comments stripped, an empty optional line removed", repr(agents))
+        routing = (dst / ".claude/agents/routing.yml").read_text()
+        expect("be: backend-builder" in routing and "fe: frontend-builder" in routing
+               and "- docs/" in routing and "- landing/" in routing, "merged routing keeps base and local", routing)
+        settings = json.loads((dst / ".claude/settings.json").read_text())
+        expect(settings["permissions"]["allow"] == ["Read", "Bash(make:*)"] and settings["model"] == "sonnet",
+               "merged settings: lists union, the product value wins", settings)
+        expect((dst / ".claude/rules/product.md").exists() and (dst / "scripts/ci/product-check").exists(),
+               "overlay files copied")
+        lock = json.loads((dst / ".harness/lock.json").read_text())
+        files = lock.get("files", {})
+        expect("AGENTS.md" in files and ".claude/rules/product.md" in files and lock.get("inputs_sha256"),
+               "lock lists written files and the inputs hash", lock)
+        expect(not any(k.startswith(".harness/") for k in files), "sync never writes into .harness/ except the lock", files)
+        rc, out = run(src, dst, "--check")
+        expect(rc == 0 and "in sync" in out, "check passes right after sync", out)
+
+        (dst / ".harness/content/summary.md").write_text("Changed.\n")
+        rc, out = run(src, dst, "--check")
+        expect(rc == 1 and ".harness/" in out, "check sees a .harness/ change not yet synced", out)
+        run(src, dst)
+
+        (dst / "AGENTS.md").write_text("hand edit\n")
+        rc, out = run(src, dst)
+        expect(rc != 0 and "edited by hand" in out, "sync refuses to overwrite a hand edit", out)
+        rc, out = run(src, dst, "--force")
+        expect(rc == 0 and "Changed." in (dst / "AGENTS.md").read_text(), "--force overwrites a hand edit", out)
+
+        (dst / ".claude/rules/mine.md").write_text("mine\n")
+        (dst / ".harness/rules/product.md").unlink()
+        rc, out = run(src, dst)
+        expect(rc == 0 and not (dst / ".claude/rules/product.md").exists(), "a removed overlay file is deleted", out)
+        expect((dst / ".claude/rules/mine.md").exists(), "a file the lock does not list is kept")
+        (src / ".claude/agents/a.md").unlink()
+        rc, out = run(src, dst)
+        expect(rc == 0 and not (dst / ".claude/agents/a.md").exists(), "a file the harness dropped is deleted", out)
+
+        write(dst, {".harness/scripts/tool": "x\n"})
+        rc, out = run(src, dst)
+        expect(rc == 2 and "would replace the harness file scripts/tool" in out, "an overlay clash is refused", out)
+
+        src, dst = fresh(tmp, product={**PRODUCT, ".harness/config.json": {"vars": {"product_name": " "}}})
+        rc, out = run(src, dst)
+        expect(rc == 2 and "vars.product_name in .harness/config.json is required" in out,
+               "an empty required config value is an error", out)
+        expect(not (dst / ".harness/lock.json").exists() and not (dst / "AGENTS.md").exists(),
+               "a failed sync writes nothing")
+        src, dst = fresh(tmp, product={k: v for k, v in PRODUCT.items() if k != ".harness/content/summary.md"})
+        rc, out = run(src, dst)
+        expect(rc == 2 and ".harness/content/summary.md is required" in out, "a missing required content file is an error", out)
+        src, dst = fresh(tmp, product={**PRODUCT, ".harness/content/stray.md": "x"})
+        rc, out = run(src, dst)
+        expect(rc == 2 and "stray is not a declared placeholder" in out, "an undeclared content file is an error", out)
+        src, dst = fresh(tmp, product={**PRODUCT, ".harness/content/product_name.md": "x"})
+        rc, out = run(src, dst)
+        expect(rc == 2 and "belongs in .harness/config.json vars" in out, "a value from the wrong source is an error", out)
+        src, dst = fresh(tmp, product={**PRODUCT, ".harness/content/summary.md": "<!-- only a comment -->\n"})
+        rc, out = run(src, dst)
+        expect(rc == 2 and "summary.md is required" in out, "a content file with only a comment counts as empty", out)
+        src, dst = fresh(tmp)
+        rc, out = run(src, dst, "--var", "product_name=Other")
+        expect(rc == 0 and (dst / "AGENTS.md").read_text().startswith("# Other"), "--var overrides a config value", out)
+        expect(json.loads((dst / ".harness/config.json").read_text())["vars"]["product_name"] == "Demo",
+               "--var does not write config.json")
+
+        src, dst = fresh(tmp)
+        run(src, dst)
+        (src / ".claude/agents/b.md").write_text("agent b\n")
+        rc, out = run(src, dst, "--check")
+        expect(rc == 1 and ".claude/agents/b.md" in out, "the source check sees a new harness file", out)
+
+        src, dst = fresh(tmp, product={})
+        rc, out = run(src, dst, "--init")
+        cfg = json.loads((dst / ".harness/config.json").read_text())
+        expect(rc == 0 and cfg["vars"] == {"product_name": ""}, "init writes config stubs for config placeholders", (out, cfg))
+        expect((dst / ".harness/content/summary.md").exists() and (dst / ".harness/content/notes.md").exists()
+               and (dst / ".harness/routing.yml").exists(), "init writes content stubs and the skeleton", out)
+        expect("One paragraph" in (dst / ".harness/content/summary.md").read_text(),
+               "a content stub carries the description")
+        (dst / ".harness/routing.yml").write_text("# mine\n")
+        rc, out = run(src, dst, "--init")
+        expect((dst / ".harness/routing.yml").read_text() == "# mine\n", "init never overwrites", out)
+        rc, out = run(src, dst)
+        expect(rc == 2 and "is required" in out, "sync after a bare init asks for the values", out)
+
+        rc, out = run(src, dst, "--lint")
+        expect(rc == 0, "lint passes on a clean harness", out)
+        bad = dict(HARNESS)
+        bad["templates/AGENTS.md"] = "# {{product_name}} {{summary}} {{ghost}}\n"
+        src, dst = fresh(tmp, harness=bad)
+        rc, out = run(src, dst, "--lint")
+        expect(rc != 0 and "{{ghost}}" in out and "declares notes, which no template uses" in out,
+               "lint finds undeclared and unused placeholders", out)
+        bad = dict(HARNESS, **{"harness.json": {**MANIFEST, "placeholders": {
+            **MANIFEST["placeholders"], "notes": {"source": "content", "description": "x"}}}})
+        src, dst = fresh(tmp, harness=bad)
+        rc, out = run(src, dst)
+        expect(rc == 2 and "optional placeholder notes needs a default" in out, "an optional placeholder needs a default", out)
+        bad = dict(HARNESS, **{"harness.json": {**MANIFEST, "placeholders": {
+            **MANIFEST["placeholders"], "notes": {"source": "env", "required": True, "description": "x"}}}})
+        src, dst = fresh(tmp, harness=bad)
+        rc, out = run(src, dst)
+        expect(rc == 2 and "needs a source" in out, "a placeholder needs a known source", out)
+        stack = {"source": "config", "required": True, "read": "runtime", "description": "Test stack project"}
+        runtime = dict(HARNESS, **{"harness.json": {**MANIFEST, "placeholders": {
+            **MANIFEST["placeholders"], "stack": stack}}})
+        src, dst = fresh(tmp, harness=runtime)
+        rc, out = run(src, dst, "--lint")
+        expect(rc == 0, "lint accepts a runtime placeholder that no template uses", out)
+        rc, out = run(src, dst)
+        expect(rc == 2 and "vars.stack in .harness/config.json is required" in out,
+               "sync names a missing runtime placeholder", out)
+        bad = dict(HARNESS, **{"harness.json": {**MANIFEST, "placeholders": {
+            **MANIFEST["placeholders"], "stack": {**stack, "read": "later"}}}})
+        src, dst = fresh(tmp, harness=bad)
+        rc, out = run(src, dst)
+        expect(rc == 2 and "has read 'later'" in out, "a placeholder needs a known read", out)
+        bad = dict(HARNESS, **{"harness.json": {**MANIFEST, "placeholders": {
+            **MANIFEST["placeholders"], "stack": {**stack, "source": "content"}}}})
+        src, dst = fresh(tmp, harness=bad)
+        rc, out = run(src, dst)
+        expect(rc == 2 and "runtime placeholder stack needs source config" in out,
+               "a runtime placeholder reads config", out)
+        bad = dict(HARNESS, **{"harness.json": {**MANIFEST, "merged": {
+            "x.json": {"merge": "json", "base": "not/managed.json", "local": "x.json"}}}})
+        src, dst = fresh(tmp, harness=bad)
+        rc, out = run(src, dst)
+        expect(rc == 2 and "base not/managed.json, which is not a managed or rendered file" in out
+               and "Traceback" not in out, "a merged base that is not a harness file is a usage error", out)
+        nested = dict(HARNESS, **{"scripts/sub/__pycache__/y.pyc": "junk", "scripts/sub/tool2": "x\n"})
+        src, dst = fresh(tmp, harness=nested)
+        rc, out = run(src, dst)
+        expect(rc == 0 and (dst / "scripts/sub/tool2").exists() and not (dst / "scripts/sub/__pycache__").exists(),
+               "a nested ignored folder is skipped", out)
+
+        check_agy(tmp)
+        check_unowned_merged(tmp)
+        check_agy_external(tmp)
+        check_agy_limit(tmp)
+        check_hook_gaps(tmp)
+        check_tag(tmp)
+
+    print("\n%d failure(s)" % len(FAILS))
+    return 1 if FAILS else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

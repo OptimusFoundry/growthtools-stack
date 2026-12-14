@@ -1,0 +1,128 @@
+#!/usr/bin/env python3
+"""Lint .claude/agents/**/*.md frontmatter against what Claude Code actually reads.
+
+Two invariants, both of which fail silently at runtime and so must fail loudly here:
+
+1. Every top-level key is a documented subagent field. A misspelled `max_turns` or `disallowed-tools`
+   is ignored without error, so the limit it was meant to impose never applies.
+2. Every agent that holds Bash but neither Write nor Edit carries the bash-write-guard hook in its own
+   frontmatter. Such an agent's "no file authoring" contract is otherwise prose-only, and a new
+   supervisor or auditor added without the hook reopens the gap the hook closed.
+
+Exit 0 clean, 1 on any finding. Stdlib only; reads the flat subset of YAML these files use.
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+ROOT = Path(__file__).resolve().parent.parent.parent
+sys.path.insert(0, str(ROOT / "scripts" / "lib"))
+import agy  # noqa: E402
+
+AGENTS = ROOT / ".claude" / "agents"
+QUIET_MANIFEST = ROOT / "webapp" / "vendor" / "quiet" / "quiet.manifest.json"
+
+# https://code.claude.com/docs/en/sub-agents — frontmatter reference, v2.1.285
+KNOWN = {
+    "name", "description", "tools", "disallowedTools", "model", "permissionMode", "maxTurns",
+    "skills", "mcpServers", "hooks", "memory", "background", "omitClaudeMd", "effort",
+    "isolation", "color", "initialPrompt", "experimental",
+}
+COLORS = {"red", "blue", "green", "yellow", "purple", "orange", "pink", "cyan"}
+GUARD = "bash-write-guard.py"
+
+
+def frontmatter(path: Path) -> list[str] | None:
+    try:
+        return agy.frontmatter_lines(path.read_text(encoding="utf-8"), str(path))[0]
+    except agy.AgyError:
+        return None
+
+
+def tool_names(value) -> set[str]:
+    return {t.split("(")[0].strip() for t in agy.as_list(value)}
+
+
+def indent(line: str) -> int:
+    return len(line) - len(line.lstrip())
+
+
+def sections(lines: list[str]) -> list[tuple[str, list[str]]]:
+    """(head, body lines) for each line at the shallowest indent, with the deeper lines below it."""
+    lines = [ln for ln in lines if ln.strip() and not ln.lstrip().startswith("#")]
+    if not lines:
+        return []
+    depth = min(indent(ln) for ln in lines)
+    out: list[tuple[str, list[str]]] = []
+    for ln in lines:
+        if indent(ln) == depth:
+            out.append((ln.strip(), []))
+        elif out:
+            out[-1][1].append(ln)
+    return out
+
+
+def bash_guarded(fm: list[str]) -> bool:
+    """True when hooks: has a PreToolUse entry whose matcher covers Bash and whose command runs
+    GUARD. The name elsewhere, such as in a description, does not count."""
+    for key, body in sections(fm):
+        if key.split(":", 1)[0].strip() != "hooks":
+            continue
+        for event, entries in sections(body):
+            if event.split(":", 1)[0].strip() != "PreToolUse":
+                continue
+            for head, rest in sections(entries):
+                if not head.startswith("-"):
+                    continue
+                fields = [head[1:].strip()] + [ln.strip() for ln in rest]
+                matcher = next((agy.unquote(f.split(":", 1)[1]) for f in fields if f.startswith("matcher:")), "")
+                alternatives = {a.strip() for a in matcher.split("|")}
+                if matcher.strip() not in ("", "*") and "Bash" not in alternatives:
+                    continue
+                start = next((i for i, f in enumerate(fields) if f.startswith(("command:", "- command:"))), None)
+                if start is not None and any(GUARD in f for f in fields[start:]):
+                    return True
+    return False
+
+
+def quiet_placed() -> set[str]:
+    # Agents placed by `quiet sync` are read-only here (quiet:check fails on any edit), so the
+    # template-local guard hook can't be added to them; their contract is owned upstream.
+    try:
+        return set(json.loads(QUIET_MANIFEST.read_text(encoding="utf-8")).get("placed", {}))
+    except (OSError, ValueError):
+        return set()
+
+
+def check(path: Path, fm: list[str], placed: set[str]) -> list[str]:
+    rel = path.relative_to(ROOT)
+    keys = agy.parse_frontmatter(fm)
+    findings = [f"{rel}: unknown frontmatter key `{k}`" for k in keys if k not in KNOWN]
+    if "color" in keys and (not isinstance(keys["color"], str) or keys["color"] not in COLORS):
+        findings.append(f"{rel}: color `{keys['color']}` is not one of {sorted(COLORS)}")
+    tools = tool_names(keys.get("tools", ""))
+    guarded = bash_guarded(fm) or rel.as_posix() in placed
+    if "Bash" in tools and not tools & {"Write", "Edit"} and not guarded:
+        findings.append(f"{rel}: has Bash but no Write/Edit, so it must carry the {GUARD} PreToolUse hook")
+    return findings
+
+
+def main() -> int:
+    findings, checked = [], 0
+    placed = quiet_placed()
+    for path in sorted(AGENTS.rglob("*.md")):
+        fm = frontmatter(path)
+        if fm is None:
+            continue
+        checked += 1
+        findings.extend(check(path, fm, placed))
+    print("\n".join(findings) if findings else f"{checked} agent definitions clean")
+    return 1 if findings else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,14 @@
+{
+  "vars": {
+    "go_module_prefix": "base-server",
+    "go_services": "core",
+    "prod_db_host": "my-postgres-db.cj082eam0ok0.us-east-1.rds.amazonaws.com",
+    "prod_db_name": "base_db",
+    "prod_log_group": "api-logs",
+    "product_name": "Meerkat",
+    "test_stack_db_port": "5433",
+    "test_stack_kafka_port": "9192",
+    "test_stack_project": "growth-tools-test",
+    "ticket_prefix": "MEER"
+  }
+}
