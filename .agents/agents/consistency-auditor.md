@@ -68,8 +68,8 @@ The check scripts are in `.claude/agents/qa/consistency-auditor-scripts/`. Run e
 **Coverage:** every route and new API call has a Playwright spec that covers every status code of its endpoints.
 
 **iOS (`ios/`):**
-- Every screen in `Screens/` has a `#Preview` and names the `v2/mockups/screens/` mockup that it ports (`06-screens.md` section 9).
-- `AppStore.shared` is the only instance, with a `private` `init`, outside previews and tests (`01-architecture.md` section 5).
+- Every screen in `Screens/` has a `#Preview` and names the mockup under `mockups/screens/` (or `v2/mockups/screens/`) that it ports (`06-screens.md` section 9).
+- The App root creates the one `AppStore` and injects it through the environment. No code declares or uses `AppStore.shared` (`03-store.md` section 1).
 - `DesignSystem/` and `Screens/` hold no raw design values such as `oklch(`, hex or fixed point sizes. Each value comes from a semantic token.
 - Every store command that writes has a happy-path test and a rollback test of `restore(from:)`.
 - Every changed layer has the test that `ios-test-coverage-check` requires.

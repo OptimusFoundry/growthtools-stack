@@ -34,27 +34,6 @@
   "backend-supervisor": {
     "bash-write-guard.py": "accepted: saves tokens or time only; scripts/ship needs a passing gate stamp"
   },
-  "ios-model-scaffold": {
-    "write-scope-guard.py": "accepted: ios-supervisor runs ios-gate-check.sh verify-writes after each batch and ios-code-reviewer on the diff before it commits"
-  },
-  "ios-networking-endpoint": {
-    "write-scope-guard.py": "accepted: ios-supervisor runs ios-gate-check.sh verify-writes after each batch and ios-code-reviewer on the diff before it commits"
-  },
-  "ios-design-system": {
-    "write-scope-guard.py": "accepted: ios-supervisor runs ios-gate-check.sh verify-writes after each batch and ios-code-reviewer on the diff before it commits"
-  },
-  "ios-screen-builder": {
-    "write-scope-guard.py": "accepted: ios-supervisor runs ios-gate-check.sh verify-writes after each batch and ios-code-reviewer on the diff before it commits"
-  },
-  "ios-test-writer": {
-    "write-scope-guard.py": "accepted: ios-supervisor runs ios-gate-check.sh verify-writes after each batch and ios-code-reviewer on the diff before it commits"
-  },
-  "ios-snapshot-test-writer": {
-    "write-scope-guard.py": "accepted: ios-supervisor runs ios-gate-check.sh verify-writes after each batch and ios-code-reviewer on the diff before it commits"
-  },
-  "ios-uitest-writer": {
-    "write-scope-guard.py": "accepted: ios-supervisor runs ios-gate-check.sh verify-writes after each batch and ios-code-reviewer on the diff before it commits"
-  },
   "ios-mockups-screen-builder": {
     "write-scope-guard.py": "accepted: the mockup diff goes to the user's review; no commit script runs for this agent"
   },
@@ -66,5 +45,18 @@
   },
   "ac-verifier": {
     "bash-write-guard.py": "accepted: saves tokens or time only; scripts/ship needs a passing gate stamp"
+  },
+  "ios-builder": {
+    "builder-bash-guard.py": "scripts/slice-commit card check",
+    "write-scope-guard.py": "scripts/slice-commit card check",
+    "card-done-check.py": "scripts/card-verify"
+  },
+  "ios-test-writer": {
+    "builder-bash-guard.py": "scripts/slice-commit card check",
+    "write-scope-guard.py": "scripts/slice-commit card check",
+    "card-done-check.py": "scripts/card-verify"
+  },
+  "ios-supervisor": {
+    "bash-write-guard.py": "accepted: saves time only; scripts/slice-commit checks each file against a card, and scripts/ship needs a passing gate stamp"
   }
 }

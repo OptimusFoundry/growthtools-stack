@@ -19,7 +19,7 @@ This file holds the checks that `plan-critic` does on the cards of one slice (Sl
 
 ## Check 2: cross-layer wire agreement
 
-1. Compare the backend handler DTOs and the store and contract types of Slice `k` with its frontend types. The frontend types are the TypeScript interfaces and the Mock Service Worker (MSW) stubs.
+1. Compare the backend handler DTOs and the store and contract types of Slice `k` with its frontend types. The frontend types are the TypeScript interfaces and the Mock Service Worker (MSW) stubs. If the slice has iOS cards, also compare their DTO fields and request keys.
 2. They must agree on field names, field types and the error-to-status mapping. A drift is a Blocker.
 
 ## Check 3: stale contracts

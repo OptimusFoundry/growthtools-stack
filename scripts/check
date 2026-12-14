@@ -8,7 +8,7 @@
 report-only agent, such as ac-verifier, uses it.
 
 PATH is a Go package directory under services/<svc>/, platform/ or contracts/,
-database/migrations, or a folder under webapp/src/. Go runs with the package's
+database/migrations, a folder under webapp/src/, or a Swift file or folder under ios/. Go runs with the package's
 module root (the nearest go.mod above it) as cwd.
 With no PATH, every package or folder changed since `git merge-base HEAD
 origin/main` is checked, untracked files included.
@@ -53,9 +53,17 @@ integration package: build compiles its test binary with the tag of its
 one tag), and its tests run once, against this checkout's test stack, in place
 of -short. Its env is the service's env.test overlaid with the stack settings,
 plus prebuilt stubs when the service has tests/testenv/cmd/buildstubs.
+Test files directly in tests/ are an integration package too, also beside a non-test file.
 
 Frontend folder: biome format --write, then Biome check, Stylelint on the folder's .scss files, and a webapp
 tsc --noEmit filtered to the folder.
+
+iOS path: one typecheck of the app covers every iOS PATH of the run (scripts/lib/ios.py). It reads each
+file of the target and reports only the errors in the PATHs, because another lane can be half-written.
+It needs no build and no simulator. Each --tests name is `Suite/test`, and a PATH must declare it. The
+check also fails on a `// STUB` comment that is left. With --red, stubs are allowed, but a stub that
+calls fatalError fails: a crash would end the shared test run. An iOS red check proves only that the
+stubs and the tests compile; `scripts/ios red` proves for all lanes together that the tests fail.
 
 Product checks: .harness/check.json lists extra commands, so that a builder sees a product lint before
 the gate does. Each entry is {"name", "run", "paths"}: "run" is the command, run from the repo root,
@@ -84,6 +92,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "scripts", "lib"))
 import check_stamp  # noqa: E402
 import gitutil  # noqa: E402
+import ios  # noqa: E402
 import services  # noqa: E402
 import stackenv  # noqa: E402
 import stubs  # noqa: E402
@@ -108,6 +117,10 @@ def is_backend(rel: str) -> bool:
 
 def is_frontend(rel: str) -> bool:
     return rel == "webapp/src" or rel.startswith("webapp/src/") or rel == "webapp/e2e" or rel.startswith("webapp/e2e/")
+
+
+def is_ios(rel: str) -> bool:
+    return rel == "ios" or rel.startswith("ios/")
 
 
 def module_root(where: str) -> str | None:
@@ -198,6 +211,10 @@ def changed_paths() -> list[str]:
     for f in gitutil.changed_files(ROOT, include_deleted=False) or []:
         if is_backend(f) and f.endswith(".go"):
             d = os.path.dirname(f).split("/testdata")[0]
+        elif is_ios(f) and f.endswith(".swift"):
+            if f not in out:
+                out.append(f)
+            continue
         elif f.startswith("webapp/src/"):
             parts = f.split("/")
             d = "/".join(parts[:4]) if parts[2] == "features" and len(parts) > 4 else os.path.dirname(f)
@@ -448,7 +465,10 @@ class Pkg:
         files = go_files(self.where)
         self.test_only = all(n.endswith("_test.go") for n in files)
         self.has_tests = any(n.endswith("_test.go") for n in files)
-        self.integration = self.test_only and services.under_tests(ROOT, rel)
+        # Below tests/, a package with non-test files is a helper, such as testenv. Directly in tests/,
+        # test files can sit beside a helper file and are still the service's integration suite.
+        self.integration = services.in_tests(ROOT, rel) and (
+            self.test_only or (self.has_tests and not services.under_tests(ROOT, rel)))
 
 
 def check_backend(rel: str, tests: list[str]) -> Result:
@@ -531,7 +551,7 @@ def verify_named_mixed(first: str, rerun: str, names: dict[str, str], again: dic
 def check_backend_db(steps: Steps, res: Result, p: Pkg, tests: list[str]) -> None:
     """Store and integration packages: build, vet, then tests against this checkout's stack."""
     # go build refuses a package of only _test.go files; compiling the test binary is its build.
-    build = ["go", "test", "-c", "-o", os.devnull] if p.test_only else ["go", "build"]
+    build = ["go", "test", "-c", "-o", os.devnull] if p.test_only or p.integration else ["go", "build"]
     code, out = run([*build, *p.tags, p.pkg], p.mod)
     if code != 0:
         steps.fail("build", signal_lines(out))
@@ -792,8 +812,67 @@ def check_frontend(rel: str, tests: list[str] | None = None, red: bool = False) 
     return res
 
 
+def check_ios(paths: list[str], tests: list[str], red: bool) -> tuple[dict[str, Result], set[str]]:
+    """(result of each iOS path, named tests that a path declares). One typecheck covers every path."""
+    results = {p: Result(p) for p in paths}
+    declared: set[str] = set()
+    try:
+        app = ios.load(ROOT)
+        if app is None:
+            for r in results.values():
+                r.skip = "no iOS app in .harness/config.json; set vars.ios_project and vars.ios_scheme"
+            return results, declared
+        files: dict[str, list[str]] = {}
+        for p, res in results.items():
+            where = os.path.join(ROOT, p)
+            if os.path.isdir(where):
+                files[p] = ios.swift_files(ROOT, p)
+            elif os.path.isfile(where):
+                files[p] = [p] if p.endswith(".swift") else []
+            elif gitutil.git_lines(ROOT, "ls-files", "--", p):
+                files[p] = []  # tracked and gone: the card deletes it
+                res.ok("deleted")
+            else:
+                files[p] = []
+                res.fail("files", [f"{p} does not exist; write it, or report a card gap"])
+            if files[p] and not any(app.target_of(f) for f in files[p]):
+                res.skip = f"not in a target of {app.project}"
+        mine = sorted({f for p, group in files.items() if not results[p].skip for f in group})
+        checked = ios.typecheck(app, mine) if mine else ios.Typecheck()
+    except (ios.LayoutError, ios.ToolError) as exc:
+        for r in results.values():
+            r.fail("ios", str(exc).splitlines())
+        return results, declared
+    for p, res in results.items():
+        if res.skip or not files[p]:
+            continue
+        errors = [e for f in files[p] for e in checked.errors.get(f, [])]
+        res.fail("typecheck", errors) if errors else res.ok("typecheck")
+        for f in files[p]:
+            if f in checked.unresolved:
+                res.ok(f"not-typechecked({os.path.basename(f)} needs {checked.unresolved[f]}; the shared build checks it)")
+        stubs_left, crashes = [], []
+        for f in files[p]:
+            text = ios.read(app, f)
+            if app.target_of(f) != app.scheme:
+                declared |= ios.declared_tests(text)
+                continue
+            for n, line in enumerate(text.splitlines(), start=1):
+                if ios.STUB.search(line):
+                    stubs_left.append(f"{f}:{n}: a stub is left: {line.strip()}")
+                    if re.search(r"\b(?:fatalError|preconditionFailure)\(", line):
+                        crashes.append(f"{f}:{n}: a stub must return a neutral value, because a crash ends the shared test run")
+        if red and crashes:
+            res.fail("stubs", crashes)
+        elif not red and stubs_left:
+            res.fail("stubs", stubs_left)
+        if red and not res.failed:
+            res.red = "compiles"
+    return results, declared
+
+
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Check one Go package or webapp folder.")
+    ap = argparse.ArgumentParser(description="Check one Go package, webapp folder or iOS path.")
     ap.add_argument("--tests", default="", help="comma-separated Go test names that must exist and pass")
     ap.add_argument("--red", action="store_true",
                     help="TDD red: run only the --tests names and pass when every one of them fails")
@@ -807,10 +886,10 @@ def main() -> int:
 
     paths = [normalize(p) for p in args.paths] or changed_paths()
     if not paths:
-        print("check: nothing to check; no changed Go packages or webapp folders.")
+        print("check: nothing to check; no changed Go packages, webapp folders or Swift files.")
         return 2
 
-    if args.red and not tests and not all(is_frontend(p) for p in paths):
+    if args.red and not tests and not all(is_frontend(p) or is_ios(p) for p in paths):
         ap.error("--red needs --tests: name the new tests that must fail")
 
     try:
@@ -833,6 +912,9 @@ def main() -> int:
     stamp_tests = check_stamp.red_tests(tests) if args.red else tests
     stamps = {} if NO_WRITE else {p: check_stamp.try_stamp_file(ROOT, p, stamp_tests) for p in paths}
 
+    ios_paths = [p for p in paths if is_ios(p)]
+    ios_declared: set[str] = set()
+
     def check_one(p: str) -> Result:
         if is_backend(p):
             if not args.red:
@@ -845,15 +927,19 @@ def main() -> int:
         if is_frontend(p):
             return run_product_checks(check_frontend(p, per_path[p], args.red), extra)
         r = Result(p)
-        r.skip = "not under services/, platform/, contracts/, database/migrations, webapp/src/ or webapp/e2e/"
+        r.skip = "not under services/, platform/, contracts/, database/migrations, webapp/src/, webapp/e2e/ or ios/"
         return r
 
     # Packages that use the test database share it (one per BUILDER_ID), so they run one at a
     # time; every other package runs in parallel. Output is printed afterwards, in path order.
     serial = [p for p in paths if uses_db(p)]
     with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
-        futures = {p: pool.submit(check_one, p) for p in paths if p not in serial}
+        futures = {p: pool.submit(check_one, p) for p in paths if p not in serial and p not in ios_paths}
+        ios_job = pool.submit(check_ios, ios_paths, tests, args.red) if ios_paths else None
         done = {p: check_one(p) for p in serial}
+        if ios_job:
+            ios_results, ios_declared = ios_job.result()
+            done.update((p, run_product_checks(r, extra)) for p, r in ios_results.items())
         done.update((p, f.result()) for p, f in futures.items())
     results = [done[p] for p in paths]
 
@@ -862,11 +948,16 @@ def main() -> int:
     fe_missing: list[str] = []
     if tests and fe_results and not any("list:FAIL" in r.steps for r in fe_results):
         go_claimed = {t for p in go_paths for t in per_path[p]} if go_paths else set()
-        fe_tests = [t for t in tests if t not in go_claimed]
+        fe_tests = [t for t in tests if t not in go_claimed and t not in ios_declared]
         fe_listed = [l for r in fe_results for l in r.listed]
         fe_missing = [t for t in fe_tests if not any(t in l for l in fe_listed)]
 
-    failed = bool(nowhere or fe_missing)
+    ios_missing: list[str] = []
+    if tests and ios_paths and not fe_results and not all(done[p].skip for p in ios_paths):
+        claimed = {t for p in go_paths for t in per_path[p]} if go_paths else set()
+        ios_missing = [t for t in tests if t not in claimed and t not in ios_declared]
+
+    failed = bool(nowhere or fe_missing or ios_missing)
     ran = 0
     for r in results:
         if r.skip:
@@ -883,7 +974,7 @@ def main() -> int:
                 print("\n".join(r.lines))
         else:
             print(f"PASS  {r.path}  [{' '.join(r.steps)}]")
-            if nowhere or fe_missing:
+            if nowhere or fe_missing or ios_missing:
                 continue  # the card is not done while one of its tests is missing
             if NO_WRITE:
                 continue
@@ -898,6 +989,9 @@ def main() -> int:
     if fe_missing:
         print("FAIL  --tests  [list:FAIL]")
         print("\n".join(f"    [list] named test not listed by playwright --list: {t}" for t in fe_missing))
+    if ios_missing:
+        print("FAIL  --tests  [tests:FAIL]")
+        print("\n".join(f"    [tests] no checked file declares the test {t}; a name is `Suite/test`" for t in ios_missing))
     if failed:
         return 1
     if ran == 0:

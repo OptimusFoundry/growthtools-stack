@@ -24,7 +24,7 @@ HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 HAVE_GO = shutil.which("go") is not None
 
 FILES = {
-    ".harness/config.json": '{"vars": {"go_services": "core edge"}}\n',
+    ".harness/config.json": '{"vars": {"go_services": "core edge flat"}}\n',
     "services/core/go.mod": "module fx\n\ngo 1.21\n",
     "services/core/go.sum": "",
     "database/migrations/V0001__init.sql": (
@@ -134,6 +134,21 @@ FILES = {
         "\tif _, err := os.Stat(os.Getenv(\"TESTENV_STUB_DIR\") + \"/stub-marker\"); err != nil {\n"
         "\t\tt.Fatal(err)\n\t}\n}\n"
     ),
+    # test files directly in tests/, beside a tagged non-test file: not only _test.go files, and
+    # still an integration package
+    "services/flat/go.mod": "module flatfx\n\ngo 1.21\n",
+    "services/flat/go.sum": "",
+    "services/flat/env.test": "FLAT_MARKER=from-flat-env\n",
+    "services/flat/tests/fake_client.go": (
+        "//go:build integration\n\npackage tests\n\nconst wantMarker = \"from-flat-env\"\n"
+    ),
+    "services/flat/tests/main_test.go": (
+        "//go:build integration\n\npackage tests\n\nimport (\n\t\"os\"\n\t\"testing\"\n)\n\n"
+        "func TestReadsTheStackEnv(t *testing.T) {\n\tt.Parallel()\n"
+        "\tif testing.Short() {\n\t\tt.Fatal(\"ran with -short\")\n\t}\n"
+        "\tif os.Getenv(\"FLAT_MARKER\") != wantMarker {\n"
+        "\t\tt.Fatal(\"services/flat/env.test was not loaded\")\n\t}\n}\n"
+    ),
     # a second service: its tests/ packages are integration packages too, read its own env.test,
     # and get no stubs, because it has no tests/testenv/cmd/buildstubs
     "services/edge/go.mod": "module edgefx\n\ngo 1.21\n",
@@ -183,7 +198,7 @@ class Fixture(unittest.TestCase):
             dst = os.path.join(cls.root, "scripts", name)
             shutil.copy(os.path.join(HERE, name), dst)
             os.chmod(dst, 0o755)
-        for name in ("affected.py", "check_stamp.py", "gitutil.py", "services.py", "stackenv.py", "stubs.py"):
+        for name in ("affected.py", "check_stamp.py", "gitutil.py", "ios.py", "services.py", "stackenv.py", "stubs.py"):
             shutil.copy(os.path.join(HERE, "lib", name), os.path.join(cls.root, "scripts", "lib"))
 
     @classmethod
@@ -774,6 +789,15 @@ class TestCheckBackend(Fixture):
             code, out, _ = self.check("services/edge/tests/live", env={"DB_HOST": "127.0.0.1"})
         self.assertEqual(code, 0, out)
         self.assertIn("PASS  services/edge/tests/live  [gofmt build vet test pattern-lint", out)
+
+    def test_test_files_directly_in_tests_run_as_integration(self):
+        with socket.socket() as srv:
+            srv.bind(("127.0.0.1", 0))
+            srv.listen(5)
+            self.stack_script(srv.getsockname()[1])
+            code, out, _ = self.check("services/flat/tests", env={"DB_HOST": "127.0.0.1"})
+        self.assertEqual(code, 0, out)
+        self.assertIn("PASS  services/flat/tests  [gofmt build vet test pattern-lint", out)
 
     def test_two_services_in_one_run_share_one_stack_setup(self):
         # test-stack-env probes docker and may clone a BUILDER_ID database: once per run, not per service.

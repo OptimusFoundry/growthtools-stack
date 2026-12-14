@@ -2,7 +2,7 @@
 
 # Claude Code harness
 
-`AGENTS.md` is the project guide for any coding agent, and this file imports it. This file adds what is specific to Claude Code: skills, agents, hooks and dispatch. The path-scoped rules in `.claude/rules/` load only when a task needs them. For example, `ios-workflow.md` loads when you read a file under `ios/` or `mockups/`. The `CLAUDE.md` file of each package imports the `AGENTS.md` file of that package.
+`AGENTS.md` is the project guide for any coding agent, and this file imports it. This file adds what is specific to Claude Code: skills, agents, hooks and dispatch. The path-scoped rules in `.claude/rules/` load only when a task needs them. The `CLAUDE.md` file of each package imports the `AGENTS.md` file of that package.
 
 ## Implementation workflow
 
@@ -14,7 +14,7 @@ The main session (main) is a dispatcher. Main does not write product source by h
    - For a full-stack feature from a PRD or a change brief, run the `feature-flow` skill yourself. The skill plans, builds and ships one slice at a time. For many features at one time, dispatch `epic-supervisor`.
    - For backend-only work, dispatch `backend-supervisor`. It commits the contract cards first, then starts builders through `scripts/swarm`. Two builders that run at the same time never share a package. The epic ships as one PR through `scripts/ship`.
    - For frontend-only work, dispatch `frontend-supervisor`.
-   - For native iOS work, dispatch `ios-supervisor` on a plan from `ios-plan-writer`. It gates on the `ios-test-coverage-check` skill. For the iOS workflow, read `.claude/rules/ios-workflow.md`.
+   - For iOS-only work, dispatch `ios-supervisor`. It needs a Mac with Xcode. Write the PRD of an iOS feature with the `ios-writing-prds` skill.
 
 A supervisor dispatches each builder with only a card key. A small edit to existing code is a card with Shape `edit-existing`, not an inline edit by main.
 

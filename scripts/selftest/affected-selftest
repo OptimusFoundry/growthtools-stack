@@ -2,7 +2,7 @@
 """Selftest for scripts/lib/affected.py: runs it against a fixture repo with a go.work and four modules.
 
 Covers the reverse-dependency closure across modules, a test-only change, the tests/ domain and
-direct-import rules, the helper-under-tests rule, the store packages per service (both store dirs), the go.mod, go.work and migrations fallbacks,
+direct-import rules, the helper-under-tests rule, a service with its test files directly in tests/, the store packages per service (both store dirs), the go.mod, go.work and migrations fallbacks,
 and --service output. Needs go on PATH; without it the last line is `skipped: go not installed`.
 Exit 0 when every case passes. Stdlib only.
 """
@@ -53,15 +53,28 @@ FILES = {
     "README.md": "fixture\n",
 }
 
+# A service with its test files directly in tests/, beside helper packages. helper.go is a tagged
+# non-test file in the same package, so the package is not only _test.go files.
+FLAT_FILES = {
+    "go.work": FILES["go.work"].replace("\t./services/edge\n", "\t./services/edge\n\t./services/flat\n"),
+    "services/flat/go.mod": "module example.com/flat\n\ngo 1.22\n\nrequire example.com/platform v0.0.0\n",
+    "services/flat/internal/billing/b.go": "package billing\n\nimport \"example.com/platform/util\"\n\nfunc B() { util.U() }\n",
+    "services/flat/tests/mocks/registry.go": "package mocks\n\nfunc Reg() {}\n",
+    "services/flat/tests/helper.go": "//go:build integration\n\npackage tests\n\nfunc help() {}\n",
+    "services/flat/tests/main_test.go": ("//go:build integration\n\npackage tests\n\nimport (\n\t\"testing\"\n\n"
+                                         "\t\"example.com/flat/tests/mocks\"\n)\n\n"
+                                         "func TestA(t *testing.T) { help(); mocks.Reg() }\n"),
+}
+
 
 def git(repo: Path, *args: str) -> None:
     subprocess.run(["git", "-C", str(repo), "-c", "user.email=t@t", "-c", "user.name=t", *args],
                    check=True, capture_output=True)
 
 
-def make_repo(tmp: Path) -> Path:
+def make_repo(tmp: Path, files: dict = FILES) -> Path:
     repo = tmp / "repo"
-    for rel, text in FILES.items():
+    for rel, text in files.items():
         (repo / rel).parent.mkdir(parents=True, exist_ok=True)
         (repo / rel).write_text(text)
     subprocess.run(["git", "init", "-q", str(repo)], check=True)
@@ -258,6 +271,33 @@ def main() -> int:
         rc, out, err = run(repo, "--service", "edge", "--base", "no-such-ref")
         check("an unknown base reads as affected, never as nothing", out.strip() == "affected=true", out + err)
         check("an unknown base says why on stderr", "fetch-depth" in err, err)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = make_repo(Path(tmp), {**FILES, **FLAT_FILES})
+
+        r = analyse("services/flat/tests/mocks/registry.go")
+        check("a helper beside root test files picks every tests/ package, and no unit package",
+              r.get("integ_pkgs") == {"flat": ["./tests/..."]} and r.get("unit_pkgs") == {}, r)
+
+        r = analyse("services/flat/tests/helper.go")
+        check("a non-test file directly in tests/ counts as a helper",
+              r.get("integ_pkgs") == {"flat": ["./tests/..."]} and r.get("unit_pkgs") == {}, r)
+
+        r = analyse("services/flat/tests/main_test.go")
+        check("an edited root test file picks the root tests/ package, and no unit package",
+              r.get("integ_pkgs") == {"flat": ["./tests"]} and r.get("unit_pkgs") == {}, r)
+
+        r = analyse("services/flat/internal/billing/b.go")
+        check("a root tests/ package covers every domain, so any internal/ change picks it",
+              r.get("integ_pkgs") == {"flat": ["./tests"]}
+              and r.get("unit_pkgs") == {"services/flat": ["./internal/billing"]}, r)
+
+        r = analyse("platform/util/util.go")
+        check("a closure-only change picks no root tests/ package", r.get("integ_pkgs") == {}, r)
+
+        r = analyse("services/core/internal/billing/b.go")
+        check("a service with tests/<domain> packages is picked as before",
+              r.get("integ_pkgs") == {"core": ["./tests/billing"]}, r)
     print("\n%d failure(s)" % failures)
     return 1 if failures else 0
 

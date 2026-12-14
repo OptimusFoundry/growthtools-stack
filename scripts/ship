@@ -11,7 +11,7 @@ PR is a number, URL or branch; the default is the PR for the current branch.
    - The PR body is the message, plus one `Ticket: <KEY>` line for the title key and for each
      key in the branch commits' `Ticket:` trailers. Aijira closes tickets from these lines.
    - Each of those tickets was claimed in Aijira at least once (read from its public API).
-   Verifies content-fingerprinted gate (`go`, `frontend`) and QA review stamps for product changes.
+   Verifies content-fingerprinted gate (`go`, `frontend`, `ios`) and QA review stamps for product changes.
    It first fetches the PR's base branch (and the head commit if it is missing), then diffs the
    head against origin/<base>. scripts/gate and scripts/review-stamp default to origin/main; for
    another base, pass them --base origin/<base>. Each fingerprint includes the merge-base, so a
@@ -280,6 +280,8 @@ def _check_ship_stamps(root: str, head_oid: str, base_ref: str, head_ref: str) -
         problems.append("missing passing Go gate stamp; run scripts/gate --changed --integ before shipping")
     if fps["frontend"] and ship_stamp.read_stamp(root, "frontend", fps["frontend"]) is None:
         problems.append("missing passing frontend gate stamp; run scripts/gate frontend before shipping")
+    if fps["ios"] and ship_stamp.read_stamp(root, "ios", fps["ios"]) is None:
+        problems.append("missing passing iOS gate stamp; run scripts/gate ios before shipping")
     qa = ship_stamp.read_stamp(root, "qa", fps["product"])
     qa_meta = (qa.get("meta") or {}) if qa is not None else {}
     qa_reviewers = qa_meta.get("reviewers")

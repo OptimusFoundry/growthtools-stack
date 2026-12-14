@@ -72,6 +72,10 @@ REUSE_HINT = "name the closest existing code, or `new — <reason>`"
 FILE_SUFFIX_RE = re.compile(r"\.[A-Za-z0-9]{1,5}$")
 FILE_BULLET_RE = re.compile(r"^[-*]\s+`([^`]+)`\s*(\([^)]*\))?\s*$")
 GO_TEST_RE = re.compile(r"^Test\w+(/.+)?$")
+# `Suite/test`, as `scripts/check` and the Xcode result bundle name it.
+IOS_TEST_RE = re.compile(r"^[A-Z]\w*(?:/[A-Za-z]\w*)+$")
+# iOS shapes whose behavior a test must prove. The test file sits in the card.
+IOS_TESTED_SHAPES = ("ios-model", "ios-store", "ios-networking", "ios-design-system", "ios-screen", "ios-uitest")
 NO_HELPERS = {"", "-", "—", "none", "n/a", "na"}
 # Words that leave the builder a decision the plan should have made.
 DECISION_WORDS = ("appropriate", "as needed", "etc.", "if necessary", "handle errors")
@@ -536,8 +540,11 @@ def check_callers_coverage(text: str, rel: Path, all_card_files: set[str]) -> li
     return errors
 
 
-def check_structural_server_rules(key: str, title: str, body: str, card: dict, server_rules: dict | None) -> list[str]:
-    """Enforce structural Aijira rules locally, synced with `/api/public/rules?format=json` when available."""
+def check_structural_server_rules(key: str, title: str, body: str, card: dict, server_rules: dict | None,
+                                  layer: str = "") -> list[str]:
+    """Enforce structural Aijira rules locally, synced with `/api/public/rules?format=json` when available.
+
+    The rules list Package as required. The server does not require it on layer `ios`."""
     errors: list[str] = []
     sections = card["sections"]
     sev_by_rule: dict[str, str] = {}
@@ -560,6 +567,8 @@ def check_structural_server_rules(key: str, title: str, body: str, card: dict, s
         ]
         if srv_req:
             required_sections = srv_req
+    if str(layer or "").strip().lower() == "ios":
+        required_sections = [s for s in required_sections if s != "Package"]
     if is_error_rule("section_missing"):
         by_lower = {k.lower(): v for k, v in sections.items()}
         for req in required_sections:
@@ -618,6 +627,13 @@ def check_card(key, item, card, agent, tickets):
         errors.append(f"{key}: card has no `**Shape:**` line before the first heading")
     elif shape not in tickets.SHAPES:
         errors.append(f"{key}: Shape `{shape}` is not one of {', '.join(tickets.SHAPES)}")
+
+    if side == "ios":
+        card_errors, card_warnings = check_ios_card(key, card, shape, tickets)
+        return errors + card_errors, warnings + card_warnings + check_acceptance(key, item, sections, tickets) \
+            + decision_warnings(key, sections), []
+    if shape and shape.startswith("ios-"):
+        errors.append(f"{key}: Shape `{shape}` is only for a ticket of the ios layer")
 
     packages = []
     structured_pkgs = [str(p).strip().strip("`").rstrip("/") for p in (item.get("packages") or []) if str(p).strip()]
@@ -682,11 +698,62 @@ def check_card(key, item, card, agent, tickets):
 
     warnings += check_acceptance(key, item, sections, tickets)
 
+    return errors, warnings + decision_warnings(key, sections), packages
+
+
+def decision_warnings(key, sections):
     behavior = sections.get("Behavior", "")
-    for word in DECISION_WORDS:
-        if re.search(r"(?<![A-Za-z])" + re.escape(word) + r"(?![A-Za-z])", behavior, re.IGNORECASE):
-            warnings.append(f"{key}: Behavior says \"{word}\"; state the exact choice for the builder")
-    return errors, warnings, packages
+    return [f"{key}: Behavior says \"{word}\"; state the exact choice for the builder" for word in DECISION_WORDS
+            if re.search(r"(?<![A-Za-z])" + re.escape(word) + r"(?![A-Za-z])", behavior, re.IGNORECASE)]
+
+
+def check_ios_card(key, card, shape, tickets):
+    """An iOS card lists files, not packages: an iOS folder holds one layer of every feature."""
+    errors, warnings = [], []
+    sections = card["sections"]
+    if shape and not shape.startswith("ios-") and shape not in ("contract", "edit-existing"):
+        errors.append(f"{key}: Shape `{shape}` is not an iOS Shape; use `contract`, `edit-existing` or an `ios-` Shape")
+    if sections.get("Package", "").strip():
+        errors.append(f"{key}: an iOS card has no `## Package` section; `## Files` is its write scope")
+    paths = [p for path, _new in file_bullets(card) for p in ticket_corpus.expand_braces(path)]
+    bullets = [l.strip() for l in sections.get("Files", "").splitlines() if l.strip()]
+    if not bullets:
+        errors.append(f"{key}: card has no `## Files` section, or it lists no paths")
+    for b in bullets:
+        if not FILE_BULLET_RE.match(b):
+            errors.append(f"{key}: Files bullet `{b[:70]}` must be one backticked path, optionally followed by `(new)`")
+    for p in paths:
+        if not p.startswith("ios/"):
+            errors.append(f"{key}: Files `{p}` must be under `ios/`")
+        elif not Path(p).suffix:
+            errors.append(f"{key}: Files `{p}` is a folder; list each file, because the files are the write scope")
+    if shape in IOS_TESTED_SHAPES:
+        if not any(re.search(r"Tests/.*\.swift$", p) for p in paths):
+            errors.append(f"{key}: a `{shape}` card must list its test file")
+        tests_key = "Tests" if "Tests" in sections else "Key tests"
+        table = tickets.table_first_column(sections.get(tests_key, ""))
+        if table is None or table[0].lower() != "name" or not table[1]:
+            errors.append(f"{key}: a `{shape}` card needs a `## Key tests` table whose first column is `name`")
+        else:
+            for name in table[1]:
+                if not IOS_TEST_RE.match(name.strip("`")):
+                    errors.append(f"{key}: Tests name `{name}` is not `Suite/test`, for example `TripTests/completesStop`")
+    return errors, warnings
+
+
+def check_design_system_slices(shapes, where_slice):
+    """A screen builds only on reviewed components, so a design-system card is in an earlier slice."""
+    errors = []
+    for ds in (k for k, s in shapes.items() if s == "ios-design-system"):
+        for screen in (k for k, s in shapes.items() if s == "ios-screen"):
+            at, use = where_slice.get(ds), where_slice.get(screen)
+            if at is None and use is None:
+                errors.append(f"{ds} is an ios-design-system card and {screen} is an ios-screen card, "
+                              "but the plan has no `## Slices` table; put the design-system card in an earlier slice")
+            elif at is not None and use is not None and at[0] == use[0]:
+                errors.append(f"{ds} (ios-design-system) and {screen} (ios-screen) are in one slice; "
+                              "put the design-system card in an earlier slice")
+    return errors
 
 
 def file_bullets(card):
@@ -917,7 +984,7 @@ def lint(plan: Path, text: str, root: Path, tickets, client, epic) -> tuple[list
         card_warns += check_blocked_commands(key, parsed[key])
         errors += [f"{rel}: {e}" for e in card_errors]
         warnings += [f"{rel}: {w}" for w in card_warns]
-        if packages and status not in ("done", "canceled"):
+        if (packages or tickets.agent_layer(agent) == "ios") and status not in ("done", "canceled"):
             cards.append((key, packages, [p for path, _new in file_bullets(parsed[key])
                                           for p in ticket_corpus.expand_braces(path)]))
     warnings += [f"{rel}: {w}" for w in check_serial_chain(cards, deps)]
@@ -926,6 +993,8 @@ def lint(plan: Path, text: str, root: Path, tickets, client, epic) -> tuple[list
     elif builders > PLAN_CARDS_WARN:
         warnings.append(f"{rel}: plan has {builders} builder cards, more than {PLAN_CARDS_WARN}; {PLAN_SIZE_HINT}")
     errors += [f"{rel}: {e}" for e in check_slice_order(text, deps, builder_keys)]
+    shapes = {key: item.get("shape") or parsed[key]["shape"] for key, _w, item in found if item.get("status") != "canceled"}
+    errors += [f"{rel}: {e}" for e in check_design_system_slices(shapes, where_slice)]
 
     named = []
     for key, where, item in found:
@@ -1099,7 +1168,7 @@ def lint_fragments(slug: str, root: Path, tickets, client, offline: bool = False
         deps[row.local] = local_deps + key_deps
 
         # Structural rules (synced with Aijira /api/public/rules?format=json when available)
-        errors += [f"{rel}: {e}" for e in check_structural_server_rules(row.local, title, body, card, server_rules)]
+        errors += [f"{rel}: {e}" for e in check_structural_server_rules(row.local, title, body, card, server_rules, row.layer)]
 
         # Contract refs must resolve in _head.md
         for miss_ref in tickets.validate_contract_refs(body, head_text):
@@ -1164,7 +1233,7 @@ def lint_fragments(slug: str, root: Path, tickets, client, offline: bool = False
             warnings += [f"{rel}: {w}" for w in card_warns]
         else:
             pkgs = raw_pkgs
-        if pkgs:
+        if pkgs or (agent and tickets.agent_layer(agent) == "ios"):
             cards_for_dag.append((key, pkgs, fls))
 
     warnings += [f"{rel}: {w}" for w in check_serial_chain(cards_for_dag, deps)]
@@ -1173,6 +1242,8 @@ def lint_fragments(slug: str, root: Path, tickets, client, offline: bool = False
     elif builders > PLAN_CARDS_WARN:
         warnings.append(f"{rel}: plan has {builders} builder cards, more than {PLAN_CARDS_WARN}; {PLAN_SIZE_HINT}")
     errors += [f"{rel}: {e}" for e in check_slice_order(head_text, deps, builder_keys, allow_skeleton=True)]
+    shapes = {key: item.get("shape") or parsed[key]["shape"] for key, _w, item in found}
+    errors += [f"{rel}: {e}" for e in check_design_system_slices(shapes, where_slice)]
 
     # Run plan-dag verification on fragment cards (Go import graph, overlaps, cycles)
     dag_input = [

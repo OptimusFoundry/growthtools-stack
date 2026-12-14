@@ -38,7 +38,7 @@
     },
     ".agents/agents/code-reviewer.md": {
       "class": "generated",
-      "sha256": "4e14cd8c50971d8b22aae60152fad8113be4685e9b4f08548a8e4732db8f654e"
+      "sha256": "79cf963412ec5cb39b622e7de1f6ea70cd41c3724d677aec879ed17b45ed3938"
     },
     ".agents/agents/codemod-supervisor.md": {
       "class": "generated",
@@ -50,15 +50,15 @@
     },
     ".agents/agents/consistency-auditor.md": {
       "class": "generated",
-      "sha256": "a6f3597cb002f7a696912ba3201d0a87823b88ac1c53d9236b076ae5d9277421"
+      "sha256": "4710462f2ecf79b23bb3ab348bbab2cc96327b202d8777eca5697d4a5c379c6d"
     },
     ".agents/agents/epic-supervisor.md": {
       "class": "generated",
-      "sha256": "a03287a9b0dc4357ec36eee5bdd1bb8f2d51e363c9e71859c0264ca2cec2668a"
+      "sha256": "39680e6f6998b19d8a98a1960d9d5d18a9aa87d3c1bb2dd45618038bf9cd2c91"
     },
     ".agents/agents/frontend-a11y-auditor.md": {
       "class": "generated",
-      "sha256": "8998bd7c1e9e8d91689b7062158e915fce317141d4ebccee84410d3ccef8b93b"
+      "sha256": "09e31ac337f81db2b2d0336ff22dbb2b3384b871e8cb206b336eb728e44092e8"
     },
     ".agents/agents/frontend-a11y-checker.md": {
       "class": "generated",
@@ -88,57 +88,25 @@
       "class": "generated",
       "sha256": "1f8cd652a4657290f0d63024864ebc382673c05568d830d2af02992c4e578bef"
     },
-    ".agents/agents/ios-code-explorer.md": {
+    ".agents/agents/ios-builder.md": {
       "class": "generated",
-      "sha256": "fe93131fe9800110dccae7340cce6df5105698a4eb6e0bf04cbc5e357b2ca614"
+      "sha256": "6daa3d888bce6ca095a529fd7383af9b09dac25c7f41a87ab5cc07d0e5b906b0"
     },
     ".agents/agents/ios-code-reviewer.md": {
       "class": "generated",
-      "sha256": "ece0c2fb91644c1dde4531f92e9b67aaa3039bd0ad8aa37893597ad775a3e097"
-    },
-    ".agents/agents/ios-design-system.md": {
-      "class": "generated",
-      "sha256": "7c771b919d99a6a173c8284b9b34947621bc44ed6af64308ee69081fa8c21e43"
+      "sha256": "6f876ec90c83fd9e24ea6018838cf2b2d0be56e7d2e5554f9c74a1e5592bd9ef"
     },
     ".agents/agents/ios-mockups-screen-builder.md": {
       "class": "generated",
-      "sha256": "14443297f0b3e476c88b733229afb5ab7a41ae94f7c27d4235c8a5bdea40776a"
-    },
-    ".agents/agents/ios-model-scaffold.md": {
-      "class": "generated",
-      "sha256": "332a15dbea253929e868c9d7507c00cb8f40e48b624a088087e24174752b39c4"
-    },
-    ".agents/agents/ios-networking-endpoint.md": {
-      "class": "generated",
-      "sha256": "dba37972dbf45c8cab55f0fe744a48a5e64a447364a97bff8a357ad0ffb1747f"
-    },
-    ".agents/agents/ios-plan-critic.md": {
-      "class": "generated",
-      "sha256": "414fdd9b299442d6c27f8e6de8d0d41b4646bf452d07a86753ce1991836f8e33"
-    },
-    ".agents/agents/ios-plan-writer.md": {
-      "class": "generated",
-      "sha256": "8706f3cce7b559ffd2ef0faab752c423ab8ea95f5b9fdfbf7827525ec26bc7b3"
-    },
-    ".agents/agents/ios-screen-builder.md": {
-      "class": "generated",
-      "sha256": "b573bf7e82cc780ba0ad84bd973f564fb1f0b3047ea3035ddc04aa1badd009fa"
-    },
-    ".agents/agents/ios-snapshot-test-writer.md": {
-      "class": "generated",
-      "sha256": "751d5529717fc497fca90e0ff2950ec676acd595c0623d854e4dcfb3c17a4ef8"
+      "sha256": "1c69403c5c2ff92ff641f19bab78a38255f5909a247f2edac08ea5cd06394404"
     },
     ".agents/agents/ios-supervisor.md": {
       "class": "generated",
-      "sha256": "6559bd88c7d95cfd0af5e0221052134f872a459e29805c98d08c59528db69829"
+      "sha256": "e0467a004ece067cf63d535d9cfc51047a8034d0ab3599b62b95b9f2f6c33c75"
     },
     ".agents/agents/ios-test-writer.md": {
       "class": "generated",
-      "sha256": "f9ab04bb6cd87a83d9b48d19a73b9c89a2e333ae4bb21de076ef2007e271d1ba"
-    },
-    ".agents/agents/ios-uitest-writer.md": {
-      "class": "generated",
-      "sha256": "a01e95348fabee79d96a13ce638cd0cbe322505cbb11681dc13d701886d1b405"
+      "sha256": "f8c10538f96ff1b6fb1c2a6ccd41f546e7043dcb1f26ae954554587d07a53c9e"
     },
     ".agents/agents/node-service-code-editor.md": {
       "class": "generated",
@@ -162,11 +130,11 @@
     },
     ".agents/agents/plan-writer.md": {
       "class": "generated",
-      "sha256": "d55f6c8b6b9ecb378d30c4e4712959bbe15a7ab9fc6f1771e602894440992f60"
+      "sha256": "6538ae757fc29289e6f98be364b43015afe16bccba6df24e9cfdd989df65c475"
     },
     ".agents/agents/pr-supervisor.md": {
       "class": "generated",
-      "sha256": "39411e9a71afa07f95cc79ad12149e3484734f0c6a666f28831555027fba5817"
+      "sha256": "1062f9552c065eb1b4d89504be2de5079d521cde73f75f5aac57343d271c656d"
     },
     ".agents/agents/prod-db-query.md": {
       "class": "generated",
@@ -190,7 +158,7 @@
     },
     ".agents/agents/test-auditor.md": {
       "class": "generated",
-      "sha256": "41b5af51e398dbadef815fed42038e827b8d37b028fe162da22ffe7210baca75"
+      "sha256": "07e34b9661fb34869b13416a0f665afdc4fd409a10c844d68dfed8221dcc7dc0"
     },
     ".agents/hooks.json": {
       "class": "generated",
@@ -210,7 +178,7 @@
     },
     ".agents/rules/claude-harness.md": {
       "class": "generated",
-      "sha256": "6259b85118a43860cd9c3f0d77329dde60006007b1f4b65a32a21200a4b5d15a"
+      "sha256": "02c7d51f96c0f73e7ca18fdb5858ce2c51933283399d2b9fe312f3559ce990c3"
     },
     ".agents/rules/webapp-skills.md": {
       "class": "generated",
@@ -222,11 +190,11 @@
     },
     ".claude/agents/NESTED-SUBAGENTS.md": {
       "class": "managed",
-      "sha256": "a3e16729ac9edefd793415de68ad9cc287bce60c4202ceecf4ad34a8a40baaea"
+      "sha256": "c28e7b037d91193c97bf6d0c07359c3f35af47b2b565a0032f05ded8d0726232"
     },
     ".claude/agents/README.md": {
       "class": "managed",
-      "sha256": "d065cf3b28cf4f4207ef6aa19bb3a363806236ffd34a33c4a228ee384eec76b7"
+      "sha256": "c2176556e03d0b4e34b8b7034cf2232baba1e6216911318f483bcfd49facfa7b"
     },
     ".claude/agents/engineering/backend/backend-builder.md": {
       "class": "managed",
@@ -262,7 +230,7 @@
     },
     ".claude/agents/engineering/epic-supervisor.md": {
       "class": "managed",
-      "sha256": "f26dd5a1acdc9af0235f7e6227278b662e05dda387110c6e737596eeae2eda7a"
+      "sha256": "50e6958d04bd7fc4d0c713164047de0696771d589ac091002a3fc17f3beeb798"
     },
     ".claude/agents/engineering/frontend/frontend-builder.md": {
       "class": "managed",
@@ -284,57 +252,25 @@
       "class": "managed",
       "sha256": "3c44d990cd28f75697647656be4ee02d292ffb203c3b3d13ae10e66126b5caef"
     },
-    ".claude/agents/engineering/ios/ios-code-explorer.md": {
+    ".claude/agents/engineering/ios/ios-builder.md": {
       "class": "managed",
-      "sha256": "346b5c9b967eb3eb3e0b15a0fb5b866875973541386244d67df87835a038ab6d"
+      "sha256": "adc796896983a1772123796e8ba11d49350069ed98d0c38219a682a401260463"
     },
     ".claude/agents/engineering/ios/ios-code-reviewer.md": {
       "class": "managed",
-      "sha256": "151142140b6463d601cf245595aaccd309426e0de5272e99ed58834e55abc367"
-    },
-    ".claude/agents/engineering/ios/ios-design-system.md": {
-      "class": "managed",
-      "sha256": "d7137e3807cbfa719f8b065b51dc44e6807fd0201e9f203bdb7625fccb8e58b0"
+      "sha256": "49662d7f1d78c370ea29dc71341d588a39cb13d3423a043d9c3469939ad417d1"
     },
     ".claude/agents/engineering/ios/ios-mockups-screen-builder.md": {
       "class": "managed",
-      "sha256": "0050d0b68336a905bcd0373a9f84264f5a81fde49ac72d2b1a3f8d60142e8b73"
-    },
-    ".claude/agents/engineering/ios/ios-model-scaffold.md": {
-      "class": "managed",
-      "sha256": "2f2941b8ddc4c701c80b1d6d65b350e22fdd3090b142e97a0dc0b8ee6a7eaaad"
-    },
-    ".claude/agents/engineering/ios/ios-networking-endpoint.md": {
-      "class": "managed",
-      "sha256": "6923386cfec6879e4492e38cb978f8c68ec6bf9b9451d27b2bb255161898be25"
-    },
-    ".claude/agents/engineering/ios/ios-plan-critic.md": {
-      "class": "managed",
-      "sha256": "db0d2f7a6afc8285866895cbb4fcf28c04074ed1553f06293b2186dac9b0fc21"
-    },
-    ".claude/agents/engineering/ios/ios-plan-writer.md": {
-      "class": "managed",
-      "sha256": "463a95ce8141ee1f0e35742c9fd8a58d2a1336eb942fecd56131a6b38e10c783"
-    },
-    ".claude/agents/engineering/ios/ios-screen-builder.md": {
-      "class": "managed",
-      "sha256": "bc9722933b96f974e750316e2d103b645225db60a90ee3e69dd5900dbaf091f4"
-    },
-    ".claude/agents/engineering/ios/ios-snapshot-test-writer.md": {
-      "class": "managed",
-      "sha256": "4dff1875e60fac6c5a47176e1653fb4004f2788b828aa7b0db669304c2e706ab"
+      "sha256": "962bb37f20d36a16e9cdddbeb90dc9689f826c4d5f193132ad46ac44d968d29d"
     },
     ".claude/agents/engineering/ios/ios-supervisor.md": {
       "class": "managed",
-      "sha256": "1eda11cdfda2f0928a88a7bcce69f4926aa86f4b3850de2764199e9b2ef673b3"
+      "sha256": "92f1b6299129005090abc13e54786a4ce9fc7cd814335fb31303f90e7b7663c8"
     },
     ".claude/agents/engineering/ios/ios-test-writer.md": {
       "class": "managed",
-      "sha256": "651821a4cbbca0985210d9d19ee7562a7b0354798893a08f598dfc4b0344718c"
-    },
-    ".claude/agents/engineering/ios/ios-uitest-writer.md": {
-      "class": "managed",
-      "sha256": "39eafcd4fe5ffcd43a2939911f29d0898dcabe89ed7354ad8043e1cc64520da2"
+      "sha256": "6eac6a45313bb7cb188db57a9c3bba2901d3b3491908e114fdc4ad8925f55219"
     },
     ".claude/agents/engineering/node-service-code-editor.md": {
       "class": "managed",
@@ -358,7 +294,7 @@
     },
     ".claude/agents/engineering/plan-writer.md": {
       "class": "managed",
-      "sha256": "0cdc4a2263d99490751b4e833e3a319f73748b931bc8bdfef1f78451ae5645ef"
+      "sha256": "8893625f94be8433b50f4a38e2b8a6c007e095978609cab725d2af7b8e57dc68"
     },
     ".claude/agents/ops/prod-db-query.md": {
       "class": "rendered",
@@ -386,7 +322,7 @@
     },
     ".claude/agents/qa/code-reviewer.md": {
       "class": "managed",
-      "sha256": "c85531f51b7bc5440b3832953912fe39cd4bc312bdd321ec3beed2019ffe2008"
+      "sha256": "d28a0bd57c5aca64453ce3a9603e91d8613bcbbdb99be01fde3d46cc97445b7d"
     },
     ".claude/agents/qa/consistency-auditor-scripts/backend-corpus.py": {
       "class": "managed",
@@ -406,11 +342,11 @@
     },
     ".claude/agents/qa/consistency-auditor.md": {
       "class": "managed",
-      "sha256": "9368ca7032d9d432daf0120982d4009d372b20cd6e6e9c20e593b6c669784670"
+      "sha256": "f878548eb674a6b8cbd02d7cb5c1c7c8aa09a915ea444f91e52682d94b74ab29"
     },
     ".claude/agents/qa/frontend-a11y-auditor.md": {
       "class": "managed",
-      "sha256": "16775b5acd312f42b02724fb4df95f0dcde26cb50cdf63ebce9e925453f535eb"
+      "sha256": "a97c6d7e5e976fc4b46350fcaa8aa9da0d091ff1618420920205478298a50327"
     },
     ".claude/agents/qa/frontend-a11y-checker.md": {
       "class": "managed",
@@ -422,7 +358,7 @@
     },
     ".claude/agents/qa/pr-supervisor.md": {
       "class": "managed",
-      "sha256": "f7aebe1147099542eda6b59188e65ae88b20d740d081bbee17558adf608dd898"
+      "sha256": "e1f0b3a27f889709ac3c6c75bf3336bf86272bfdaa5f1746f9a4905774c2876c"
     },
     ".claude/agents/qa/review-checker.md": {
       "class": "managed",
@@ -434,19 +370,19 @@
     },
     ".claude/agents/qa/test-auditor.md": {
       "class": "managed",
-      "sha256": "0d99f7577a08fe116ce5b2dd038faea849f30a8dc08a026eec071cfbb5313703"
+      "sha256": "e438978877a0162f1911c3582a8831dd9329a707fff9abce1bc746c224295d54"
     },
     ".claude/agents/routing.base.yml": {
       "class": "managed",
-      "sha256": "8c489bd7a983a97050e19deaf35539b16cfe79459497e6ce8083de923bfbd36a"
+      "sha256": "2d371ebe0de4fb96b47c0806775a842b4962ccb9dd9eff0fb85333f765c0213e"
     },
     ".claude/agents/routing.yml": {
       "class": "merged",
-      "sha256": "2ec067ac6389a4caacf440b180338fadab35943677586583fbb65cf375baba00"
+      "sha256": "5405f30c5fad4adf35cf82f0841f83f20865cc0b74a8ca99d8982ce48e1700a8"
     },
     ".claude/commands/ios-worktree.md": {
       "class": "managed",
-      "sha256": "b4460209c228dbded785698f8229817d7727c1cca2e6f61b84529c03d2f7a705"
+      "sha256": "5693458adc782d6c035556f2c556858dc64774271fbf113a4a8bb9bd986466f0"
     },
     ".claude/hooks/agy/bridge.py": {
       "class": "managed",
@@ -454,7 +390,7 @@
     },
     ".claude/hooks/builder/builder-bash-guard.py": {
       "class": "managed",
-      "sha256": "03f7702f2106b4671db56866ccf50fd609466e8dd3120f5842edc8b4190bca33"
+      "sha256": "7a5a56d17afefb475d88d71a2cb5509cd92111efc6cbd64847cb70949c781374"
     },
     ".claude/hooks/builder/card-done-check.py": {
       "class": "managed",
@@ -522,23 +458,11 @@
     },
     ".claude/scripts/ios/fast-uitest.sh": {
       "class": "managed",
-      "sha256": "db1d15576ddc10034d150f64ff4fb6ea6fb455d942f2bd9e986edb8b99bf0fba"
-    },
-    ".claude/scripts/ios/ios-gate-check.sh": {
-      "class": "managed",
-      "sha256": "b3fae5e30bd480a7b758ce3d3e62410d14e7abae3f10e8730382a33f29b3daaa"
+      "sha256": "ef3a673b237e3b64342322bc101fee1c129d7749ffdf2641fe698d8c2dee18f4"
     },
     ".claude/scripts/ios/ios-worktree-warm.sh": {
       "class": "managed",
-      "sha256": "f6346de8427e1038acf0ec63ff6496f62742a8b38c1756bf2fd54df9cd7be6d6"
-    },
-    ".claude/scripts/ios/refresh-lsp-index.sh": {
-      "class": "managed",
-      "sha256": "0a28f1a50a1e7b777295f7fed19f9c4beea1152823727bb6020f4552eebfa997"
-    },
-    ".claude/scripts/ios/swift-lsp-query.py": {
-      "class": "managed",
-      "sha256": "8123153b62805ea8389c599c14ccb51d58cfe3fed1f51b836a38861944d7209a"
+      "sha256": "2d3b9b3f5ca3b2c7432f0b03e67a11ea41683bcf38e097d6b39453fcb85fe4cd"
     },
     ".claude/settings.base.json": {
       "class": "managed",
@@ -562,7 +486,7 @@
     },
     ".claude/skills/backend-build-recipes/references/lane-audit.md": {
       "class": "managed",
-      "sha256": "bfb55823ca036750cce554b29d97f1e084c818fb4e6c796dfa3216825e0b0364"
+      "sha256": "9a62f14b743743e93543645b834e51d680646e3e179105642c15acf13e8631d7"
     },
     ".claude/skills/backend-build-recipes/references/shapes/edit-existing.md": {
       "class": "managed",
@@ -610,19 +534,19 @@
     },
     ".claude/skills/feature-flow/SKILL.md": {
       "class": "managed",
-      "sha256": "857b400a3f148cc3c678ecb70ea06db6115e6cb72f310ccb2516306f9b7fc33f"
+      "sha256": "0c5f09370acf79a1ddf658467c50f505ee07b7f473828ed17bcbaa9f96094223"
     },
     ".claude/skills/feature-flow/references/plan-card-format.md": {
       "class": "managed",
-      "sha256": "b5435e18c8382026866dd80f5413b47ce8aab477cd754b75cff167afff810864"
+      "sha256": "9324244895545b3bf72a835005b9d0d7c231762f719c3ea10a68dde78f359ee9"
     },
     ".claude/skills/feature-flow/references/plan-critic-checks.md": {
       "class": "managed",
-      "sha256": "603ccdce4eca07cac5756909f92e53d27d55e5e2b378154f2fcac874e3d7327e"
+      "sha256": "4c813790e192affa77463b6800cdffe746179897731b3b4641e53e9862429eff"
     },
     ".claude/skills/feature-flow/references/plan-layers.md": {
       "class": "managed",
-      "sha256": "6b7491f8e24464465d20c188e13ee26dd71d71b1a06cac429d9125953607ac04"
+      "sha256": "f5d315040f2e6e55dc6716d3dbcf0559613b52188bc85a2f7a3858f7145714e2"
     },
     ".claude/skills/feature-flow/references/plan-steps.md": {
       "class": "managed",
@@ -630,7 +554,7 @@
     },
     ".claude/skills/feature-flow/references/plan-writer-steps.md": {
       "class": "managed",
-      "sha256": "26ea55dba08af4570c652ba01982537542b71b79c90f527a878859401e032fa0"
+      "sha256": "76abba6baa25aae0d3ee9b542cad6d4df335416a51b1a33a40af3bd1e380e0d8"
     },
     ".claude/skills/feature-flow/references/research-templates.md": {
       "class": "managed",
@@ -722,7 +646,19 @@
     },
     ".claude/skills/ios-architecture-rules/SKILL.md": {
       "class": "managed",
-      "sha256": "605377b85216515574be489d6feb5800558a7664a263cbf3b24b84039e031262"
+      "sha256": "938675af485ed10716d17cb46c133acd7f1085cb9583f746c2607d3b942dffff"
+    },
+    ".claude/skills/ios-build-recipes/SKILL.md": {
+      "class": "managed",
+      "sha256": "1b2593f78f7b88179e99b1fd5b46f33fb8519e34cbad202db947aa3f8924fba7"
+    },
+    ".claude/skills/ios-build-recipes/references/audit-checklist.md": {
+      "class": "managed",
+      "sha256": "6722c5e8a44e568db5b7f86a44122f3dd98e5ff053a3807c73b4f97106c40644"
+    },
+    ".claude/skills/ios-build-recipes/references/slice-ship.md": {
+      "class": "managed",
+      "sha256": "c32113e38327aac3343b54cc94552642fd53454888137b6af0c7d862ddd60066"
     },
     ".claude/skills/ios-design-system-rules/SKILL.md": {
       "class": "managed",
@@ -738,7 +674,7 @@
     },
     ".claude/skills/ios-test-coverage-check/SKILL.md": {
       "class": "managed",
-      "sha256": "8ec8c4f92aff32f36ed37fbc0eb61fa4e3e93b3b79aa7f1efcee910bfbc250ad"
+      "sha256": "662c9e8cfe46dfeab780783bc0683b7ea07657d11de0fd8c61db408fb80da22a"
     },
     ".claude/skills/ios-test-coverage-check/scripts/snapshot-record-check": {
       "class": "managed",
@@ -746,11 +682,11 @@
     },
     ".claude/skills/ios-testing-rules/SKILL.md": {
       "class": "managed",
-      "sha256": "80dea80b7df1a5319978baa49d60d3db6f1e86c8456e2517e0347226fb9a8987"
+      "sha256": "1cfe631d5f1f2dd6bfe557ab3f3fa420aad16de03ef498ab56a42e2ccf2b707a"
     },
     ".claude/skills/ios-writing-prds/SKILL.md": {
       "class": "managed",
-      "sha256": "1a8b9f5b33c1973548bf2475cc6f23118fb944772f6b56b5bb63e79340632e61"
+      "sha256": "049f3072b6b207ec8036ae290c22e6daad1cd858db0cdd5f42ca7bc088cb92df"
     },
     ".claude/skills/shared-docs-oracle/SKILL.md": {
       "class": "managed",
@@ -802,7 +738,7 @@
     },
     "CLAUDE.md": {
       "class": "rendered",
-      "sha256": "33abc3f258c90ac1d5832ea03b23dd2d15b8963cb48de3605a9b2cb9065b926f"
+      "sha256": "a776153fff488a3c03f0aa193351a4d5e05815974fa48e959823bb90535b974d"
     },
     "COMMITS.md": {
       "class": "managed",
@@ -810,7 +746,7 @@
     },
     "scripts/card-start": {
       "class": "managed",
-      "sha256": "21c17f5d246b3ba44a6bd3816b6a3df3b8a763231a55ba80190d85df41ee901e"
+      "sha256": "3739a78d52d851a74c771a4ed98ce06d10c8813172e5cefc58d4277017e08264"
     },
     "scripts/card-verify": {
       "class": "managed",
@@ -818,7 +754,7 @@
     },
     "scripts/check": {
       "class": "managed",
-      "sha256": "e01bff49e7a7ad9ed5112a167db765b5d22e460d689cc9f6667dab857240b5a1"
+      "sha256": "0096de6f907042d8580860cc7c22c7c112ae55d35678a20a9eb344e44c5949e9"
     },
     "scripts/ci/gate-sync-check": {
       "class": "managed",
@@ -834,7 +770,7 @@
     },
     "scripts/contract-probe": {
       "class": "managed",
-      "sha256": "e9e348e5e3399e7f2d784ac81cdf541c4aad948db554d99fb9a48fbd2f9037a8"
+      "sha256": "e109acaa0fff55e66b628a0de2b05ab6aa82f690e56ba101e24c183504289e3e"
     },
     "scripts/env/sync-env.py": {
       "class": "managed",
@@ -846,7 +782,7 @@
     },
     "scripts/gate": {
       "class": "managed",
-      "sha256": "d60bbc3cd75faf306f878e6468feb3a928cf8b334b7762b9a559c8ede55a82a1"
+      "sha256": "ccbc990ca0be38fc6074611832f545da3d48cd890c0c101653ffe8b8402f5d17"
     },
     "scripts/harness-tests": {
       "class": "managed",
@@ -880,9 +816,13 @@
       "class": "managed",
       "sha256": "dee0c957064fb1f1ab3ad84bc36aedde79d85ffd57e36980bf1b5a144dc24a04"
     },
+    "scripts/ios": {
+      "class": "managed",
+      "sha256": "e95e6025dab451f6acf986e9fe4d568f5d3521bba23129c1c5d9d38eca14496e"
+    },
     "scripts/lanes": {
       "class": "managed",
-      "sha256": "03576b360f8875dac8a0b83b369ced3284d2012cd12a54edd85bb73c39e233c4"
+      "sha256": "9cc27ba09175b5fa768ba2ea1d3ef2e447054ff3eaa269b50ff504b158ef60c0"
     },
     "scripts/ledger": {
       "class": "managed",
@@ -890,11 +830,11 @@
     },
     "scripts/lib/affected.py": {
       "class": "managed",
-      "sha256": "b231a55423e3056392dc8c78de5f2543a29872a76f8417f929740e3c478ac4dd"
+      "sha256": "8ca04210e0a29f528fdf1ee7ec4fad3a5d6763cdef739c3cbac9f9785b6253a5"
     },
     "scripts/lib/agy-hook-gaps.json": {
       "class": "managed",
-      "sha256": "6850cd0f1c1aa002daa014d29a7888056a1cd4a0543b5d68126952681cb5dc07"
+      "sha256": "4e70d018b1f53f35811a40dce89bea658e79c74dc233ebe6ef7128bb43a8ed65"
     },
     "scripts/lib/agy-plugins.json": {
       "class": "managed",
@@ -910,7 +850,7 @@
     },
     "scripts/lib/card_scope.py": {
       "class": "managed",
-      "sha256": "2156627916a4f13585ce9e4922cfad3c4ade86b546128a0ad8b39da64ea67eaa"
+      "sha256": "6b98e177f1d647f20fa674fcbb3f1e5c0579119ae497db95f23884a5f744e6ee"
     },
     "scripts/lib/check_stamp.py": {
       "class": "managed",
@@ -919,6 +859,10 @@
     "scripts/lib/gitutil.py": {
       "class": "managed",
       "sha256": "2c1494039c14f367cdd39db2841628769fe06b446df664b5796dbf7509d279b0"
+    },
+    "scripts/lib/ios.py": {
+      "class": "managed",
+      "sha256": "ee199ba877da2731c09ba6588c2ef06b72e61363742afc4520f4187af264e67f"
     },
     "scripts/lib/review_ledger.py": {
       "class": "managed",
@@ -930,7 +874,7 @@
     },
     "scripts/lib/ship_stamp.py": {
       "class": "managed",
-      "sha256": "fc80cf9f1ecd4246cc962f1de20ad2101e8f10f748e088d1b00711690e527456"
+      "sha256": "e2bd9321394f6845edca8d997c3134f27a6bc64dbb35be3157d798743455e608"
     },
     "scripts/lib/stackenv.py": {
       "class": "managed",
@@ -942,7 +886,7 @@
     },
     "scripts/lib/ticket_corpus.py": {
       "class": "managed",
-      "sha256": "2353ac91030e9be8ae95fd64aa5aaac07dd6bfaec3cf836438d873f5d85face8"
+      "sha256": "01962bd8d122cbc23c49e3e0d64eac8f4a2d61b43ce17edebcdf8090793b02fe"
     },
     "scripts/lib/waves.py": {
       "class": "managed",
@@ -962,7 +906,7 @@
     },
     "scripts/plan-assemble": {
       "class": "managed",
-      "sha256": "49c479215dcca07f052c6f22f514ac862015f6bbc60574c0ca9b4381d09a8616"
+      "sha256": "50edfd1d537ca7d42899fa79b76aa77333d6e3fc756afce1845a8a29a4a2d9cb"
     },
     "scripts/plan-dag": {
       "class": "managed",
@@ -978,7 +922,7 @@
     },
     "scripts/plan-lint": {
       "class": "managed",
-      "sha256": "24c37305b447daf4d312a86ffb00fef24dfb989e3fd772a7c880538538fd333a"
+      "sha256": "734ddb57c35a8910accca2233bf854db6add18459403b98861b847b88fabd0b0"
     },
     "scripts/plan-recon": {
       "class": "managed",
@@ -1002,7 +946,7 @@
     },
     "scripts/selftest/affected-selftest": {
       "class": "managed",
-      "sha256": "17c784ff49e8c24bc0a219e2e00e0b447d39f5c3313ba5fdb1cbbe0bbdbcb7b1"
+      "sha256": "072d0751da4dad542d759f0d4d58a9ebfcd3065fe8e4de015905eba1908b19d2"
     },
     "scripts/selftest/card-report-selftest": {
       "class": "managed",
@@ -1014,15 +958,15 @@
     },
     "scripts/selftest/check-selftest": {
       "class": "managed",
-      "sha256": "067a1a3636275959940d5929e783e0e4eefcada3e9d2d1fac106b1f604051875"
+      "sha256": "9487839417c8d2e81ab868d78c20908621e6ede17e30f746ac3e2000d603e33d"
     },
     "scripts/selftest/contract-probe-selftest": {
       "class": "managed",
-      "sha256": "de0a30dbce5bed63c00068d8835cfa7ec76e06a09ab922f63ec228cca05b8d9f"
+      "sha256": "ac236be22806f3bb126f60a858b0a0b39ba525aaec080ffab7f3805f5538d557"
     },
     "scripts/selftest/gate-selftest": {
       "class": "managed",
-      "sha256": "23c609caa76910d48d2bab5f094655a28c858779b5606720f2a6b3e50c3b810a"
+      "sha256": "85ba222ade8ea4e4fb9913b40391aa819acee004c8ac39f030833a60b1e7f61d"
     },
     "scripts/selftest/harness-sync-selftest": {
       "class": "managed",
@@ -1036,9 +980,13 @@
       "class": "managed",
       "sha256": "42582e58bf106353a30d790d5ec586fe189636f6ffa5878b17343173a45b7e3b"
     },
+    "scripts/selftest/ios-selftest": {
+      "class": "managed",
+      "sha256": "313da8666707d9335ab89b83f073622ab78ea0dcc97936bdb3843943c5048b31"
+    },
     "scripts/selftest/lanes-selftest": {
       "class": "managed",
-      "sha256": "dcb9ee4d4fe6ca2d65e8ac70227821a2fac313c0a78b46b54b2125dc4b92faf1"
+      "sha256": "7a25fc01f746bcd4e3aba791705aa61d829fa103840033b83d9a39265f4fc611"
     },
     "scripts/selftest/lsp-mcp-selftest": {
       "class": "managed",
@@ -1054,7 +1002,7 @@
     },
     "scripts/selftest/plan-tools-selftest": {
       "class": "managed",
-      "sha256": "7243e6e3373d521ccb3b96b2507380d8b29590553951d34be2b9fae4fda17b04"
+      "sha256": "a0b23344b1ee24a21a70e62826ee732cdaed0d861cb8d4a5c977b59d708ca581"
     },
     "scripts/selftest/planning-v2-selftest": {
       "class": "managed",
@@ -1074,7 +1022,7 @@
     },
     "scripts/selftest/ship-selftest": {
       "class": "managed",
-      "sha256": "819e0f490a5e4eb2d18f51c624b20fa7cd08af8b6f26783e7fc584765bacde89"
+      "sha256": "a5a6e729400ace8d81a2045234d525730d0fb279082c29bf7bfcc3622c932253"
     },
     "scripts/selftest/ship-stamp-selftest": {
       "class": "managed",
@@ -1082,7 +1030,7 @@
     },
     "scripts/selftest/slice-commit-selftest": {
       "class": "managed",
-      "sha256": "9c385829b01f0d75a63d71c300e8ec66a35c56f84d51fa677e62eaa77a182be3"
+      "sha256": "b7b1f8989ad7d35cd47cd32c71b2afc3dd9051b51070121d81ec47abbfaddcfc"
     },
     "scripts/selftest/snapshot-record-check-selftest": {
       "class": "managed",
@@ -1110,15 +1058,19 @@
     },
     "scripts/ship": {
       "class": "managed",
-      "sha256": "657d9968cf5df9fd41df22889bcdea8ff308ca77ed385dc60c7f61e623d9c2fd"
+      "sha256": "f18ec39f6ac226af5d2cdc41a5d1a931e9485224c36612755ad9744dfb36eb75"
     },
     "scripts/slice-commit": {
       "class": "managed",
-      "sha256": "76a9bcafa0a999ca061b6e2c041a3b266783c43c516a84ac18e6b320165dece0"
+      "sha256": "e314792cbd53bb27c6bdc85b6be5038120dbaba77935f5c5cf5089f0a795d211"
     },
     "scripts/swarm": {
       "class": "managed",
-      "sha256": "b739dd936de28fbc186ee9307e5b5161e243e9399eb80813525779c7ca9ebfea"
+      "sha256": "342e3d923d57a8ecfb41d603695f6e38680e730960b6a80af1d3d164499bd3a8"
+    },
+    "scripts/swift-lsp-query": {
+      "class": "managed",
+      "sha256": "1b4b7e1a0ba0698a6d4260ef80080adea4ec0e7356e33c9f938ef8acf259de1c"
     },
     "scripts/test-stack-env": {
       "class": "managed",
@@ -1142,5 +1094,5 @@
     "*-workspace"
   ],
   "inputs_sha256": "3ed155ee5ae3afc8c2675fd5e8fe8a44b2d61742e7291132802f33e724c16447",
-  "source_version": "v5.1.0"
+  "source_version": "v6.0.1"
 }

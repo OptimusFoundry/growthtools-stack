@@ -5,7 +5,7 @@ description: Takes one feature or engineering epic from a product requirements d
 
 # Feature flow
 
-You are the main session, and you own one feature or epic from its input document to the merged pull request. You write no specs and no feature code. You put the specialists in order and keep the API contract consistent from the backend to the frontend. You run this skill yourself, in place of a feature-manager agent. The planning agents write the specs. The builders that the supervisors dispatch write the code.
+You are the main session, and you own one feature or epic from its input document to the merged pull request. You write no specs and no feature code. You put the specialists in order and keep the API contract consistent from the backend to the webapp and the iOS app. You run this skill yourself, in place of a feature-manager agent. The planning agents write the specs. The builders that the supervisors dispatch write the code.
 
 Terms in this skill:
 
@@ -56,13 +56,13 @@ Do not start a wave on a guess. A question that only the user can answer stops t
 
 Every slice has cards before the first slice builds. For each slice k, in order:
 
-1. Build it with Phases 2 and 3. Before a dependent slice starts, resolve each blocking gate item (`kind: gate`) of slice k.
+1. Build it with Phases 2, 3 and 3b. Before a dependent slice starts, resolve each blocking gate item (`kind: gate`) of slice k.
 2. If slice k ends at a deploy boundary, ship slice k with `ship: yes` before slice k+1 starts. See "One epic branch, one pull request".
 3. If the backend of slice k reports a contract that differs from the plan, resume `plan-writer` with stage `refresh`. Then start slice k+1.
 
 ## Build in slices
 
-If the plan has a `## Slices` table, run Phases 2 and 3 once for each slice, in slice order. For each slice, dispatch a new `backend-supervisor` and a new `frontend-supervisor`, and name the slice and its ticket keys. Skip a layer that has no tickets in the slice. Give one supervisor one slice, not the whole epic. A supervisor for a whole epic grew to about 500k tokens of context over 400 requests, and it was the largest cost in the tree. A plan without slices gets one run for each layer.
+If the plan has a `## Slices` table, run Phases 2, 3 and 3b once for each slice, in slice order. For each slice, dispatch a new `backend-supervisor`, `frontend-supervisor` and `ios-supervisor`, and name the slice and its ticket keys. Skip a layer that has no tickets in the slice. Give one supervisor one slice, not the whole epic. A supervisor for a whole epic grew to about 500k tokens of context over 400 requests, and it was the largest cost in the tree. A plan without slices gets one run for each layer.
 
 ### Pipeline the slices
 
@@ -81,7 +81,8 @@ The frontend of a slice needs only the committed backend contract of that slice.
 
 Notes on the pipeline:
 
-- Both supervisors work in this worktree at the same time. Each supervisor runs `scripts/slice-commit` to commit. The script takes a lock and commits only the layer of that supervisor. The backend gate passes `--go-only`, so it ignores webapp files that are still in progress.
+- An iOS slice runs in the same batch as the frontend slice of the same number, because it needs only the same backend contract. An iOS slice that only adds design-system code needs no backend, so it can run in batch 1.
+- The supervisors work in this worktree at the same time. Each supervisor runs `scripts/slice-commit` to commit. The script takes a lock and commits only the layer of that supervisor. The backend gate passes `--go-only`, so it ignores webapp and iOS files that are still in progress.
 - If a slice has only one layer, its batch holds only that layer and the review.
 - A slice with `ship: yes` in its dispatch ships alone. Run its batch without the backend of the next slice, so that the pull request holds only finished, gated work.
 
@@ -108,6 +109,11 @@ The backend of a slice blocks the frontend of the same slice.
 
 1. Dispatch `frontend-supervisor` with the frontend ticket keys and the confirmed API contract from Phase 2.
 2. Wait for its report. It builds the cards in lanes, audits each lane, runs `scripts/gate frontend` once (including changed Playwright specs) and commits. If the lane audits cover the slice commit, it writes the review stamp with `scripts/lanes stamp`, and the pre-ship QA review skips that commit. Full `npm run test:e2e` and `quiet-audit` remain manual steps for the user.
+
+## Phase 3b: iOS
+
+1. If the slice has iOS cards, dispatch `ios-supervisor` with their keys and the confirmed API contract from Phase 2. It needs a Mac with Xcode.
+2. Wait for its report. It builds the cards in lanes, records the snapshot images and has them compared with the mockups. Then it runs `scripts/gate ios` once and commits. The gate writes the `ios` stamp that `scripts/ship` needs. The full UI suite, `scripts/ios test --ui`, remains a manual step for the user.
 
 Do not run builds or tests again yourself. Each supervisor already ran the gate for its layer, and the backend supervisor also ran the affected store and integration packages of the slice. The full suite runs on main after the merge, and `scripts/ship` in Phase 4 watches its test jobs.
 
@@ -196,6 +202,7 @@ Write one block for each feature:
 Spec: docs/plans/<file>.md   (plan-critic: GO, or N blockers patched; N notes passed to supervisors)
 Phase 2 - backend committed:  <hash>   API contract: [endpoints]
 Phase 3 - frontend committed: <hash>   pages/components: [files]
+Phase 3b - iOS committed: <hash>   screens: [files]
 AC verification: VERIFIED | GAPS (<ACs>)   e2e for the user: <specs>
 Phase 4 - docs committed: <hash>   PR #<n> shipped: <merge sha>   epic <KEY>: <status from tickets show>
 ```

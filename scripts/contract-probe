@@ -4,7 +4,7 @@
 A supervisor runs this after the slice's contract cards (migrations, contracts/*, TS API types,
 MSW stubs) are built and before it dispatches any other builder.
 
-    scripts/contract-probe [--base REF] [--go-only | --web-only] [--all]
+    scripts/contract-probe [--base REF] [--go-only | --web-only | --ios-only] [--all]
 
 Go: scripts/lib/affected.py picks the changed Go modules plus every module that imports a changed
 package (its closure crosses modules, so a contracts/ or platform/ change reaches its users). In
@@ -18,6 +18,9 @@ Webapp: when a file under webapp/ changed (or with --all), the probe runs `npm r
 typecheck` if webapp/package.json has a typecheck script, else `npx --no-install tsc --noEmit -p
 .` in webapp/ if webapp/tsconfig.json exists. Without webapp/node_modules it skips with a note.
 
+iOS: when a file under ios/ changed (or with --all) and .harness/config.json declares an iOS app, the
+probe runs `scripts/ios typecheck` over the whole app target. The verdict line then ends with `, ios: yes`.
+
 Output: one line per step, `ok <step>` or `FAIL <step>` and at most 60 of its error lines, then
 one verdict line: `contract-probe: PASS (<n> modules, webapp: yes|no|skipped)` or
 `contract-probe: FAIL <steps>`. webapp is `yes` when the type check ran, `no` when nothing under
@@ -25,8 +28,8 @@ webapp/ changed, and `skipped` when it could not run or --go-only excluded it.
 
 Exit 0 pass, 1 a step failed to compile, 2 a usage or environment error (go or npm missing).
 
-Env CONTRACT_PROBE_GO, CONTRACT_PROBE_NPM and CONTRACT_PROBE_NPX replace the go, npm and npx
-commands (split like a shell line). Env CONTRACT_PROBE_AFFECTED names a JSON file that replaces
+Env CONTRACT_PROBE_GO, CONTRACT_PROBE_NPM, CONTRACT_PROBE_NPX and CONTRACT_PROBE_IOS replace the go,
+npm, npx and scripts/ios commands (split like a shell line). Env CONTRACT_PROBE_AFFECTED names a JSON file that replaces
 affected.py: {"changed_files": [...], "affected_modules": [...], "notes": [...]} (selftests).
 """
 
@@ -44,6 +47,7 @@ from concurrent.futures import ThreadPoolExecutor
 ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "scripts", "lib"))
 import affected  # noqa: E402
+import ios  # noqa: E402
 
 WORKERS = 4
 MAX_ERROR_LINES = 60
@@ -93,11 +97,11 @@ def pick_modules(args) -> tuple[list[str], list[str], list[str]]:
         files = data.get("changed_files", [])
         mods = data.get("affected_modules", [])
         notes = data.get("notes", [])
-    elif args.web_only:
+    elif args.web_only or args.ios_only:
         _sha, files = affected.changed(ROOT, args.base)
         mods, notes = [], []
         if files is None:
-            notes = [f"git could not diff against {args.base or 'origin/main'}; treating webapp/ as changed"]
+            notes = [f"git could not diff against {args.base or 'origin/main'}; treating every layer as changed"]
     else:
         res = affected.analyse(ROOT, args.base)
         files, mods, notes = res.changed_files, res.affected_modules, list(res.notes)
@@ -143,13 +147,20 @@ def web_step() -> tuple[tuple[str, str, list[str]] | None, str]:
     return None, "webapp/ has no typecheck script and no tsconfig.json"
 
 
+def ios_step() -> tuple[str, str, list[str]] | None:
+    if not ios.declared(ROOT):
+        return None
+    return "ios:typecheck", ROOT, [*cmd("CONTRACT_PROBE_IOS", os.path.join(ROOT, "scripts", "ios")), "typecheck"]
+
+
 def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(prog="contract-probe",
                                  description="Compile the changed Go modules with their tests, and type-check webapp/.")
     ap.add_argument("--base", help="diff against `git merge-base HEAD BASE` (default origin/main)")
     only = ap.add_mutually_exclusive_group()
     only.add_argument("--go-only", action="store_true", help="skip the webapp type check")
-    only.add_argument("--web-only", action="store_true", help="skip the Go compile")
+    only.add_argument("--web-only", action="store_true", help="skip the Go compile and the iOS typecheck")
+    only.add_argument("--ios-only", action="store_true", help="run only the iOS typecheck")
     ap.add_argument("--all", action="store_true", help="every Go module and webapp/, ignoring the changed set")
     try:
         args = ap.parse_args(argv)
@@ -164,9 +175,9 @@ def main(argv: list[str]) -> int:
     for note in notes:
         print(f"note: {note}")
 
-    steps = [] if args.web_only else go_steps(modules)
+    steps = [] if args.web_only or args.ios_only else go_steps(modules)
     webapp = "no"
-    if args.go_only:
+    if args.go_only or args.ios_only:
         webapp = "skipped"
     elif args.all or files is None or any(f.startswith(WEBAPP + "/") for f in files):
         step, why = web_step()
@@ -175,6 +186,16 @@ def main(argv: list[str]) -> int:
         else:
             webapp = "skipped"
             print(f"note: webapp type check skipped: {why}")
+
+    has_ios = False
+    if not args.go_only and not args.web_only and (args.all or files is None or any(f.startswith("ios/") for f in files)):
+        step = ios_step()
+        if step:
+            has_ios = True
+            steps.append(step)
+        elif args.ios_only:
+            print("contract-probe: .harness/config.json declares no iOS app", file=sys.stderr)
+            return 2
 
     try:
         with ThreadPoolExecutor(max_workers=max(1, min(WORKERS, len(steps)))) as pool:
@@ -197,8 +218,8 @@ def main(argv: list[str]) -> int:
     if failed:
         print(f"contract-probe: FAIL {' '.join(failed)}")
         return 1
-    n = 0 if args.web_only else len({s[0].split(":", 1)[1] for s in steps if s[0].startswith("go")})
-    print(f"contract-probe: PASS ({n} modules, webapp: {webapp})")
+    n = 0 if args.web_only or args.ios_only else len({s[0].split(":", 1)[1] for s in steps if s[0].startswith("go")})
+    print(f"contract-probe: PASS ({n} modules, webapp: {webapp}{', ios: yes' if has_ios else ''})")
     return 0
 
 

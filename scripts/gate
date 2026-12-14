@@ -29,6 +29,7 @@ Each stamp includes the merge-base commit, so it stops matching after a merge of
 the branch or a rebase onto it.
 - frontend: every scope whose paths match a changed webapp/ file passed, and at least one of
   their steps ran.
+- ios: every scope whose paths match a changed file of the app passed, and the iOS run below passed.
 - go: needs --integ or --full. Every scope a changed Go-scope file or affected module needs
   passed, the affected services' store and integration tests ran (--integ, or a --full stack
   scope), and at least one Go step ran and passed.
@@ -77,6 +78,17 @@ A step may run for 30 minutes. A top-level "timeout_minutes" in gate.json change
 every step, the --integ steps included, and a step's own "timeout_minutes" beats it. The limit does
 not change the -timeout that go test gets.
 
+iOS. If .harness/config.json declares an iOS app (scripts/lib/ios.py), the gate has a built-in `ios`
+scope for ios/. gate.json needs no entry for it. An `ios` scope there can add steps. After the other
+scopes, and only when a file of the app changed or the scope is named, the gate runs these steps under
+a machine-wide lock:
+- ios:build: one `build-for-testing` with the Xcode of vars.ios_xcode. A missing Xcode fails it.
+- ios:tests: the whole unit test target, snapshot suites included.
+- ios:uitests-changed: the suites of the UI test files that this branch changed or added.
+- ios:record-mode: no test re-records its baselines (snapshot-record-check).
+The results come from the Xcode result bundle. `--no-e2e` skips the UI suites and gives no ios stamp.
+The full UI suite stays a manual check.
+
 Exit status: 0 all passed, 1 something failed, 2 nothing ran or the config is missing.
 """
 
@@ -98,6 +110,7 @@ from concurrent.futures import ThreadPoolExecutor
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "scripts", "lib"))
 import gitutil  # noqa: E402
+import ios  # noqa: E402
 import services  # noqa: E402
 import ship_stamp  # noqa: E402
 import stackenv  # noqa: E402
@@ -115,6 +128,8 @@ STEP_WORKERS = 4
 STEP_TIMEOUT_MINUTES = 30
 NOT_AFFECTED = "skipped — not affected by this branch's changes"
 NO_CHANGED_SPECS = "no changed spec files"
+RECORD_CHECK = os.path.join(".claude", "skills", "ios-test-coverage-check", "scripts", "snapshot-record-check")
+NO_IOS_CHANGE = "skipped — no file of the iOS app changed"
 STACK_UP = "cd services/core && make test-up"
 
 # Lines worth surfacing when a step fails. Everything else is noise the agent would page through.
@@ -141,6 +156,10 @@ def load_config(root: str) -> dict:
     if not config.get("scopes"):
         print(f"gate: {CONFIG} defines no scopes", file=sys.stderr)
         sys.exit(2)
+    if ios.declared(root):
+        scope = config["scopes"].setdefault("ios", {})
+        scope.setdefault("paths", [ios.PREFIX])
+        scope.setdefault("steps", [])
     limits = [("the top level", config)] + [(f"step {name}:{step.get('name')}", step)
                                             for name, s in config["scopes"].items() for step in s.get("steps", [])]
     for where, holder in limits:
@@ -434,6 +453,55 @@ def run_e2e_changed(base: str | None, raw: bool) -> tuple[str, bool | None, str]
         lock.close()
 
 
+def ios_changed(base: str | None) -> list[str] | None:
+    changed = gitutil.changed_files(ROOT, base=base)
+    return None if changed is None else [f for f in changed if ship_stamp.in_scope(f, "ios")]
+
+
+def run_ios(base: str | None, with_ui: bool) -> list:
+    """Build the app once, then run its unit tests and the changed UI suites."""
+    changed = ios_changed(base)
+    if changed is None:
+        return [("ios:build", False, "    git could not list changed files")]
+
+    def told(lines: list[str]) -> str:
+        more = [f"    ... {len(lines) - 60} more line(s)"] if len(lines) > 60 else []
+        return "\n".join(["    " + l for l in lines[:60]] + more)
+
+    def tests(label: str, only: list[str]):
+        print(f"gate: running {label} ({' '.join(only)}) ...", file=sys.stderr)
+        run = ios.run_tests(app, only)
+        if run.problem:
+            return label, False, told(run.problem.splitlines())
+        lines = [f"{name}: {' | '.join(why)}" for name, why in sorted(run.failed.items())]
+        return label, not lines, told([f"{len(lines)} of {len(run.ran)} tests failed", *lines]) if lines else ""
+
+    try:
+        app = ios.load(ROOT)
+        ios.developer_dir(app)
+        with ios.simulator_lock("gate"):
+            print("gate: running ios:build ...", file=sys.stderr)
+            passed, errors = ios.build_for_testing(app)
+            if not passed:
+                return [("ios:build", False, told(errors))]
+            results = [("ios:build", True, ""), tests("ios:tests", [app.unit])]
+            if with_ui:
+                suites = sorted({s for f in changed if f.endswith(".swift") and app.target_of(f) == app.ui
+                                 for s in ios.suites(ios.read(app, f))})
+                results.append(tests("ios:uitests-changed", [f"{app.ui}/{s}" for s in suites]) if suites
+                               else ("ios:uitests-changed", None, NO_CHANGED_SPECS))
+        if os.path.isfile(os.path.join(ROOT, RECORD_CHECK)):
+            proc = subprocess.run([sys.executable, os.path.join(ROOT, RECORD_CHECK)], cwd=ROOT, capture_output=True, text=True)
+            results.append(("ios:record-mode", proc.returncode == 0, told(proc.stdout.splitlines()) if proc.returncode else ""))
+        return results
+    except ios.LayoutError as exc:
+        return [("ios:build", False, told(str(exc).splitlines()))]
+    except ios.ToolError as exc:
+        if shutil.which("xcodebuild") is None:
+            return [("ios:build", None, "skipped — xcodebuild not installed")]
+        return [("ios:build", False, told(str(exc).splitlines()))]
+
+
 def race_max_pkgs() -> int:
     try:
         return max(0, int(os.environ.get("GATE_RACE_MAX_PKGS", RACE_MAX_PKGS_DEFAULT)))
@@ -550,7 +618,8 @@ def run_integ(config: dict, aff, full: bool, raw: bool, covered: frozenset = fro
                 continue
             env["TESTENV_STUB_DIR"] = stub_dir
         # A whole tests/ tree runs every domain one package at a time (-p 1); 5m fits a few domains.
-        limit = "20m" if "./tests/..." in pkgs else "5m"
+        # Test files directly in tests/ are one package with every domain in it.
+        limit = "20m" if {"./tests/...", "./tests"} & set(pkgs) else "5m"
         step = {"name": svc.name, "dir": svc.root,
                 "run": ["go", "test", "-tags=integration", "-p", "1", "-parallel", "8", "-timeout", limit, *pkgs]}
         print(f"gate: running {label} ({' '.join(pkgs)}) ...", file=sys.stderr)
@@ -639,14 +708,14 @@ def _affected_go_service_dirs(go_changed: list[str], aff) -> set[str] | None:
 
 def record_stamps(config: dict, scopes: list[str], aff, args, results: list,
                   covered_stack_dirs: frozenset[str]) -> None:
-    """Write content-fingerprinted go/frontend pass stamps when qualifying scopes passed."""
+    """Write content-fingerprinted go/frontend/ios pass stamps when qualifying scopes passed."""
     try:
         fps = ship_stamp.fingerprints_working_tree(ROOT, args.base)
     except (ship_stamp.StampError, OSError) as exc:
         print(f"gate: warning: could not compute ship stamp fingerprints (base {args.base or 'origin/main'}): "
               f"{exc}", file=sys.stderr)
         return
-    if not fps.get("frontend") and not fps.get("go"):
+    if not any(fps.get(scope) for scope in ("frontend", "go", "ios")):
         return
     changed = _changed_files_for_stamp(ROOT, args.base)
     if changed is None:
@@ -678,6 +747,25 @@ def record_stamps(config: dict, scopes: list[str], aff, args, results: list,
                     print(f"gate: wrote the frontend ship stamp {fps['frontend'][:12]}", file=sys.stderr)
                 except (ship_stamp.StampError, OSError) as exc:
                     print(f"gate: warning: could not write frontend ship stamp: {exc}", file=sys.stderr)
+
+    if fps.get("ios"):
+        verdicts = {l: ok for l, ok, _d in results if l.startswith("ios:")}
+        needed = _matching_base_scopes(config, [f for f in changed if ship_stamp.in_scope(f, "ios")])
+        why_not = None
+        if getattr(args, "no_e2e", False):
+            why_not = "--no-e2e skipped the changed UI suites"
+        elif not (verdicts.get("ios:build") and verdicts.get("ios:tests")):
+            why_not = "the iOS build and tests did not run and pass"
+        elif not all(s in passed_scopes for s in needed):
+            why_not = f"not every scope this change needs ran and passed: {', '.join(s for s in needed if s not in passed_scopes)}"
+        if why_not:
+            print(f"gate: no ios ship stamp: {why_not}", file=sys.stderr)
+        else:
+            try:
+                ship_stamp.write_stamp(ROOT, "ios", fps["ios"], {"scopes": list(scopes)})
+                print(f"gate: wrote the ios ship stamp {fps['ios'][:12]}", file=sys.stderr)
+            except (ship_stamp.StampError, OSError) as exc:
+                print(f"gate: warning: could not write ios ship stamp: {exc}", file=sys.stderr)
 
     if fps.get("go"):
         go_changed = [f for f in changed if ship_stamp.in_scope(f, "go")]
@@ -771,7 +859,7 @@ def main() -> int:
     ap.add_argument("--integ", action="store_true", help="also run the affected tests/ packages (implies --changed)")
     ap.add_argument("--go-only", action="store_true", help="run only the Go scopes (skip webapp scopes)")
     ap.add_argument("--no-e2e", action="store_true",
-                    help="skip changed Playwright specs in frontend scope (withholds frontend ship stamp)")
+                    help="skip the changed Playwright specs and iOS UI suites (withholds the frontend and ios ship stamps)")
     ap.add_argument("--base", help="diff against `git merge-base HEAD BASE` for --changed and the ship stamps "
                                    "(default origin/main); use origin/<branch> for a PR that does not target main")
     args = ap.parse_args()
@@ -839,6 +927,11 @@ def main() -> int:
     results = [r for s in scopes for r in done[s]]
     if e2e_result is not None:
         results.append(e2e_result)
+    if "ios" in scopes and ios.declared(ROOT):
+        if args.scope == "ios" or ios_changed(args.base) != []:
+            results += run_ios(args.base, with_ui=not args.no_e2e)
+        else:
+            results.append(("ios:build", None, NO_IOS_CHANGE))
     covered_stack_dirs = frozenset(
         step.get("dir", ".").rstrip("/")
         for s in scopes if config["scopes"][s].get("stack")

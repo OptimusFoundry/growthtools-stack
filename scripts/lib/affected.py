@@ -22,8 +22,9 @@ module-relative `./dir` patterns. Per service: `integ_pkgs`, the tests/ packages
 A tests/ package boots the whole app, so the closure would pick every one. Instead a tests/<x>
 package is picked when a file in it changed, when it directly imports a changed package, or when
 one of its path segments equals a path segment below internal/ of a changed package in that
-service. A changed non-test package under tests/ (a shared helper such as testenv) picks every
-tests/ package of that service.
+service. Test files directly in tests/ name no domain, so a changed package below internal/ always
+picks that package. A changed non-test file in tests/ or under it (a shared helper such as testenv)
+picks every tests/ package of that service.
 
 `store_pkgs` lists the affected packages under the service's store dirs (internal/infra/store/ or
 internal/store/, see services.STORE_DIRS). Store tests skip under -short, so scripts/gate --integ
@@ -260,9 +261,9 @@ def load_packages(root: str, modules: list[str]) -> tuple[dict[str, Package], li
 
 
 def is_tests_rel(rel: str) -> str | None:
-    """The service name when rel is under services/<svc>/tests/, else None."""
+    """The service name when rel is services/<svc>/tests or a directory under it, else None."""
     parts = rel.split("/")
-    if len(parts) >= 4 and parts[0] == SERVICES_DIR and parts[2] == "tests":
+    if len(parts) >= 3 and parts[0] == SERVICES_DIR and parts[2] == "tests":
         return parts[1]
     return None
 
@@ -493,7 +494,9 @@ def analyse(root: str, base: str | None = None) -> Result:
                 segs |= set(p.rel[len(sroot) + len("/internal/"):].split("/")) - {""}
         picked = []
         for p in candidates:
-            own = set(p.rel[len(sroot) + len("/tests/"):].split("/"))
+            # Test files directly in tests/ name no domain, so any changed internal/ package picks them.
+            at_root = p.rel == f"{sroot}/tests"
+            own = segs if at_root else set(p.rel[len(sroot) + len("/tests/"):].split("/"))
             if (p.import_path in changed_all or (p.imports | p.test_imports) & prod_changed
                     or own & segs):
                 picked.append(p)

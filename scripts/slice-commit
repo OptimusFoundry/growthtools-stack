@@ -12,14 +12,14 @@ N+1, in one worktree. A plain `git add` then `git commit` can sweep the other la
 files into this commit, or fail on `.git/index.lock`. This script:
 - takes an exclusive lock per worktree, so the two supervisors commit one at a time,
 - stages only the layer's paths (backend: services/ platform/ contracts/ database/ go.work
-  go.work.sum; frontend: webapp/),
+  go.work.sum; frontend: webapp/; ios: ios/),
 - commits only those paths (`git commit -- <paths>`), so the other layer's staged files stay
   staged and out of this commit,
 - retries for up to a minute when another git process holds `index.lock`.
 
 A layer path that the slice deleted still counts: the script stages the deletion. --extra PATH
 adds a file or folder outside the layer, such as a Makefile or a CI workflow; repeat it as needed.
-After the commit, it warns on stderr about each changed file outside both layers that is still
+After the commit, it warns on stderr about each changed file outside every layer that is still
 uncommitted, so a file outside the layer never goes missing without a warning.
 
 Before it stages anything, the script checks the commit against its cards. It reads each
@@ -30,7 +30,7 @@ in any directory needs no card, because the Go toolchain writes it. A deleted fi
 change. For a rename, the script checks the new path. The card scope is the same as in
 `write-scope-guard.py`. It holds the files that the card lists. It also holds the `*_test.go`
 files and the `testdata/` files in the card's packages. A listed migration with a new version
-number is in the scope too. If one or more paths are
+number is in the scope too, and so are the snapshot images of a listed Swift test file. If one or more paths are
 outside the scope, the script names up to 8 of them, stages nothing and exits 1. If a card
 json is missing, it names the key and exits 1. If the message has no `Ticket:` line, it exits 2.
 Give `--no-cards` only for a commit that completes no ticket; the script then skips the check.
@@ -60,6 +60,7 @@ import ship_stamp  # noqa: E402
 LAYERS = {
     "backend": tuple(p.rstrip("/") for p in ship_stamp.GO_PREFIXES) + ship_stamp.GO_EXACT,
     "frontend": tuple(p.rstrip("/") for p in ship_stamp.FRONTEND_PREFIXES),
+    "ios": tuple(p.rstrip("/") for p in ship_stamp.IOS_PREFIXES),
 }
 GO_SUM_FILES = ("go.sum", "go.work.sum")  # the Go toolchain writes these; no card lists them
 LOCK_WAIT_S = float(os.environ.get("SLICE_COMMIT_LOCK_WAIT", "600"))
@@ -95,7 +96,7 @@ def take_lock(git_dir: str):
 
 
 def warn_leftovers(root: str, extra: list[str]) -> None:
-    """Warn about changed files outside both layers and --extra, which no supervisor commits."""
+    """Warn about changed files outside every layer and --extra, which no supervisor commits."""
     owned = tuple(p for layer in LAYERS.values() for p in layer) + tuple(extra)
     status = git(root, "status", "--porcelain", "--untracked-files=all")
     left = []

@@ -20,7 +20,9 @@ It writes the card json of each card and one for the lane key, with the lane's p
 test names. `red` in that json is true in the lane's red stage, so the stop hook and
 `scripts/card-verify` run `scripts/check --red`.
 
-Exit 0 ok, 1 the card has no Package (or a migrations card has no Files), 2 usage or fetch error.
+An iOS card has no Package: its `## Files` list is its whole write scope.
+
+Exit 0 ok, 1 the card has no Package (or a migrations or iOS card has no Files), 2 usage or fetch error.
 Env CARD_START_PACKAGE_FILE reads the package from a file instead of Aijira (selftests).
 Env HARNESS_STATE_DIR overrides .claude/state.
 """
@@ -169,17 +171,23 @@ def start_lane(key: str, root: str, state: str) -> int:
     if layer == "frontend":
         role = {"red": "write the stubs and the Playwright specs",
                 "fix": "fix the open rows of the review ledger"}.get(stage, "implement the UI and hooks")
+    elif layer == "ios":
+        role = {"red": "write the stubs and the tests",
+                "fix": "fix the open rows of the review ledger"}.get(stage, "implement the Swift code")
     else:
         role = {"red": "write the stubs and the failing tests",
                 "fix": "fix the open rows of the review ledger"}.get(stage, "make the tests pass")
     sys.stdout.write(f"Worktree: {root}\nUse repo-relative paths or paths under {root}.\n\n")
     sys.stdout.write(f"Lane {key}: {len(lane['cards'])} card(s), stage {stage or 'not known'}. Your task: {role}.\n")
     sys.stdout.write(f"Cards, in build order: {' '.join(lane['cards'])}\n")
-    sys.stdout.write(f"Packages: {' '.join(lane['packages'])}\n")
+    if layer == "ios":
+        sys.stdout.write(f"Files: {' '.join(lane.get('files') or [])}\n")
+    else:
+        sys.stdout.write(f"Packages: {' '.join(lane['packages'])}\n")
     ledger = os.path.join(state, "review", name, f"{lane_id}.md")
     if os.path.exists(ledger):
         sys.stdout.write(f"Review ledger: {ledger}\n")
-    found = research_files(root, lane["packages"], lane["cards"])
+    found = research_files(root, lane["packages"] or lane.get("files") or [], lane["cards"])
     if found:
         sys.stdout.write("\nResearch files that name these packages. Read the `## Summary` of each first:\n")
         for path, mentions in found:
@@ -237,7 +245,13 @@ def start_card(key: str, root: str, state: str, banner: bool = True) -> int:
         "tests": parse_tests(section(body, "tests") or section(body, "key tests")),
         "shape": shape.group(1) if shape else "",
     }
-    if not card["package"]:
+    ios = card["shape"].startswith("ios-") or any(f.startswith("ios/") for f in card["files"])
+    if ios and not card["files"]:
+        # An iOS folder holds one layer of every feature, so the Files list alone is the write scope.
+        print(f"card-start: iOS card {key} has no usable Files section; "
+              f"report `CARD GAP {key}: missing Files` and stop.", file=sys.stderr)
+        return 1
+    if not card["package"] and not ios:
         print(f"card-start: card {key} has no usable Package section; "
               f"report `CARD GAP {key}: missing Package` and stop.", file=sys.stderr)
         return 1

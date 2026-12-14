@@ -75,7 +75,7 @@ After stage `finish`, `fast mode` or `revision`:
 **Plans:** <each docs/plans/<file>.md with its epic key and ticket count>
 **Mode:** research flow | fast mode | fast mode, critic skipped | revision
 **Lint:** clean | <errors left>
-**Executor:** feature-flow | backend-supervisor | frontend-supervisor (never a builder)
+**Executor:** feature-flow | backend-supervisor | frontend-supervisor | ios-supervisor (never a builder)
 **Decisions for a person:** <each open decision, or "none">
 **Skipped or failed:** <each step and why, or "none">
 ```

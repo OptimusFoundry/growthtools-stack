@@ -64,15 +64,9 @@ flowchart TB
   FM --> FS
 
   subgraph IOS["ios"]
-    IPW["ios-plan-writer"] --> IPC["ios-plan-critic"]
-    IPC --> ISUP["ios-supervisor"]
-    ISUP -->|foundation barrier first| ISC["ios-* scaffolders"] --> ICR["ios-code-reviewer"]
-    ICR --> ITC["ios-test-coverage-check gate"]
-    ICE(["ios-code-explorer (shared, ios-only)"])
+    ISUP["ios-supervisor (thin)"] --> IW["ios-test-writer, then ios-builder, one lane each (scripts/lanes)"]
   end
-  IPW -.uses.-> ICE
-  ICR -.uses.-> ICE
-  ISUP -.uses.-> ICE
+  FM --> ISUP
 
   subgraph QA["qa"]
     PRS["pr-supervisor"] --> CR["code-reviewer"] & TA["test-auditor"] & CA["consistency-auditor"] & AA["frontend-a11y-auditor"]
@@ -91,7 +85,7 @@ flowchart TB
   PD -.uses.-> CE
   BACKEND ==>|ship| QA
   FRONTEND ==>|ship| QA
-  ITC ==>|ship| QA
+  IOS ==>|ship| QA
   QA ==>|ship| FINISH["finish-branch"]
 ```
 
@@ -99,9 +93,9 @@ flowchart TB
 
 The repo uses three model tiers:
 
-- **Haiku** for mechanical work that a gate checks: `codemod-worker`, `prod-db-query`, `prod-logs`, and the iOS scaffolders in the "Mechanical scaffolders" table.
+- **Haiku** for mechanical work that a gate checks: `codemod-worker`, `prod-db-query` and `prod-logs`.
 - **Sonnet** for all work that needs comprehension or judgment.
-- **Opus** for `security-auditor`, `plan-writer` and `ios-plan-writer`.
+- **Opus** for `security-auditor` and `plan-writer`.
 
 Harness B pins full model IDs on the agents that it owns. `plan-writer` uses `claude-opus-5-5`. `plan-scout`, `plan-researcher`, `plan-card-writer`, `plan-critic`, the builders, the supervisors and `audit-checker` use `claude-sonnet-5-5`. `plan-critic` only dispatches two `audit-checker`s and merges their findings.
 
@@ -121,9 +115,9 @@ The three effort tiers follow the model tiers. Mechanical work needs less delibe
 
 | Tier | Agents | Reason |
 |------|--------|--------|
-| `effort: low` | `codemod-worker`, `prod-db-query`, `prod-logs`, and the iOS haiku scaffolders (`ios-model-scaffold`, `ios-networking-endpoint`, `ios-design-system`, `ios-screen-builder`, `ios-test-writer`, `ios-snapshot-test-writer`, `ios-uitest-writer`) | These agents are the haiku-tier workers. Their work is mechanical. Tests, the build, lint or the build gate of the coordinator check it later. Deliberation costs tokens and gives nothing on a narrow task that a gate checks. |
+| `effort: low` | `codemod-worker`, `prod-db-query`, `prod-logs` | These agents are the haiku-tier workers. Their work is mechanical. Tests, the build, lint or the build gate of the coordinator check it later. Deliberation costs tokens and gives nothing on a narrow task that a gate checks. |
 | *(no field)* | All other agents: supervisors, builders, code editors, orchestrators and `ios-code-reviewer` | These agents get the default effort of the session. This tier is a first slice. A sweep of all sonnet-tier agents is not complete. |
-| `effort: high` | `plan-researcher`, `plan-critic`, `backend-debug-helper`, `security-auditor`, `frontend-theme-designer`, `plan-writer`, and their iOS counterparts `ios-plan-critic`, `ios-plan-writer` and `ios-mockups-screen-builder` | These agents do judgment work or adversarial review. Their whole job is to find what a first pass missed. Examples are a plan gap, a root cause, a vulnerability, a contrast or generic-design failure, and a large contract across many domains. |
+| `effort: high` | `plan-researcher`, `plan-critic`, `backend-debug-helper`, `security-auditor`, `frontend-theme-designer`, `plan-writer` and `ios-mockups-screen-builder` | These agents do judgment work or adversarial review. Their whole job is to find what a first pass missed. Examples are a plan gap, a root cause, a vulnerability, a contrast or generic-design failure, and a large contract across many domains. |
 
 The same caveat applies as for `model:`, `tools:` and `skills:`. Claude Code reads the roster frontmatter at session start. Thus a new or changed `effort:` value applies only to sessions that start after the change.
 
@@ -186,78 +180,24 @@ These tasks need deep expertise. Run one at a time:
 
 ## iOS roster (native track)
 
-The iOS agents (`.claude/agents/engineering/ios/`) support the **native-iOS track** (`ios/`, `mockups/`). `ios-supervisor` holds the `Agent` tool and dispatches the scaffolders itself. This shape is the same as for `backend-supervisor` and `frontend-supervisor`, but the `feature-flow` skill does not call `ios-supervisor` yet. For more information, see [Known limitations for this repo's shape](#known-limitations-for-this-repos-shape).
-
-The path-scoped iOS workflow rule, `.claude/rules/ios-workflow.md`, gives the full pipeline. The pipeline steps are the worktree, **Capture** (`ios-writing-prds`), **Architect** (`ios-plan-writer`), **Critic** (`ios-plan-critic`) and **Run** (`ios-supervisor`). The Run step has these phases in order: Phase 0 foundation barrier, stubs, red tests, green, screens, UI tests, gate and finish-branch.
-
-The iOS agents are not in the batchable and orchestrator groups of the backend and frontend. iOS batches by *phase* and by *disjoint files*, and those groups do not fit that method.
-
-### Judgment and orchestration agents for iOS
-
-Run each of these agents individually:
+The iOS agents (`.claude/agents/engineering/ios/`) build the native app in `ios/`. The flow is the same as for the backend and the frontend: the shared planners write the cards, and `ios-supervisor` builds one slice in lanes. `ios-writing-prds` writes the PRD.
 
 | Agent | Model | Task |
 |-------|-------|------|
-| `ios-plan-writer` | opus | Write a **contract-level** plan from the docs. The plan holds interfaces, signatures, tokens and components by name, the named mockup, accessibility IDs, acceptance criteria and the phase order. It also makes the tickets in Aijira under the epic of the feature. The plan holds no code bodies. Before it commits to a contract, it dispatches `ios-code-explorer` to resolve the current wiring and call chains. |
-| `ios-plan-critic` | sonnet | Before dispatch, review an `ios-plan-writer` plan adversarially and return GO or NEEDS-WORK. It uses two checklists: coverage and contract, and edges and placement. It does up to 2 revision rounds, the same as the backend `plan-critic`, and remaining advisory findings go forward as known risks. It reviews only medium (M) and large (L) plans. Extra-small (XS) and small (S) fast-mode plans skip it. It dispatches `ios-code-explorer` to check the claims of a plan against the code. |
-| `ios-supervisor` | sonnet | Run the plan from start to end. It dispatches the scaffolders in phase order: Phase 0 foundation barrier, stubs, red tests, green, screens and UI tests. Then it runs the build and the `ios-test-coverage-check` gate, and it commits. It is the iOS counterpart to `backend-supervisor` and `frontend-supervisor`. |
-| `ios-code-explorer` | sonnet | Explore Swift code read-only with SwiftLSP, and return structured findings: symbols, call chains, chrome and component wiring, and blast radius. It is the `ios/` counterpart to the shared `code-explorer`. For an investigation of `ios/AITravel/`, use it, not the generic `Explore` agent or `code-explorer`. It knows the sourcekit-lsp warm-index caveat. `ios-plan-writer`, `ios-plan-critic`, `ios-code-reviewer` and `ios-supervisor` dispatch it. You can also dispatch it directly for research. |
+| `ios-supervisor` | sonnet | Relay `scripts/lanes step`, run the shared red run, record the snapshot images, run `scripts/gate ios` and commit the slice. |
+| `ios-test-writer` | sonnet | Write the stubs and the logic, snapshot and UI tests of one lane. |
+| `ios-builder` | sonnet | Replace the stubs of one lane with real code. It owns every iOS Shape and fixes the findings of its lane. |
+| `ios-code-reviewer` | sonnet | Audit a lane, compare the snapshot images with the mockups, or review a branch. It reports and does not fix. |
+| `ios-mockups-screen-builder` | sonnet | Author or audit the HTML and CSS in `mockups/`, before the plan. `foundations.css` is the token source. |
 
-The capture step before `ios-plan-writer` is the `ios-writing-prds` **skill**, not an agent. It is the iOS counterpart to `shared-writing-prds`. It writes the PRD and makes the epic in Aijira, with the key in the PRD header. The epic goes on the same board as the backend epics.
+iOS differs from the other layers in these points:
 
-### Mechanical scaffolders (haiku): batch freely on disjoint files
+- **A lane is a set of files.** An iOS card has no `## Package`, because the folders are layers that every feature shares. Two cards share a lane when they list the same file.
+- **A lane only typechecks.** The app is one Swift module, so a half-written lane breaks every build. `scripts/check` typechecks the files of a lane in seconds. The supervisor runs the builds and the tests one time for all lanes.
+- **The design system comes first.** A design-system card is in an earlier slice than the screens that use it, and `scripts/plan-lint` enforces it.
+- **The shared files come last.** An `ios-wiring` card holds the stored properties of `AppStore.swift`, `ScreenCatalogView.swift` and the root navigation.
 
-The gates catch errors, so the whole scaffolder tier runs on haiku. This tier includes the two scaffolders that make visual decisions. The design judgment is in the plan and in `mockups/`, not in the model.
-
-The scaffolders and their outputs are these:
-
-| Agent | Model | Reads | Produces |
-|-------|-------|-------|----------|
-| `ios-model-scaffold` | haiku | `ios/docs/engineering/02-models.md` | A model (reference or leaf value), its `*DTO`, `toDomain()/toDTO()` and a `SampleData+<Domain>` seed |
-| `ios-networking-endpoint` | haiku | `ios/docs/engineering/04-networking.md` | One `Requests/<Verb><Name>Request.swift` (`mockResponse(from: seed)`), with no edits to the generic shells |
-| `ios-design-system` | haiku | `ios/docs/engineering/05-design-system.md` and the root `CLAUDE.md` | A **semantic** token, modifier or component, ported from `v2/mockups/` and `foundations.css`. Components include chrome pieces such as `TopBar`, `FloatingTabBar` and `CTABar`. |
-| `ios-screen-builder` | haiku | `ios/docs/engineering/06-screens.md` and the root `CLAUDE.md` | A screen: a `…View`, a `…Presenter`, a `Route`, a catalog entry, a seeded `#Preview` and accessibility IDs. The view uses real `TopBar`, tab-bar and `CTABar` components and private `@ViewBuilder` sections, with no shared scaffold wrapper. The scaffolder **names its mockup**. |
-| `ios-test-writer` | haiku | `ios/docs/engineering/07-testing.md` §3–5 | Functional tests: model methods, commands with rollback, DTO round trip, presenter and codec |
-| `ios-snapshot-test-writer` | haiku | `ios/docs/engineering/07-testing.md` §6 | Render-snapshot tests (the lock) |
-| `ios-uitest-writer` | haiku | `ios/docs/engineering/07-testing.md` §7 | XCUITest flows against `MockScenario`, with launch-environment injection and an accessibility audit |
-
-### Reviewer and gate for iOS
-
-This agent validates but does not fix:
-
-| Agent | Model | Validates |
-|-------|-------|-----------|
-| `ios-code-reviewer` | sonnet | It is the **only** iOS review gate. It checks a change against the **engineering** docs. It checks MainActor-default concurrency, and one `@Observable` `AppStore` at the App root with no `.shared` singleton. It also checks semantic tokens only, provider swappability, logic out of views, and four-layer coverage. For a screen, it **also** checks port fidelity to the named mockup and the visual non-negotiables. No separate design or fidelity reviewer exists. If the shape of a symbol changed, it dispatches `ios-code-explorer` for reference-integrity sweeps (§9). |
-
-### Non-iOS agent on the iOS track
-
-This agent works on the mockups, not on Swift:
-
-| Agent | Model | Task |
-|-------|-------|------|
-| `ios-mockups-screen-builder` | sonnet | Author or audit the HTML and CSS in `mockups/`, the visual single source of truth. `foundations.css` is the token source. The Swift primitives are a 1:1 hand port of it, with parity tests against it. You edit the mockups directly, not through the Swift pipeline. |
-
-### iOS gates and their owners
-
-Each iOS gate has one owner:
-
-| Gate | Owner | When |
-|------|-------|------|
-| **Foundation barrier** | `ios-code-reviewer` reviews the new design-system surface, and its render snapshots must be green | At the end of Phase 0, only when the wave touched `DesignSystem/`, before any dependent screen |
-| **Composition primitives** | `ios-screen-builder` composes them. `ios-code-reviewer` checks that the screen has no hand-rolled chrome or layout. | Every screen |
-| **Port fidelity** | `ios-code-reviewer` compares the screen with its named mockup. Then `ios-snapshot-test-writer` locks it. | Every screen |
-| **Coverage** | `ios-code-reviewer` and the `ios-test-coverage-check` skill | The commit gate ("green build ≠ done") |
-
-**Parallelization and serialization of shared files.** Obey these two rules:
-
-- Batch the haiku scaffolders on disjoint files. Models, endpoints, tokens, components and screens are new files, so they do not collide on `.pbxproj`.
-- Serialize edits to shared files, and dispatch them one at a time. The shared files are a new stored `AppStore` property (`AppStore.swift`), a new catalog section (`ScreenCatalogView.swift`), and each `.pbxproj` change. A `.pbxproj` change is a new Swift Package Manager (SPM) dependency, target or bundled resource. The plan from `ios-plan-writer` identifies these edits.
-
-**Explore Swift before you act.** For a read-only question that finds, traces or maps `ios/` code, dispatch `ios-code-explorer`. Do not use the generic `Explore` agent or the shared `code-explorer`. `ios-code-explorer` knows the sourcekit-lsp warm-index caveat in the next paragraph. With a cold index, it falls back to grep and says so. It does not claim that a symbol is absent.
-
-**Navigate Swift with SwiftLSP first.** For `documentSymbol` and same-file `hover`, use the `LSP` tool. For cross-file `goToDefinition`, `findReferences` and `hover`, run `.claude/scripts/ios/swift-lsp-query.py`, not `Grep` or `Read`. For the script, read the `ios-worktree` command.
-
-The `ios-worktree` command warms a sourcekit-lsp index for each worktree. If `findReferences` or cross-file `goToDefinition` return nothing but `hover` works, the index is stale. Then rebuild (`xcodebuild … build`). Do not work around the stale index with grep.
+To find Swift code, use the `LSP` tool. Its cross-file queries can return nothing in a long session. Then run `scripts/swift-lsp-query`, which starts a fresh language server. Both need the index of a build in the same worktree. The `ios-worktree` command makes one.
 
 ---
 
@@ -284,13 +224,13 @@ Use these tools in all work, not only Read, Grep and Bash:
 - **An agent with Bash but without Write or Edit carries the `bash-write-guard` hook.** Supervisors, critics, reviewers and auditors hold `Bash` for gates, git and read-only probes. They must not write repo files through the shell. Each one has a frontmatter `hooks: PreToolUse` block that runs `.claude/hooks/guards/bash-write-guard.py`.
 
   The guard denies redirection, `tee`, `sed -i`, `patch` and inline python, node or ruby writes into the repo. TMPDIR and the scratchpad stay writable. Frontmatter hooks run only after the user accepts the workspace-trust dialog for the folder. `.claude/settings.json` runs the same guard for every session and agent. Thus agents that hold Write and Edit use those tools, not the shell.
-- **Builders are the one exception with Bash and Write.** `backend-test-writer`, `backend-builder`, `frontend-test-writer` and `frontend-builder` hold `Bash`, `Write` and `Edit`, so they carry no `bash-write-guard`. Three frontmatter hooks set their limits:
-  - `builder-bash-guard.py` allows only `scripts/card-start`, `scripts/check`, `scripts/pattern-lint`, `scripts/next-migration`, `scripts/plan-section`, `scripts/tickets show`, `go generate`, read-only git and read-only search. Read-only search is `grep`, `rg`, `ls`, `wc`, and `find` without `-exec` or `-delete`.
-  - `write-scope-guard.py --scope card` denies a write outside the card. It allows any file directly in a card package, and the whole subtree of a `webapp/` package. It also allows `testdata/` in a card package, the `## Files` and `## Extra files` of the card, and a listed migration with a new version number. A `migrations` package allows only its listed migrations.
-  - `card-done-check.py` runs `scripts/check` on every package of the card at stop. It blocks the stop if a check is red.
+- **Builders are the one exception with Bash and Write.** `backend-test-writer`, `backend-builder`, `frontend-test-writer`, `frontend-builder`, `ios-test-writer` and `ios-builder` hold `Bash`, `Write` and `Edit`, so they carry no `bash-write-guard`. Three frontmatter hooks set their limits:
+  - `builder-bash-guard.py` allows only `scripts/card-start`, `scripts/check`, `scripts/pattern-lint`, `scripts/next-migration`, `scripts/swift-lsp-query`, `scripts/plan-section`, `scripts/tickets show`, `go generate`, read-only git and read-only search. Read-only search is `grep`, `rg`, `ls`, `wc`, and `find` without `-exec` or `-delete`.
+  - `write-scope-guard.py --scope card` denies a write outside the card. It allows any file directly in a card package, and the whole subtree of a `webapp/` package. It also allows `testdata/` in a card package, the `## Files` and `## Extra files` of the card, and a listed migration with a new version number. A `migrations` package allows only its listed migrations. An iOS card has no package, so only its listed files and the snapshot images of its listed test files are allowed.
+  - `card-done-check.py` runs `scripts/check` on every package, and on every Swift file of an iOS card, at stop. It blocks the stop if a check is red.
 - **The planning workers write only planning files.** `plan-scout`, `plan-researcher` and `plan-card-writer` hold `Write`, so each one writes its own file in parallel and `plan-writer` does not type it again. A second frontmatter hook, `write-scope-guard.py --scope fragments`, denies each write outside `docs/plans/.fragments/` and `docs/plans/.research/`.
 - **Leaf checkers have limits and a small context.** `audit-checker`, `review-checker` and `frontend-a11y-checker` get their whole brief from the dispatch prompt. Thus they set `omitClaudeMd: true`, which keeps the root instructions out of their context. They also set `maxTurns: 60`, so a checker that runs too long returns partial output and does not use up the budget of the parent.
-- **Builders and `code-explorer` also skip the root instructions.** They also set `omitClaudeMd: true`. The root `CLAUDE.md`, `AGENTS.md` and the memory index hold about 30k characters of dispatch and session rules that these agents never use. Each builder writes those files to the cache again, because its card key and git status come before them. Package `CLAUDE.md` files and path-scoped rules still load when the agent reads files there. Each builder preloads its build-recipes skill and reads one `references/shapes/<shape>.md` file for its card.
+- **Builders and `code-explorer` also skip the root instructions.** They also set `omitClaudeMd: true`. The root `CLAUDE.md`, `AGENTS.md` and the memory index hold about 30k characters of dispatch and session rules that these agents never use. Each builder writes those files to the cache again, because its card key and git status come before them. Package `CLAUDE.md` files and path-scoped rules still load when the agent reads files there. Each builder preloads its build-recipes skill and reads only the part for the Shape of its card.
 - **Agents that skip the root instructions carry the writing rule in their own file.** `AGENTS.md` § Writing (ASD-STE100 Issue 9) does not get to an `omitClaudeMd: true` agent. Each of those agents has a one-line summary of the rule in its own file. If you add `omitClaudeMd: true` to an agent, add that line.
 - **`Agent(type, …)` lists record intent, and Claude Code does not enforce them.** In a subagent definition, Claude Code ignores the type list. The list restricts only an agent that runs as the main thread with `claude --agent`. `agent-routing-guard` blocks a dispatch that is not on a route.
 - **Depth.** The chain from `epic-supervisor` to a supervisor to a builder is three levels. `settings.base.json` sets the limit to 5 levels below main. Thus the reviewers of a supervisor that ships also fit.
@@ -317,9 +257,8 @@ Obey these rules when you dispatch agents:
 
 The repo has these known limitations:
 
-- **Executor choice.** The `feature-flow` skill and `epic-supervisor` dispatch both supervisors for full-stack features. For backend-only work, use `plan-writer`, then `plan-critic`, then `backend-supervisor`. For frontend-only work, use the same pattern with `frontend-supervisor`.
-- **`ios-supervisor` has no `feature-flow` integration.** Unlike `backend-supervisor` and `frontend-supervisor`, no flow dispatches `ios-supervisor` as part of a full-stack feature. `ios-plan-writer` and `ios-plan-critic` gate the plan, and then you dispatch `ios-supervisor` directly. A feature that spans backend and iOS has **two separate epics** (see `ios-writing-prds`), not one `feature-flow` feature.
-- **`ios-supervisor` runs `.claude/scripts/ios/ios-gate-check.sh` as a hard gate, not as an optional check.** `verify-writes` finds a scaffolder that wrote to the main checkout and not to its worktree. `parse-test-log` finds the false failure from the trailing banner of `XCTSkip`.
+- **Executor choice.** The `feature-flow` skill and `epic-supervisor` dispatch the supervisor of each layer for full-stack features. For backend-only work, use `plan-writer`, then `plan-critic`, then `backend-supervisor`. For frontend-only or iOS-only work, use the same pattern with `frontend-supervisor` or `ios-supervisor`.
+- **iOS gates run on a Mac only.** CI does not run Xcode. `scripts/gate ios` writes the `ios` stamp on your machine, and `scripts/ship` refuses an iOS change without it.
 
 ## Docs reference
 

@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
-"""lanes — the relay of a backend slice build. The supervisor runs `step` and does what it prints.
+"""lanes — the relay of a slice build. The supervisor runs `step` and does what it prints.
 
-    scripts/lanes start [--layer backend|frontend] [--name NAME] [--force] [--no-audit] KEY [KEY ...]
-    scripts/lanes start [--layer backend|frontend] [--name NAME] [--force] [--no-audit] --epic EPIC_KEY [--slice SLICE]
+    scripts/lanes start [--layer backend|frontend|ios] [--name NAME] [--force] [--no-audit] KEY [KEY ...]
+    scripts/lanes start [--layer backend|frontend|ios] [--name NAME] [--force] [--no-audit] --epic EPIC_KEY [--slice SLICE]
     scripts/lanes step [--name NAME] [--timeout SECONDS] [--max N]
     scripts/lanes report [--name NAME] LANE DONE|GAP|FAILED [agent=ID] [TEXT ...]
     scripts/lanes retry [--name NAME] LANE
     scripts/lanes reaudit [--name NAME] LANE
     scripts/lanes contracts-ok [--name NAME]
     scripts/lanes probe-failed [--name NAME] LANE [TEXT ...]
+    scripts/lanes red-ok [--name NAME]
+    scripts/lanes red-failed [--name NAME] LANE [TEXT ...]
+    scripts/lanes images-ok [--name NAME]
     scripts/lanes stamp [--name NAME] [--range START..END]
     scripts/lanes status [--name NAME] [--json]
 
@@ -40,7 +43,14 @@ When a lane can start: the contracts are recorded (`contracts-ok`), or the lane 
 lane. Each card it depends on, in another lane, is far enough: if both cards have a code shape
 (`store`, `processor`, `handler`, `worker`, `client`) the other lane needs its stubs (`red_done`),
 else the other lane needs to be `built`. A wiring card (shape `wiring`, `fe-wiring`,
-`integration-tests`) that names no dependency waits for every lane that holds no wiring card.
+`ios-wiring`, `integration-tests`) that names no dependency waits for every lane that holds no wiring card.
+
+The iOS app is one Swift module, so a lane cannot run its own tests while another lane is
+half-written. In the `ios` layer, no lane starts to build and no audit starts until one shared red
+run. When each lane that can start has its stubs, `step` prints `red-check`. The supervisor runs
+`scripts/ios red`, then `red-ok`, or `red-failed LANE` for each lane that is not red. That lane goes
+back to its test writer, and a second failure fails it. A lane that starts after the red run gets a
+note, because nothing proves that its tests fail first.
 
 `step` does every decision of the build:
 1. It reads what finished: the done marker of a lane agent (.claude/state/done/KEY.json, written
@@ -53,6 +63,7 @@ else the other lane needs to be `built`. A wiring card (shape `wiring`, `fe-wiri
        resume AGENT key=KEY agent=ID name=value    send this line to the agent with that ID
        probe lanes=KEY,KEY                         run contract-probe, commit, then contracts-ok;
                                                    if the probe fails, run probe-failed for a lane
+       red-check lanes=KEY,KEY                     run scripts/ios red, then red-ok or red-failed (ios)
        note TEXT                                   information for the final report
        finished                                    every lane ended; the totals follow
        wait                                        agents are running; run step again
@@ -71,6 +82,10 @@ the stamp only when each product file of the range is in a lane that the auditor
 with the same content as at the end of that audit. Else it prints each file with the reason and
 exits 1; the pre-ship review then covers the commit. A contract lane has no audit, so the
 contracts commit never gets this stamp.
+
+`images-ok` records the snapshot images of the lanes after ios-code-reviewer compared them with the
+mockups. The images are written after the lane audits, so `stamp` accepts an image only with the
+content that `images-ok` recorded.
 
 `--max N` (default 6) limits the agents that run at one time, auditors included. A lane agent
 starts before a waiting audit. The hashes of the test files are taken from `gofmt` output, so a
@@ -105,12 +120,13 @@ except ImportError:  # not POSIX: no lock
 HERE = Path(__file__).resolve().parent
 ROOT = Path(os.environ.get("LANES_ROOT") or HERE.parent)
 sys.path.insert(0, str(HERE / "lib"))
+import card_scope  # noqa: E402
 import review_ledger as rl  # noqa: E402
 
 NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
 LANE = re.compile(r"^(?:.*\.)?(L\d+)$")
 CONTRACT_SHAPES = ("migration", "contract")
-WIRING_SHAPES = ("wiring", "fe-wiring", "integration-tests")
+WIRING_SHAPES = ("wiring", "fe-wiring", "ios-wiring", "integration-tests")
 LAYER_CONFIG = {
     "backend": {
         "code_shapes": ("store", "processor", "handler", "worker", "client"),
@@ -127,6 +143,16 @@ LAYER_CONFIG = {
         "builder": "frontend-builder",
         "auditors": ("test-auditor", "frontend-code-reviewer"),
         "stamp_reviewers": ("code-reviewer", "test-auditor"),
+    },
+    "ios": {
+        "code_shapes": ("ios-model", "ios-store", "ios-networking", "ios-design-system", "ios-screen",
+                        "ios-uitest", "edit-existing"),
+        "e2e_only_shapes": ("ios-uitest",),
+        "test_writer": "ios-test-writer",
+        "builder": "ios-builder",
+        "auditors": ("test-auditor", "ios-code-reviewer"),
+        "stamp_reviewers": ("code-reviewer", "test-auditor"),
+        "shared_red": True,
     },
 }
 CODE_SHAPES = LAYER_CONFIG["backend"]["code_shapes"]
@@ -526,8 +552,26 @@ def formatted_biome(rel: str, raw: bytes) -> bytes:
     return proc.stdout if proc.returncode == 0 and proc.stdout else raw
 
 
+def ios_test_file(rel: str) -> bool:
+    """rel is a Swift file of a test target: a folder of its path ends in `Tests`."""
+    return rel.endswith(".swift") and any(part.endswith("Tests") for part in rel.split("/")[:-1])
+
+
+def lane_images(lane: dict) -> dict:
+    """path -> hash of each snapshot image that belongs to a listed test file of the lane."""
+    out = {}
+    for rel in lane["files"]:
+        if ios_test_file(rel):
+            for path in sorted((ROOT / card_scope.snapshot_dir(rel)).rglob("*.png")):
+                out[str(path.relative_to(ROOT))] = hashlib.sha256(path.read_bytes()).hexdigest()
+    return out
+
+
 def test_hashes(state: dict, lane: dict) -> dict:
     out = {}
+    if layer_of(state) == "ios":
+        return {f: hashlib.sha256((ROOT / f).read_bytes()).hexdigest()
+                for f in sorted(lane["files"]) if ios_test_file(f) and (ROOT / f).is_file()}
     if layer_of(state) == "frontend":
         paths = set()
         for pkg in lane["packages"]:
@@ -739,7 +783,9 @@ class Step:
         extra_files = extra_audit_files(self.state, lane)
         for name in names:
             line = (f"dispatch {name} key={self.key(lane_id)} mode={mode} round={lane['round']} "
-                    f"ledger={ledger_path(self.state['name'], lane_id)} packages={','.join(lane['packages'])}")
+                    f"ledger={ledger_path(self.state['name'], lane_id)}")
+            if lane["packages"] or layer_of(self.state) != "ios":
+                line += f" packages={','.join(lane['packages'])}"
             if extra_files:
                 line += f" files={','.join(extra_files)}"
             if changed and (mode == "package" or name == "test-auditor"):
@@ -821,7 +867,7 @@ class Step:
             others = []
             for pkg in re.split(r"\s*,\s*", blocked.group(1)):
                 pkg = pkg.strip("`").strip("/")
-                others += [i for i, l in self.state["lanes"].items() if pkg in l["packages"] and i != lane_id
+                others += [i for i, l in self.state["lanes"].items() if pkg in l["packages"] + l["files"] and i != lane_id
                            and RANK.get(l["stage"], -1) < RANK["built"]]  # a built lane cannot unblock
             if others:
                 lane["stage"], lane["blocked_on"] = "red_done", sorted(set(others))
@@ -883,9 +929,12 @@ class Step:
 
     def release(self) -> None:
         """Start each lane that can start now, then each waiting audit, while an agent slot is free."""
+        hold = self.holds_for_red()
         for lane_id in self.state["lane_order"]:
             lane = self.state["lanes"][lane_id]
             if lane["stage"] not in ("pending", "red_done"):
+                continue
+            if hold and not lane["contract"] and not (lane["stage"] == "pending" and self.starts_red(lane)):
                 continue
             if self.load() >= self.limit:
                 break
@@ -893,7 +942,11 @@ class Step:
                 continue
             if waits_on(self.state, lane_id):
                 continue
-            if lane["stage"] == "pending" and (lane["tests"] or is_e2e_only(self.state, lane)) and not lane["contract"]:
+            if lane.get("red_failure"):
+                self.resume_agent(lane_id, "red", f"failure={lane.pop('red_failure')}")
+            elif lane["stage"] == "pending" and self.starts_red(lane):
+                if self.state.get("red_ok") and not is_e2e_only(self.state, lane):
+                    self.emit(f"note {self.key(lane_id)} starts after the shared red run, so no run proves its tests red")
                 self.dispatch_agent(lane_id, "red")
             elif lane.get("probe_failure"):
                 self.resume_agent(lane_id, "build", f"failure={lane.pop('probe_failure')}")
@@ -904,10 +957,39 @@ class Step:
                 self.dispatch_agent(lane_id, "build")
         for lane_id in self.state["lane_order"]:
             lane = self.state["lanes"][lane_id]
-            if lane.get("audit_pending") and lane["stage"] == "built":
+            if lane.get("audit_pending") and lane["stage"] == "built" and not hold:
                 load = self.load()
                 if load == 0 or load + len(lane["audit_pending"]["names"]) <= self.limit:
                     self.launch_audit(lane_id)
+
+    def starts_red(self, lane: dict) -> bool:
+        return not lane["contract"] and bool(lane["tests"] or is_e2e_only(self.state, lane))
+
+    def holds_for_red(self) -> bool:
+        """The shared red run of this layer is still to come, so no lane may have half-written code."""
+        if not layer_cfg(self.state).get("shared_red") or self.state.get("red_ok"):
+            return False
+        lanes = self.state["lanes"]
+        to_prove = [l for l in lanes.values() if self.starts_red(l) and not is_e2e_only(self.state, l)
+                    and l["stage"] in ("red", "red_done")]
+        to_start = [i for i, l in lanes.items() if l["stage"] == "pending" and self.starts_red(l)
+                    and not waits_on(self.state, i)]
+        running = [l for l in lanes.values() if l["stage"] == "red"]
+        if self.state["contracts_ok"] and not to_prove and not to_start and not running:
+            self.state["red_ok"] = True  # no lane has a test that a shared run can prove red
+            return False
+        return True
+
+    def needs_red_check(self) -> bool:
+        if not self.state["contracts_ok"] or not self.holds_for_red():
+            return False
+        lanes = self.state["lanes"]
+        return not any(l["stage"] == "red" for l in lanes.values()) and not any(
+            l["stage"] == "pending" and self.starts_red(l) and not waits_on(self.state, i) for i, l in lanes.items())
+
+    def red_keys(self) -> str:
+        return ",".join(self.key(i) for i in self.state["lane_order"]
+                        if self.state["lanes"][i]["stage"] == "red_done" and self.state["lanes"][i]["tests"])
 
     def needs_probe(self) -> bool:
         lanes = self.state["lanes"].values()
@@ -941,6 +1023,8 @@ def cmd_step(name: str, args: list) -> int:
             step.release()
             if step.needs_probe():
                 step.emit(f"probe lanes={step.contract_keys()}")
+            elif step.needs_red_check():
+                step.emit(f"red-check lanes={step.red_keys()}")
             save(state)
         active = step.active()
         if step.lines or moved:
@@ -956,7 +1040,7 @@ def cmd_step(name: str, args: list) -> int:
         time.sleep(POLL_S)
     for line in step.lines:
         print(line)
-    if not active and not any(l.startswith(("dispatch", "resume", "probe")) for l in step.lines):
+    if not active and not any(l.startswith(("dispatch", "resume", "probe", "red-check")) for l in step.lines):
         open_lanes = [i for i in state["lane_order"] if state["lanes"][i]["stage"] not in ENDED]
         if open_lanes:
             stuck = never_runs(state) or open_lanes
@@ -1050,6 +1134,54 @@ def cmd_probe_failed(name: str, args: list) -> int:
     return 0
 
 
+def cmd_red_ok(name: str, args: list) -> int:
+    if args:
+        raise UsageError("red-ok takes no arguments")
+    state = load(name)
+    if not layer_cfg(state).get("shared_red"):
+        raise UsageError(f"{name} is a {layer_of(state)} slice; only the ios layer has a shared red run")
+    if not state.get("red_ok") and not Step(state).needs_red_check():
+        raise UsageError(f"{name} has lanes that still write their tests; run `scripts/lanes step --name {name}`")
+    state["red_ok"] = True
+    save(state)
+    print(f"lanes {name}: red ok; the builders can start")
+    return 0
+
+
+def cmd_red_failed(name: str, args: list) -> int:
+    if not args:
+        raise UsageError("red-failed LANE [TEXT ...]")
+    state = load(name)
+    lane_id = lane_arg(state, args[0])
+    lane = state["lanes"][lane_id]
+    if not layer_cfg(state).get("shared_red") or state.get("red_ok") or lane["stage"] != "red_done":
+        raise UsageError(f"{args[0]} is not a lane that waits for the shared red run")
+    lane["red_tries"] = lane.get("red_tries", 0) + 1
+    if lane["red_tries"] >= MAX_RETRIES:
+        lane["stage"] = "failed"
+        lane["notes"].append(f"not red after {lane['red_tries']} shared red runs")
+        save(state)
+        print(f"lanes {name}: {lane_key(state, lane_id)} failed: not red {lane['red_tries']} times")
+        return 1
+    path = ledger_path(name, lane_id).with_suffix(".failure.txt")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text((" ".join(args[1:]) or "the tests of this lane did not fail in the shared red run") + "\n")
+    lane.update(stage="pending", red_failure=str(path))
+    save(state)
+    print(f"lanes {name}: {lane_key(state, lane_id)} goes back to its test writer; run `scripts/lanes step --name {name}`")
+    return 0
+
+
+def cmd_images_ok(name: str, args: list) -> int:
+    if args:
+        raise UsageError("images-ok takes no arguments")
+    state = load(name)
+    state["images"] = {rel: h for lane in state["lanes"].values() for rel, h in lane_images(lane).items()}
+    save(state)
+    print(f"lanes {name}: recorded {len(state['images'])} snapshot image(s)")
+    return 0
+
+
 def git_out(*args: str) -> tuple[int, bytes]:
     proc = subprocess.run(["git", *args], capture_output=True, cwd=str(ROOT), timeout=60)
     return proc.returncode, proc.stdout
@@ -1075,6 +1207,8 @@ def cmd_stamp(name: str, args: list) -> int:
     refused = []
     for rel in files:
         code, raw = git_out("show", f"{end}:{rel}")
+        if code == 0 and (state.get("images") or {}).get(rel) == hashlib.sha256(raw).hexdigest():
+            continue  # a snapshot image that the reviewer compared with its mockup
         owners = [l for l in audited if rel in l["audited"]
                   or any(rel.startswith(p.rstrip("/") + "/") for p in l["packages"]) or rel in l["files"]]
         if not owners:
@@ -1138,6 +1272,7 @@ def cmd_status(name: str, args: list) -> int:
 
 COMMANDS = {"start": cmd_start, "step": cmd_step, "report": cmd_report, "retry": cmd_retry,
             "reaudit": cmd_reaudit, "contracts-ok": cmd_contracts_ok, "probe-failed": cmd_probe_failed,
+            "red-ok": cmd_red_ok, "red-failed": cmd_red_failed, "images-ok": cmd_images_ok,
             "stamp": cmd_stamp, "status": cmd_status}
 
 

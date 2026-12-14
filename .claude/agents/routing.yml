@@ -67,13 +67,14 @@ heads:
   migration: backend-builder
   worker: backend-builder
   e2e: frontend-builder
-  ios-model: ios-model-scaffold
-  ios-networking: ios-networking-endpoint
-  ios-design-system: ios-design-system
-  ios-screen: ios-screen-builder
-  ios-test: ios-test-writer
-  ios-snapshot: ios-snapshot-test-writer
-  ios-uitest: ios-uitest-writer
+  ios: ios-builder
+  ios-model: ios-builder
+  ios-networking: ios-builder
+  ios-design-system: ios-builder
+  ios-screen: ios-builder
+  ios-test: ios-builder
+  ios-snapshot: ios-builder
+  ios-uitest: ios-builder
   node: node-service-code-editor
   capture: node-service-code-editor
 
@@ -89,11 +90,11 @@ paths:
     capture-worker: node-service-code-editor
 
 dispatch:
-  main: plan-scout, plan-researcher, plan-writer, plan-card-writer, plan-critic, ac-verifier, code-explorer, backend-supervisor, frontend-supervisor, epic-supervisor, codemod-supervisor, pr-supervisor, code-reviewer, test-auditor, consistency-auditor, security-auditor, frontend-a11y-auditor, frontend-code-reviewer, backend-code-reviewer, backend-debug-helper, backend-go-specialist, frontend-style-checker, frontend-theme-designer, node-service-code-editor, prod-debug, ios-plan-writer, ios-plan-critic, ios-supervisor, ios-code-reviewer, ios-code-explorer, ios-mockups-screen-builder
+  main: plan-scout, plan-researcher, plan-writer, plan-card-writer, plan-critic, ac-verifier, code-explorer, backend-supervisor, frontend-supervisor, epic-supervisor, codemod-supervisor, pr-supervisor, code-reviewer, test-auditor, consistency-auditor, security-auditor, frontend-a11y-auditor, frontend-code-reviewer, backend-code-reviewer, backend-debug-helper, backend-go-specialist, frontend-style-checker, frontend-theme-designer, node-service-code-editor, prod-debug, ios-supervisor, ios-code-reviewer, ios-mockups-screen-builder
   backend-supervisor: backend-test-writer, backend-builder, backend-debug-helper, code-reviewer, test-auditor
   frontend-supervisor: frontend-test-writer, frontend-builder, frontend-code-reviewer, code-reviewer, test-auditor
   codemod-supervisor: codemod-worker, code-explorer, code-reviewer, test-auditor
-  epic-supervisor: plan-scout, plan-researcher, plan-writer, plan-card-writer, plan-critic, backend-supervisor, frontend-supervisor, ac-verifier
+  epic-supervisor: plan-scout, plan-researcher, plan-writer, plan-card-writer, plan-critic, backend-supervisor, frontend-supervisor, ios-supervisor, ac-verifier
   plan-writer: code-explorer
   plan-critic: audit-checker
   pr-supervisor: code-reviewer, test-auditor, consistency-auditor, frontend-a11y-auditor, security-auditor
@@ -104,7 +105,4 @@ dispatch:
   consistency-auditor: audit-checker
   frontend-a11y-auditor: frontend-a11y-checker
   prod-debug: prod-db-query, prod-logs, code-explorer
-  ios-supervisor: ios-model-scaffold, ios-networking-endpoint, ios-design-system, ios-screen-builder, ios-test-writer, ios-snapshot-test-writer, ios-uitest-writer, ios-code-reviewer, ios-plan-critic, ios-mockups-screen-builder, audit-checker, ios-code-explorer
-  ios-code-reviewer: ios-code-explorer
-  ios-plan-writer: ios-code-explorer
-  ios-plan-critic: ios-code-explorer
+  ios-supervisor: ios-test-writer, ios-builder, ios-code-reviewer, code-reviewer, test-auditor

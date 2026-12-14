@@ -1,0 +1,446 @@
+#!/usr/bin/env python3
+"""Selftest for the iOS tools: scripts/lib/ios.py, scripts/ios, and the iOS parts of scripts/check,
+scripts/gate, scripts/contract-probe, scripts/plan-lint and scripts/lib/ship_stamp.py.
+
+A temporary repo holds a small app. A fake toolchain on PATH stands in for Xcode, so the suite runs
+on any machine. In a Swift file of the repo, `ERR <message>` is a compile error, `NOMODULE <name>` is
+a missing package module and `NOBUILD` breaks xcodebuild only. $FAKE_RESULTS maps `Suite/test` to a
+result, and the fake test run reports each test of the chosen targets and suites. Stdlib only.
+"""
+
+from __future__ import annotations
+
+import importlib.machinery
+import importlib.util
+import json
+import os
+import plistlib
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+SCRIPTS = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(SCRIPTS / "lib"))
+import card_scope  # noqa: E402
+import ios  # noqa: E402
+import ship_stamp  # noqa: E402
+
+FAKE = r'''#!/usr/bin/env python3
+import json, os, re, sys
+name, args = os.path.basename(sys.argv[0]), sys.argv[1:]
+with open(os.environ["TOOL_LOG"], "a") as fh:
+    fh.write(json.dumps([name, *args, os.environ.get("DEVELOPER_DIR", "")]) + "\n")
+def after(flag):
+    return args[args.index(flag) + 1]
+def swift(folder):
+    return sorted(os.path.join(b, n) for b, _d, ns in os.walk(folder) for n in ns if n.endswith(".swift"))
+if name == "xcode-select":
+    print(os.environ["FAKE_XCODE"])
+elif name == "plutil":
+    print(open(args[-1]).read())
+elif name == "xcrun" and args[0] == "--sdk":
+    print("/fake/iPhoneSimulator.sdk")
+elif name == "xcrun" and args[0] == "swift-frontend":
+    bad = 0
+    for f in [a for a in args if a.endswith(".swift")]:
+        for n, line in enumerate(open(f), 1):
+            m = re.search(r"(ERR|NOMODULE) (.+)", line)
+            if m:
+                bad = 1
+                text = m.group(2) if m.group(1) == "ERR" else f"no such module '{m.group(2).strip()}'"
+                print(f"{f}:{n}:5: error: {text}", file=sys.stderr)
+    if os.environ.get("FAKE_CRASH"):
+        print("Segmentation fault", file=sys.stderr); sys.exit(139)
+    if "-emit-module" in args:
+        open(after("-o"), "w").write("module"); bad = 0
+    sys.exit(bad)
+elif name == "xcrun" and args[0] == "xcresulttool":
+    print(open(os.path.join(after("--path"), "tests.json")).read())
+elif name == "xcodebuild" and "build-for-testing" in args:
+    for f in swift("ios"):
+        for n, line in enumerate(open(f), 1):
+            if "NOBUILD" in line:
+                print(f"{os.getcwd()}/{f}:{n}:1: error: only the build finds this"); sys.exit(65)
+elif name == "xcodebuild" and "YES" in args:
+    print(os.environ.get("FAKE_PARALLEL", ""))
+elif name == "xcodebuild":
+    results = json.loads(os.environ.get("FAKE_RESULTS", "{}"))
+    only = [a.split(":", 1)[1].split("/") for a in args if a.startswith("-only-testing:")]
+    cases, code = [], 0
+    for f in swift("ios"):
+        target, text = f.split("/")[1], open(f).read()
+        suite = (re.search(r"(?:struct|class) (\w+)", text) or [None, ""])[1]
+        if not any(o[0] == target and (len(o) == 1 or o[1] == suite) for o in only) or not target.endswith("Tests"):
+            continue
+        for test in re.findall(r"func (\w+)", text):
+            result = results.get(f"{suite}/{test}", "Passed")
+            if "assertSnapshot" in text:
+                image = os.path.join(os.path.dirname(f), "__Snapshots__", os.path.basename(f)[:-6], test + ".1.png")
+                if not os.path.exists(image):
+                    os.makedirs(os.path.dirname(image), exist_ok=True)
+                    open(image, "w").write("image"); result = "Failed"
+            code = 65 if result == "Failed" else code
+            kids = [{"nodeType": "Failure Message", "name": "Expectation failed\n\nadvice"}] if result == "Failed" else []
+            cases.append({"nodeType": "Test Case", "nodeIdentifier": f"{suite}/{test}()", "result": result, "children": kids})
+    bundle = after("-resultBundlePath"); os.makedirs(bundle)
+    json.dump({"testNodes": [{"nodeType": "Test Plan", "children": [{"nodeType": "Test Suite", "children": cases}]}]},
+              open(os.path.join(bundle, "tests.json"), "w"))
+    sys.exit(int(os.environ.get("FAKE_EXIT", code)))
+'''
+
+SETTINGS = {"app": {"SWIFT_DEFAULT_ACTOR_ISOLATION": "MainActor"}, "test": {"SWIFT_DEFAULT_ACTOR_ISOLATION": "nonisolated"}}
+COMMON = {"SWIFT_VERSION": "6.0", "SWIFT_APPROACHABLE_CONCURRENCY": "YES", "IPHONEOS_DEPLOYMENT_TARGET": "26.0",
+          "SWIFT_ACTIVE_COMPILATION_CONDITIONS": "DEBUG $(inherited)"}
+CONFIG = {"ios_project": "ios/Demo.xcodeproj", "ios_scheme": "Demo", "ios_simulator": "iPhone 17 Pro",
+          "ios_os": "27.3", "ios_xcode": "27.3"}
+
+
+def project(common: dict) -> dict:
+    objects = {"P": {"isa": "PBXProject", "buildConfigurationList": "PL"}, "PL": {"buildConfigurations": ["PD"]},
+               "PD": {"name": "Debug", "buildSettings": common}}
+    for target, kind in (("Demo", "app"), ("DemoTests", "test"), ("DemoUITests", "test")):
+        objects[target] = {"isa": "PBXNativeTarget", "name": target, "buildConfigurationList": target + "L"}
+        objects[target + "L"] = {"buildConfigurations": [target + "D"]}
+        objects[target + "D"] = {"name": "Debug", "buildSettings": SETTINGS[kind]}
+    return {"objects": objects}
+
+
+def load(name: str):
+    loader = importlib.machinery.SourceFileLoader(name.replace("-", "_") + "_mod", str(SCRIPTS / name))
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(module)
+    return module
+
+
+class IOSTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(os.path.realpath(tempfile.mkdtemp(prefix="ios-selftest-")))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.repo = self.tmp / "repo"
+        shutil.copytree(SCRIPTS, self.repo / "scripts", ignore=shutil.ignore_patterns("selftest", "__pycache__"))
+        self.write(".harness/config.json", json.dumps({"vars": CONFIG}))
+        self.write(".harness/gate.json", json.dumps({"scopes": {"web": {"paths": ["web/"], "steps": [{"name": "ok", "run": ["true"]}]}}}))
+        self.write("ios/Demo.xcodeproj/project.pbxproj", json.dumps(project(COMMON)))
+        self.write("ios/Demo/Models/Trip.swift", "struct Trip {}\n")
+        self.write("ios/DemoTests/TripTests.swift", "struct TripTests {\n  @Test func opens() {}\n}\n")
+        self.write("ios/DemoUITests/TripUITests.swift", "final class TripUITests: XCTestCase {\n  func testOpens() {}\n}\n")
+        tools = self.tmp / "bin"
+        tools.mkdir()
+        (tools / "fake").write_text(FAKE)
+        (tools / "fake").chmod(0o755)
+        for name in ("xcode-select", "plutil", "xcrun", "xcodebuild"):
+            (tools / name).symlink_to("fake")
+        self.xcode("Xcode-27.3.app", "27.3")
+        self.log = self.tmp / "tools.log"
+        self.env = {**os.environ, "PATH": f"{tools}:{os.environ['PATH']}", "TOOL_LOG": str(self.log),
+                    "FAKE_XCODE": str(self.tmp / "apps/Xcode-27.3.app/Contents/Developer"),
+                    "IOS_XCODES": str(self.tmp / "apps/Xcode*.app"), "IOS_LOCK": str(self.tmp / "ios.lock"),
+                    "IOS_DERIVED_DATA": str(self.tmp / "dd"), "HARNESS_CACHE_DIR": str(self.tmp / "cache"),
+                    "HARNESS_STATE_DIR": str(self.tmp / "state")}
+        self.env.pop("DEVELOPER_DIR", None)
+        self.git("init", "-q", "-b", "main")
+        self.git("add", "-A")
+        self.git("commit", "-qm", "base")
+        self.git("checkout", "-qb", "feat")
+
+    def xcode(self, bundle: str, version: str) -> None:
+        folder = self.tmp / "apps" / bundle / "Contents"
+        (folder / "Developer").mkdir(parents=True)
+        (folder / "version.plist").write_bytes(plistlib.dumps({"CFBundleShortVersionString": version}))
+
+    def write(self, rel: str, text: str) -> None:
+        path = self.repo / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+
+    def git(self, *args: str) -> None:
+        subprocess.run(["git", "-C", str(self.repo), "-c", "user.email=t@t", "-c", "user.name=t", *args],
+                       check=True, capture_output=True)
+
+    def run_tool(self, name: str, *args: str, **env: str) -> tuple[int, str]:
+        p = subprocess.run([sys.executable, str(self.repo / "scripts" / name), *args], cwd=self.repo,
+                           capture_output=True, text=True, env={**self.env, **env}, timeout=120)
+        return p.returncode, p.stdout + p.stderr
+
+    def calls(self, *words: str) -> list[list[str]]:
+        lines = [json.loads(l) for l in self.log.read_text().splitlines()] if self.log.exists() else []
+        return [l for l in lines if all(w in l for w in words)]
+
+    def config(self, **changes: str) -> None:
+        self.write(".harness/config.json", json.dumps({"vars": {**CONFIG, **changes}}))
+
+    # ---------- layout, Xcode and flags ----------
+
+    def test_layout_errors_name_the_fix(self):
+        for changes, words in (({"ios_project": "ios/No.xcodeproj"}, "does not exist"), ({"ios_scheme": "Other"}, "ios/Other/ does not exist"),
+                               ({"ios_simulator": ""}, "vars.ios_simulator")):
+            self.config(**changes)
+            code, out = self.run_tool("ios", "env")
+            self.assertEqual(code, 2, out)
+            self.assertIn(words, out)
+
+    def test_no_declared_app(self):
+        self.write(".harness/config.json", json.dumps({"vars": {}}))
+        self.assertEqual(self.run_tool("ios", "env")[0], 2)
+        code, out = self.run_tool("check", "ios/Demo/Models/Trip.swift")
+        self.assertEqual(code, 2, out)
+        self.assertIn("SKIP", out)
+
+    def test_a_second_xcode_is_found_by_version(self):
+        self.xcode("Xcode-beta.app", "27.4")
+        self.config(ios_xcode="27.4")
+        code, out = self.run_tool("ios", "env")
+        self.assertEqual(code, 0, out)
+        self.assertIn("developer_dir=" + str(self.tmp / "apps/Xcode-beta.app/Contents/Developer"), out)
+
+    def test_a_missing_xcode_is_named(self):
+        self.config(ios_xcode="28.0")
+        code, out = self.run_tool("ios", "typecheck")
+        self.assertEqual(code, 2)
+        self.assertIn("asks for Xcode 28.0", out)
+
+    def test_flags_come_from_the_project(self):
+        self.run_tool("check", "ios/Demo/Models/Trip.swift", "ios/DemoTests/TripTests.swift")
+        app = self.calls("-typecheck", "Demo")[0]
+        tests = self.calls("-typecheck", "DemoTests")[0]
+        self.assertEqual(app[app.index("-default-isolation") + 1], "MainActor")
+        self.assertNotIn("-default-isolation", tests)
+        self.assertIn("arm64-apple-ios26.0-simulator", app)
+        self.assertIn("NonisolatedNonsendingByDefault", app)
+        self.assertEqual(app[app.index("-D") + 1], "DEBUG")
+
+    def test_swift_5_is_refused(self):
+        self.write("ios/Demo.xcodeproj/project.pbxproj", json.dumps(project({**COMMON, "SWIFT_VERSION": "5.0"})))
+        code, out = self.run_tool("check", "ios/Demo/Models/Trip.swift")
+        self.assertEqual(code, 1, out)
+        self.assertIn("SWIFT_VERSION 5.0", out)
+
+    # ---------- check ----------
+
+    def test_check_reports_only_the_lane(self):
+        self.write("ios/Demo/Models/Other.swift", "// ERR the other lane is half-written\n")
+        code, out = self.run_tool("check", "ios/Demo/Models/Trip.swift", "ios/DemoTests/TripTests.swift", "--tests", "TripTests/opens")
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("half-written", out)
+        self.write("ios/Demo/Models/Trip.swift", "struct Trip {} // ERR mine\n")
+        code, out = self.run_tool("check", "ios/Demo/Models/Trip.swift")
+        self.assertEqual(code, 1)
+        self.assertIn("ios/Demo/Models/Trip.swift:1:5: mine", out)
+
+    def test_a_fresh_module_is_before_the_old_products(self):
+        products = self.tmp / "dd" / "Demo-abc" / "Build" / "Products" / "Debug-iphonesimulator"
+        products.mkdir(parents=True)
+        (self.tmp / "dd/Demo-abc/info.plist").write_bytes(plistlib.dumps({"WorkspacePath": str(self.repo / "ios/Demo.xcodeproj")}))
+        self.run_tool("check", "ios/DemoTests/TripTests.swift")
+        call = self.calls("-typecheck", "DemoTests")[0]
+        folders = [call[i + 1] for i, a in enumerate(call) if a == "-I"]
+        self.assertIn(str(products), folders)
+        self.assertIn("ios-module-", folders[0])
+
+    def test_stubs(self):
+        self.write("ios/Demo/Models/Trip.swift", "func days() -> Int { 0 } // STUB\n")
+        red = ("check", "--red", "--tests", "TripTests/opens", "ios/Demo/Models/Trip.swift", "ios/DemoTests/TripTests.swift")
+        code, out = self.run_tool(*red)
+        self.assertEqual(code, 0, out)
+        self.assertIn("RED  ios/Demo/Models/Trip.swift", out)
+        code, out = self.run_tool("check", "ios/Demo/Models/Trip.swift")
+        self.assertEqual(code, 1)
+        self.assertIn("a stub is left", out)
+        self.write("ios/Demo/Models/Trip.swift", "func days() -> Int { fatalError() } // STUB\n")
+        code, out = self.run_tool(*red)
+        self.assertEqual(code, 1)
+        self.assertIn("neutral value", out)
+
+    def test_named_tests_must_be_declared(self):
+        code, out = self.run_tool("check", "--tests", "TripTests/closes", "ios/DemoTests/TripTests.swift")
+        self.assertEqual(code, 1)
+        self.assertIn("no checked file declares the test TripTests/closes", out)
+
+    def test_missing_and_deleted_files(self):
+        self.assertEqual(self.run_tool("check", "ios/Demo/Models/New.swift")[0], 1)
+        (self.repo / "ios/Demo/Models/Trip.swift").unlink()
+        code, out = self.run_tool("check", "ios/Demo/Models/Trip.swift", "ios/DemoTests/TripTests.swift")
+        self.assertEqual(code, 0, out)
+        self.assertIn("[deleted]", out)
+
+    def test_an_unbuilt_package_is_told_not_hidden(self):
+        self.write("ios/DemoTests/TripSnapshotTests.swift", "// NOMODULE SnapshotTesting\n// ERR cannot find 'assertSnapshot'\n")
+        code, out = self.run_tool("check", "ios/DemoTests/TripSnapshotTests.swift")
+        self.assertEqual(code, 0, out)
+        self.assertIn("not-typechecked(TripSnapshotTests.swift needs SnapshotTesting", out)
+
+    def test_a_compiler_crash_is_not_a_pass(self):
+        code, out = self.run_tool("check", "ios/Demo/Models/Trip.swift", FAKE_CRASH="1")
+        self.assertEqual(code, 1)
+        self.assertIn("Segmentation fault", out)
+
+    # ---------- contract-probe ----------
+
+    def test_contract_probe(self):
+        self.write("ios/Demo/Models/Trip.swift", "struct Trip { }\n")
+        code, out = self.run_tool("contract-probe", "--ios-only")
+        self.assertEqual(code, 0, out)
+        self.assertIn("ok ios:typecheck", out)
+        self.assertTrue(out.strip().endswith("ios: yes)"), out)
+        self.write("ios/Demo/Models/Trip.swift", "// ERR broken contract\n")
+        code, out = self.run_tool("contract-probe", "--ios-only")
+        self.assertEqual(code, 1)
+        self.assertIn("broken contract", out)
+
+    # ---------- shared runs ----------
+
+    def lanes(self, **tests: list) -> None:
+        lanes = {i: {"stage": "red_done", "tests": t, "files": [f"ios/Demo/Models/{i}.swift"]} for i, t in tests.items()}
+        path = self.tmp / "state" / "lanes" / "ios-S1.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"name": "ios-S1", "lanes": lanes, "lane_order": list(lanes)}))
+
+    def test_red_run_judges_each_lane(self):
+        self.write("ios/DemoTests/StopTests.swift", "struct StopTests {\n  @Test func locks() {}\n}\n")
+        self.lanes(L1=["TripTests/opens"], L2=["StopTests/locks"])
+        code, out = self.run_tool("ios", "red", "--name", "ios-S1", FAKE_RESULTS='{"TripTests/opens": "Failed"}')
+        self.assertEqual(code, 1, out)
+        self.assertIn("RED ios-S1.L1 (1 tests)", out)
+        self.assertIn("NOT RED ios-S1.L2\n    StopTests/locks passed", out)
+        self.assertEqual(len(self.calls("xcodebuild", "build-for-testing")), 1)
+
+    def test_red_run_names_the_lane_of_a_build_error(self):
+        self.lanes(L1=["TripTests/opens"])
+        self.write("ios/Demo/Models/L1.swift", "// NOBUILD\n")
+        code, out = self.run_tool("ios", "red", "--name", "ios-S1")
+        self.assertEqual(code, 1)
+        self.assertIn("NOT RED ios-S1.L1", out)
+
+    def test_red_run_without_logic_tests_builds_nothing(self):
+        self.write("ios/DemoTests/TripSnapshotTests.swift", "struct TripSnapshotTests {\n  @Test func open() { assertSnapshot() }\n}\n")
+        self.lanes(L1=["TripSnapshotTests/open", "TripUITests/testOpens"])
+        code, out = self.run_tool("ios", "red", "--name", "ios-S1")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.calls("xcodebuild"), [])
+
+    def test_snapshots_records_then_compares(self):
+        self.write("ios/DemoTests/TripSnapshotTests.swift", "struct TripSnapshotTests {\n  @Test func open() { assertSnapshot() }\n}\n")
+        code, out = self.run_tool("ios", "snapshots")
+        self.assertEqual(code, 0, out)
+        self.assertIn("image ios/DemoTests/__Snapshots__/TripSnapshotTests/open.1.png", out)
+        self.assertEqual(len(self.calls("test-without-building")), 2)
+        code, out = self.run_tool("ios", "snapshots", "--rerecord", "NoSuchTests")
+        self.assertEqual(code, 2)
+
+    def test_fast_uitest_reruns_what_the_parallel_pass_missed(self):
+        self.write("ios/DemoUITests/NewUITests.swift", "final class NewUITests: XCTestCase {\n  @MainActor func testNew() {}\n}\n")
+        script = SCRIPTS.parent / ".claude" / "scripts" / "ios" / "fast-uitest.sh"
+        one = "Test case 'TripUITests.testOpens()' passed on 'Clone 1'"
+        both = one + "\nTest case 'NewUITests.testNew()' passed on 'Clone 2'"
+        for parallel, results, code, rerun in ((one, "{}", 0, ["NewUITests/testNew"]),
+                                               (one, '{"NewUITests/testNew": "Failed"}', 1, ["NewUITests/testNew"]),
+                                               ("", "{}", 0, ["NewUITests/testNew", "TripUITests/testOpens"]),
+                                               (both, "{}", 0, [])):
+            self.log.unlink(missing_ok=True)
+            p = subprocess.run(["bash", str(script)], cwd=self.repo, capture_output=True, text=True, timeout=120,
+                               env={**self.env, "POLL_SECS": "0.2", "FAKE_PARALLEL": parallel, "FAKE_RESULTS": results})
+            self.assertEqual(p.returncode, code, p.stdout + p.stderr)
+            self.assertEqual([a.split(":", 1)[1] for c in self.calls("test-without-building") for a in c if a.startswith("-only")],
+                             ["DemoUITests/" + t for t in rerun])
+
+    # ---------- gate and stamps ----------
+
+    def stamps(self) -> set[str]:
+        folder = self.tmp / "state" / "ship"
+        return {json.loads(p.read_text())["kind"] for p in folder.glob("*") if p.is_file()} if folder.is_dir() else set()
+
+    def test_gate_runs_changed_ui_suites_and_stamps(self):
+        self.write("ios/DemoUITests/NewUITests.swift", "final class NewUITests: XCTestCase {\n  func testNew() {}\n}\n")
+        code, out = self.run_tool("gate")
+        self.assertEqual(code, 0, out)
+        self.assertEqual([c for call in self.calls("test-without-building") for c in call if c.startswith("-only")],
+                         ["-only-testing:DemoTests", "-only-testing:DemoUITests/NewUITests"])
+        self.assertIn("ios", self.stamps())
+        self.assertTrue(all(c[-1].endswith("Xcode-27.3.app/Contents/Developer") for c in self.calls("xcodebuild")))
+
+    def test_gate_failures_write_no_stamp(self):
+        self.write("ios/Demo/Models/Trip.swift", "struct Trip { }\n")
+        for args, env, words in (((), {"FAKE_RESULTS": '{"TripTests/opens": "Failed"}'}, "TripTests/opens: Expectation failed"),
+                                 ((), {"FAKE_EXIT": "70"}, "xcodebuild exited 70"),
+                                 (("--no-e2e",), {}, "no ios ship stamp")):
+            code, out = self.run_tool("gate", "ios", *args, **env)
+            self.assertIn(words, out)
+            self.assertNotIn("advice", out)
+            self.assertEqual(code, 0 if args else 1, out)
+            self.assertNotIn("ios", self.stamps())
+        self.config(ios_xcode="28.0")
+        code, out = self.run_tool("gate", "ios")
+        self.assertEqual(code, 1)
+        self.assertIn("FAIL  ios:build", out)
+
+    def test_gate_skips_ios_without_an_ios_change(self):
+        self.write("web/a.txt", "x\n")
+        code, out = self.run_tool("gate", "all")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.calls("xcodebuild"), [])
+
+    def test_ios_scope(self):
+        for path, want in (("ios/Demo/A.swift", True), ("ios/DemoTests/__Snapshots__/A/a.png", True), ("ios/docs/a.md", False),
+                           ("ios/design-docs/a.html", False), ("ios/Demo/README.md", False), ("webapp/a.ts", False)):
+            self.assertEqual(ship_stamp.in_scope(path, "ios"), want, path)
+
+    # ---------- cards ----------
+
+    def test_card_scope(self):
+        files = {"ios/DemoTests/TripSnapshotTests.swift"}
+        self.assertTrue(card_scope.allowed("ios/DemoTests/__Snapshots__/TripSnapshotTests/a.png", files, []))
+        self.assertFalse(card_scope.allowed("ios/DemoTests/__Snapshots__/OtherSnapshotTests/a.png", files, []))
+        self.assertFalse(card_scope.allowed("ios/DemoTests/Other.swift", files, []))
+        self.assertEqual(card_scope.check_targets({"files": ["ios/Demo/A.swift", "ios/Demo/a.json"]}), ["ios/Demo/A.swift"])
+
+    def test_plan_lint_card(self):
+        lint = load("plan-lint")
+        good = ("**Shape:** ios-model\n\n## Goal\nx\n\n## Files\n- `ios/Demo/Models/Trip.swift` (new)\n- `ios/DemoTests/TripTests.swift` (new)\n\n"
+                "## Key tests\n| name | expect |\n|---|---|\n| TripTests/opens | true |\n\n## Acceptance\n| AC | outcome | proven by |\n|---|---|---|\n| AC1 | opens | TripTests/opens |\n")
+
+        def errors(body: str) -> str:
+            tickets = lint.ticket_corpus
+            return "\n".join(lint.check_card("T-1", {"ac_refs": ["AC1"]}, tickets.parse_card(body), "ios-builder", tickets)[0])
+
+        self.assertEqual(errors(good), "")
+        for old, new, words in (("## Goal", "## Package\nios/Demo\n\n## Goal", "has no `## Package` section"),
+                                ("- `ios/DemoTests/TripTests.swift` (new)\n", "", "must list its test file"),
+                                ("| TripTests/opens | true", "| TestOpens | true", "is not `Suite/test`"),
+                                ("`ios/Demo/Models/Trip.swift`", "`ios/Demo/Models`", "is a folder"),
+                                ("ios-model", "store", "is not an iOS Shape")):
+            self.assertIn(words, errors(good.replace(old, new, 1)))
+        shapes = {"D": "ios-design-system", "S": "ios-screen"}
+        self.assertTrue(lint.check_design_system_slices(shapes, {"D": (0, "S1"), "S": (0, "S1")}))
+        self.assertTrue(lint.check_design_system_slices(shapes, {}))
+        self.assertFalse(lint.check_design_system_slices(shapes, {"D": (0, "S1"), "S": (1, "S2")}))
+
+    def test_server_rules_need_no_package_on_layer_ios(self):
+        lint = load("plan-lint")
+        rules = {"card_sections": [{"name": "Goal", "required": True}, {"name": "Package", "required": True}],
+                 "card_shapes": ["store", "ios-model"]}
+
+        def errors(layer: str, shape: str) -> str:
+            card = {"sections": {"Goal": "g"}, "shape": shape}
+            return "\n".join(lint.check_structural_server_rules("T-1", "t", "", card, rules, layer))
+
+        self.assertEqual(errors("ios", "ios-model"), "")
+        self.assertIn("[Package]", errors("api", "store"))
+        self.assertIn("`ios-screen` not in server shapes", errors("ios", "ios-screen"))
+
+    def test_declared_tests(self):
+        text = ("@Suite(\"Trips\") struct TripTests {\n  @Test(\"opens the trip\", arguments: [1]) func opens(n: Int) {}\n"
+                "  // func old() {}\n}\nextension TripTests {\n  @Test func closes() {}\n}\n")
+        self.assertEqual(ios.declared_tests(text), {"TripTests/opens", "TripTests/closes"})
+        helpers = ("struct TripTests {\n  @Test(arguments: [\n    1,\n  ])\n  func opens(n: Int) {}\n  func makeTrip() {}\n"
+                   "  func testForgotTheAttribute() {}\n}\n"
+                   "final class TripUITests: XCTestCase {\n  override func setUp() {}\n  @MainActor func testOpens() {}\n}\n"
+                   "struct TripRobot {\n  func launch() {}\n}\n")
+        self.assertEqual(ios.declared_tests(helpers), {"TripTests/opens", "TripUITests/testOpens"})
+        self.assertEqual(ios.suites(helpers), ["TripTests", "TripUITests"])
+
+
+if __name__ == "__main__":
+    unittest.main()

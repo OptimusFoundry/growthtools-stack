@@ -64,7 +64,7 @@ def make_repo(tmp: Path, config) -> Path:
         shutil.rmtree(repo)
     (repo / "scripts" / "lib").mkdir(parents=True)
     shutil.copy(GATE, repo / "scripts" / "gate")
-    for name in ("gitutil.py", "stackenv.py", "services.py", "stubs.py", "ship_stamp.py"):
+    for name in ("gitutil.py", "stackenv.py", "services.py", "ios.py", "stubs.py", "ship_stamp.py"):
         shutil.copy(LIB / name, repo / "scripts" / "lib" / name)
     for d in ("api", "web/node_modules", "bad"):
         (repo / d).mkdir(parents=True)
@@ -372,6 +372,12 @@ def main() -> int:
         check("--integ --full runs every tests/ package of an affected service, with a 20m timeout",
               any("services/core|test -tags=integration -p 1 -parallel 8 -timeout 20m ./tests/...|" in c for c in calls)
               and not any("services/edge|test -tags" in c for c in calls), calls)
+
+        affected(affected_modules=["services/core"], affected_services=["core"], integ_pkgs={"core": ["./tests"]})
+        rc, out, err = gate(repo, "backend", "--integ", env=env)
+        calls = go_calls(log)
+        check("a root tests/ package is the whole suite, so it gets the 20m timeout",
+              any("services/core|test -tags=integration -p 1 -parallel 8 -timeout 20m ./tests|" in c for c in calls), calls)
 
         affected(affected_modules=["services/core"], affected_services=["core"],
                  unit_pkgs={"services/core": ["./a", "./internal/infra/store"]},

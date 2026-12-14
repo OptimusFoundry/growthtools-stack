@@ -48,9 +48,12 @@ REQUIRED_REVIEWERS = frozenset({"code-reviewer", "test-auditor"})
 GO_PREFIXES = ("services/", "platform/", "contracts/", "database/")
 GO_EXACT = ("go.work", "go.work.sum")
 FRONTEND_PREFIXES = ("webapp/",)
+IOS_PREFIXES = ("ios/",)
+# Documents beside the app: no build or test reads them.
+IOS_DOCS = ("ios/docs/", "ios/design-docs/")
 PRODUCT_PREFIXES = ("services/", "platform/", "contracts/", "database/", "webapp/", "ios/")
 
-_SCOPES = ("go", "frontend", "product")
+_SCOPES = ("go", "frontend", "ios", "product")
 # Without --base, the merge-base is taken against the first of these that exists.
 DEFAULT_BASES = ("origin/main", "main")
 _SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
@@ -62,13 +65,15 @@ class StampError(Exception):
 
 
 def in_scope(path: str, scope: str) -> bool:
-    """Return True when repo-relative path belongs to scope ('go', 'frontend', or 'product')."""
+    """Return True when repo-relative path belongs to scope ('go', 'frontend', 'ios', or 'product')."""
     if path.startswith("./"):
         path = path[2:]
     if scope == "go":
         return path in GO_EXACT or path.startswith(GO_PREFIXES)
     if scope == "frontend":
         return path.startswith(FRONTEND_PREFIXES)
+    if scope == "ios":
+        return path.startswith(IOS_PREFIXES) and not path.startswith(IOS_DOCS) and not path.endswith(".md")
     if scope == "product":
         return path in GO_EXACT or path.startswith(PRODUCT_PREFIXES)
     raise ValueError(f"unknown scope: {scope!r}")

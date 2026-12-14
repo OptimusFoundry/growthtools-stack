@@ -1,8 +1,8 @@
 # Lane audit
 
-This file is for `test-auditor`, `code-reviewer` and `frontend-code-reviewer` when the task line of `scripts/lanes` holds `mode=package` or `mode=ledger`. The line also holds `key`, `round`, `ledger` and `packages`, and can hold `files` when a lane lists files outside its packages (such as `webapp/e2e/*.spec.ts` and `webapp/e2e/handlers/*.handlers.ts`). Each path in this file starts at the repository root.
+This file is for `test-auditor`, `code-reviewer`, `frontend-code-reviewer` and `ios-code-reviewer` when the task line of `scripts/lanes` holds `mode=package` or `mode=ledger`. The line also holds `key`, `round`, `ledger` and `packages`, and can hold `files` when a lane lists files outside its packages (such as `webapp/e2e/*.spec.ts` and `webapp/e2e/handlers/*.handlers.ts`). An iOS lane has only `files`, because its cards have no package. Each path in this file starts at the repository root.
 
-A lane audit writes its findings to the review ledger of the lane, not to the reply. `scripts/lanes` reads the ledger. The builder of the lane (or `frontend-test-writer` for an `e2e`-only lane) fixes each `critical` row.
+A lane audit writes its findings to the review ledger of the lane, not to the reply. `scripts/lanes` reads the ledger. The builder of the lane (or the test writer, for a lane with only `e2e` or `ios-uitest` cards) fixes each `critical` row.
 
 ## Mode package
 
@@ -11,6 +11,7 @@ A lane audit writes its findings to the review ledger of the lane, not to the re
 3. Audit against the checklist for the layer:
    - Backend (`services/`, `contracts/`, `platform/`): `test-auditor` audits Go tests against `.claude/skills/backend-build-recipes/references/audit-checklist.md`. `code-reviewer` reviews Go code against the Go rule skills, without dispatching a layer reviewer.
    - Frontend (`webapp/`): `test-auditor` audits Playwright specs and MSW handlers against `.claude/skills/frontend-build-recipes/references/audit-checklist.md`. `frontend-code-reviewer` reviews webapp code against the frontend rule skills, `frontend-composition-rules` and `webapp/docs/`, without dispatching `review-checker`.
+   - iOS (`ios/`): `test-auditor` audits the Swift tests against `.claude/skills/ios-build-recipes/references/audit-checklist.md`. `ios-code-reviewer` reviews the Swift code against the iOS rule skills. No snapshot image exists yet, so neither reports a missing baseline or a difference from a mockup.
 4. Write each finding as one line: `severity | file:line | rule | finding and fix`. The severity is `critical` or `warning`.
 5. Add the lines with one command, then sign:
 
