@@ -1073,7 +1073,8 @@ func TestTakeStalePlatformPosts(t *testing.T) {
 				seedPlatformPost(t, s, notPublishingPostID, platformPostSeed{Status: tt.status, UpdatedAt: &old})
 			}
 
-			beforeTake := time.Now().UTC()
+			// The test database clock can run behind the host clock, so allow a minute of drift.
+			beforeTake := time.Now().UTC().Add(-time.Minute)
 			first, err := s.TakeStalePlatformPosts(ctx, tt.status, cutoff, 1000)
 
 			require.NoError(t, err)

@@ -41,6 +41,42 @@ defer func() { _ = tx.Rollback() }()
 return tx.Commit()
 ```
 
+## Table owners
+
+`database/owners.yml` names the service that owns each table. Only the owner writes or locks a table, and another service can read it. The sections of the file are in [database/AGENTS.md](../../../database/AGENTS.md#ownersyml).
+
+If a migration creates a table, add its row under `tables` in the same PR, in name order.
+
+Write SQL keywords in upper case. `TestOwnerWrites` reads only texts with upper-case `INSERT INTO`, `UPDATE`, `DELETE FROM`, `TRUNCATE` or `FOR … UPDATE/SHARE`, so it does not see a lower-case statement.
+
+### Fix a TestOwners failure
+
+`TestOwners` (`internal/infra/store`) compares the file with the migrated schema:
+
+- A table has no row: add the row.
+- A row names no table: remove the row, or fix the name.
+- An owner is not in `services`: fix the owner, or add the service.
+
+### Fix a TestOwnerWrites failure
+
+`TestOwnerWrites` (`internal/infra/ownerlint`) prints one line for each bad write site, in the form `path:line table verb service (owner: <owner>)`:
+
+| The line | What to do |
+|---|---|
+| names two real services | Move the statement to a store package of the owner. |
+| has the service `none` | The directory has no `packages` row. Move the SQL into a store package, or add the row. |
+| has `(owner: none)` | The table has no `tables` row. Add the row, or fix the table name in the SQL. |
+| has the table `?` | The test cannot tell which table the lock is on. Name the table or its alias in the same SQL text. |
+| ends in `columns: …` | `column_writes` does not grant the column. Remove the column, or move the statement to the owner. |
+| ends in `dynamic write not in dynamic_writes` | Name the table in the SQL text, or add the function to `dynamic_writes`. |
+| says `stale dynamic_writes entry` | The function has no dynamic write now. Remove the key. |
+
+Go does not track `owners.yml` or the migrations as test inputs. If you change one of them and run a test by hand, add `-count=1`, or Go can print an old pass:
+
+```bash
+go test -count=1 -run TestOwnerWrites ./internal/infra/ownerlint
+```
+
 ## SQL Query Constants
 
 Define all queries as package-level constants:

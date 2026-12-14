@@ -22,7 +22,7 @@ graph TB
         CP[Checkout Page]
     end
 
-    subgraph Backend ["Backend (base-server)"]
+    subgraph Backend ["Backend (services/core)"]
         BH[Billing Handler]
         BPROC[Billing Processor]
         SS[Subscription Service]

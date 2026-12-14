@@ -11,10 +11,13 @@ services/core/
 │   │   ├── clients/       # External clients (anthropic, googleoauth, mail, s3). Kafka events go through the outbox in internal/outbox
 │   │   ├── config/        # Configuration management
 │   │   ├── email/         # Email service abstraction
+│   │   ├── ownerlint/     # Test that only the owner of a table writes it
 │   │   ├── reqctx/        # Request ID, user ID and impersonation values in the context
 │   │   ├── server/        # HTTP server setup
 │   │   ├── store/         # Database layer and models
-│   │   └── tiers/         # Subscription tier management
+│   │   ├── tiers/         # Subscription tier management
+│   │   ├── topics/        # Kafka topic names and specs
+│   │   └── txlint/        # Tests that reject old Kafka code and unsafe transaction code
 │   ├── platform/          # Social media platform integration
 │   │   ├── adapters/      # Platform adapter implementations
 │   │   ├── clients/       # Platform API HTTP clients (bluesky, facebook, instagram, linkedin, pinterest, threads, tiktok, x)

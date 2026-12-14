@@ -549,7 +549,7 @@ func TestTakeStalePendingPosts(t *testing.T) {
 		{
 			name: "first take returns only the old publishing post one time and marks it as taken",
 			run: func(t *testing.T) {
-				beforeTake := time.Now().UTC()
+				beforeTake := time.Now().UTC().Add(-time.Minute)
 				got, err := s.TakeStalePendingPosts(ctx, cutoff, 1000)
 
 				require.NoError(t, err)

@@ -14,7 +14,7 @@ All three run together with `make test`, which brings up the isolated test stack
 
 ## env.test is the source of truth
 
-`services/core/env.test` holds every knob needed to run the suite — DB creds, `JWT_SECRET`, Stripe test keys, Kafka brokers, platform tokens. Both the Makefile `test` target and the CI workflow source it with `set -a; . ./env.test; set +a` before `go test`. The integration harness also loads it at runtime via `testenv.Start`, as belt-and-suspenders for anyone running `go test` directly. Store tests read `DB_*` vars from the process env — no file loading — which is why sourcing `env.test` first is required.
+`services/core/env.test` holds every knob needed to run the suite — DB creds, `AUTH_JWT_SECRET`, Stripe test keys, Kafka brokers, platform tokens. Both the Makefile `test` target and the CI workflow source it with `set -a; . ./env.test; set +a` before `go test`. The integration harness also loads it at runtime via `testenv.Start`, as belt-and-suspenders for anyone running `go test` directly. Store tests read `DB_*` vars from the process env — no file loading — which is why sourcing `env.test` first is required.
 
 Changing a port, secret, or token is a single-file edit to `env.test`.
 
@@ -186,14 +186,14 @@ What `testenv.Start` does (see `tests/testenv/env.go`):
 5. Calls `bootstrap.Initialize()` and `server.New(...).Setup()` to build the real router.
 6. Wraps the router in `httptest.NewServer` and opens a direct `*store.Store` handle for fixture seeding and post-mutation assertions.
 
-`testenv.Start` does not start background workers, and no test calls `server.Start()`. Two packages start the consumers and the outbox publisher themselves: `tests/workers` with `testenv.StartWorkers`, and `tests/outage` with `testenv.StartOutage`, which can close the path to the broker.
+`testenv.Start` does not start background workers. Two packages start the consumers and the outbox publisher themselves: `tests/workers` with `testenv.StartWorkers`, and `tests/outage` with `testenv.StartOutage`, which can close the path to the broker. The package `tests/roles` calls `server.Run` for each role, so it opens a real port and stops the server with a signal.
 
 Rules:
 
 - Cover every status code the endpoint can return. 200/201/204 happy paths plus 400/401/403/404/409/422 sad paths as applicable.
 - Do not integration-test paths that call third-party services (Stripe, Resend, OAuth providers, social platforms) except via the mock `httptest.Server`s. Those paths stay covered by processor/handler unit tests with gomock.
 - Assert both the HTTP response and, when the endpoint mutates state, the DB row directly via the store handle.
-- `JWT_SECRET` used to mint test tokens comes from `env.test` via `config.Load()` — same value the in-process server was started with.
+- `AUTH_JWT_SECRET` used to mint test tokens comes from `env.test` via `config.Load()` — same value the in-process server was started with.
 
 ```go
 func TestPostsAPI_GetPost(t *testing.T) {

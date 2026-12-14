@@ -1,4 +1,4 @@
-# Go Base Server
+# Core (Go backend)
 
 ## Commands
 
@@ -36,6 +36,7 @@ Handler → Processor → Store (three-layer DI, all constructor-injected)
 
 - [Architecture & patterns](docs/ARCHITECTURE.md) — directory structure, naming, DI, context
 - [Error handling](docs/ERROR-HANDLING.md) — two-tier pattern, apierrors reference
-- [Store & DB patterns](docs/STORE.md) — sqlx patterns, nil-slice gotcha, migrations
+- [Store & DB patterns](docs/STORE.md) — sqlx patterns, nil-slice gotcha, table owners, migrations
+- [Kafka](docs/KAFKA.md) — topics, groups, outbox, consumer rules; [local setup](docs/KAFKA_SETUP.md)
 - [Testing (3 levels)](docs/TESTING.md) — store/unit/integration tests, running tests
 - [Config & deployment](docs/CONFIGURATION.md) — env vars, build, Docker, security

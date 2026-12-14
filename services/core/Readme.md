@@ -1,89 +1,68 @@
-# Base Server
+# Core
 
-A Go-based server application with webhook delivery, Kafka event streaming, and comprehensive API endpoints.
+Core is the Go backend of Meerkat. One image holds three commands: `api` serves HTTP, `workers` runs the background work, and `dev` runs both in one process.
 
-## Local Development
+## Local development
 
-### Prerequisites
-- Docker and Docker Compose
+You need:
+
+- Docker with Docker Compose
 - Go 1.27.3 or later. The file `go.work` in the repo root joins this module with `platform/`.
+- `hivemind` and the Stripe CLI, for `make dev-run`
 
-### Running Services Locally
+Run these commands in `services/core/`.
 
-Start all services (PostgreSQL, Kafka, Zookeeper) with migrations:
+1. Create `env.local`. `env.local.example` lists the variables, and [CONFIGURATION.md](docs/CONFIGURATION.md) says which ones are required.
+2. Start Postgres on port 5432 and Kafka on port 9092, and run the migrations:
 
-```bash
-docker-compose -f ../../docker-compose.yml up -d
-```
+   ```bash
+   make dev-up
+   ```
 
-This will start:
-- **PostgreSQL** on port 5432 (Database: `base_db`, User: `base_user`, Password: `base_password`)
-- **Kafka** on port 9092
-- **Zookeeper** on port 2181
-- **Flyway** (runs migrations and exits)
+3. Start the server and the Stripe listener:
 
-### Environment Configuration
+   ```bash
+   make dev-run
+   ```
 
-Create an `env.local` file with the following variables:
+   To start the server alone, run `go run ./cmd/dev`.
 
-```bash
-# Database
-DB_HOST=localhost
-DB_USERNAME=base_user
-DB_PASSWORD=base_password
-DB_NAME=base_db
+To stop the stack and delete the local database, run `make dev-down`.
 
-# Kafka
-KAFKA_BROKERS=localhost:9092
-KAFKA_TOPIC=webhook-events
-KAFKA_CONSUMER_GROUP=webhook-consumers
+## Production migrations
 
-# Add other required environment variables...
-```
+The workflow `meerkat-server.yml` runs the migrator before each deploy. Do this by hand only if the workflow cannot run.
 
-### Running the Application
+1. Build the migrator image:
 
-```bash
-go run ./cmd/dev
-```
+   ```bash
+   docker build -t flyway-migrate -f "$(git rev-parse --show-toplevel)/database/dbmigrator.dockerfile" "$(git rev-parse --show-toplevel)/database"
+   ```
 
-### Stopping Services
+2. Open a port-forward to the database with AWS Systems Manager:
 
-```bash
-docker-compose -f ../../docker-compose.yml down
-```
+   ```bash
+   aws ssm start-session \
+     --target <instance-id> \
+     --document-name AWS-StartPortForwardingSessionToRemoteHost \
+     --parameters "host=DB_HOST,portNumber=5432,localPortNumber=5432"
+   ```
 
-To also remove volumes (database data):
+3. Run the image:
 
-```bash
-docker-compose -f ../../docker-compose.yml down -v
-```
-
-## Production Database Migrations
-
-### Step 1: Build the docker image
-```bash
-docker build -t flyway-migrate -f "$(git rev-parse --show-toplevel)/database/dbmigrator.dockerfile" "$(git rev-parse --show-toplevel)/database"
-```
-
-### Step 2: Connect to DB using AWS SSM
-```bash
-aws ssm start-session \
-  --target <instance-id> \
-  --document-name AWS-StartPortForwardingSessionToRemoteHost \
-  --parameters "host=DB_HOST,portNumber=5432,localPortNumber=5432"
-```
-
-### Step 3: Run the docker image
-```bash
-docker run --platform linux/amd64 --rm \
-  -e DB_HOST=host.docker.internal \
-  -e DB_USERNAME=$(aws ssm get-parameter --name "/db_secrets/protoapp_db_username" --with-decryption --query "Parameter.Value" --output text) \
-  -e DB_PASSWORD=$(aws ssm get-parameter --name "/db_secrets/protoapp_db_password" --with-decryption --query "Parameter.Value" --output text) \
-  flyway-migrate
-```
+   ```bash
+   docker run --platform linux/amd64 --rm \
+     -e DB_HOST=host.docker.internal \
+     -e DB_USERNAME=$(aws ssm get-parameter --name "/db_secrets/protoapp_db_username" --with-decryption --query "Parameter.Value" --output text) \
+     -e DB_PASSWORD=$(aws ssm get-parameter --name "/db_secrets/protoapp_db_password" --with-decryption --query "Parameter.Value" --output text) \
+     flyway-migrate
+   ```
 
 ## Documentation
 
-- [Kafka Setup Guide](docs/KAFKA_SETUP.md) - Comprehensive guide for Kafka integration
-- [Developer Guidelines](CLAUDE.md) - Code conventions and architecture patterns
+- [AGENTS.md](AGENTS.md): the rules and the commands
+- [Architecture](docs/ARCHITECTURE.md): the packages and the roles
+- [Configuration and deployment](docs/CONFIGURATION.md): the variables, the image and the services
+- [Store](docs/STORE.md): queries, transactions, migrations and table owners
+- [Kafka reference](docs/KAFKA.md) and [local Kafka setup](docs/KAFKA_SETUP.md)
+- [Testing](docs/TESTING.md): the test levels and how to run them
