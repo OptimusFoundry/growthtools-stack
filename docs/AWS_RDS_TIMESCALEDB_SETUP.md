@@ -1,6 +1,8 @@
 # AWS RDS PostgreSQL - TimescaleDB Setup Guide
 
-This guide explains how to install and configure TimescaleDB on AWS RDS PostgreSQL for the base-server analytics layer.
+> **Not in use.** No migration enables TimescaleDB. Migration `V0032` dropped the table `campaign_analytics`, and the script `scripts/verify_timescaledb.sql` is not in this repo. Do not follow this guide for the current schema.
+
+This guide explains how to install and configure TimescaleDB on AWS RDS PostgreSQL for the analytics layer of core.
 
 ## Overview
 

@@ -11,7 +11,8 @@ Meerkat watches a founder's GitHub repos, records a video of each change worth a
 ```
 .
 ├── services/core/        # Go API and background workers
-├── database/             # Flyway migrations and the migrator image
+├── platform/             # Shared Go packages
+├── database/             # Flyway migrations, the migrator image and the table owners
 ├── webapp/               # Vite + React SPA
 ├── capture-worker/       # Node worker that records product videos
 ├── docs/                 # Product and engineering docs
@@ -23,7 +24,7 @@ Meerkat watches a founder's GitHub repos, records a video of each change worth a
 
 A push to `main` deploys to production. Each workflow runs only when its paths change. It reads `/meerkat/manifest` from SSM, which Terraform writes, to find the ECR repositories, the ECS cluster, the S3 bucket and the CloudFront distribution.
 
-`meerkat-server` runs the migrator as an ECS task before it deploys the API. If a migration fails, the API does not deploy.
+`meerkat-server` runs the migrator as an ECS task, and then deploys two ECS services from one image: `api_service` serves HTTP, and `meerkat-workers` runs the background work. If a migration fails, neither service deploys.
 
 ## Local development
 

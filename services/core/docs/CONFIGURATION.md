@@ -13,27 +13,36 @@ DB_PASSWORD=
 DB_NAME=
 
 # Authentication
-JWT_SECRET=
-GOOGLE_CLIENT_ID=
-GOOGLE_CLIENT_SECRET=
-GOOGLE_REDIRECT_URI=
+AUTH_JWT_SECRET=
+AUTH_GOOGLE_OAUTH_CLIENT_ID=
+AUTH_GOOGLE_OAUTH_CLIENT_SECRET=
+AUTH_GOOGLE_REDIRECT_URI=
 
 # Services
-STRIPE_SECRET_KEY=
-STRIPE_WEBHOOK_SECRET=
-RESEND_API_KEY=
-GOOGLE_AI_API_KEY=
-
-# Kafka (Event Streaming)
-KAFKA_BROKERS=                         # Comma-separated (e.g., localhost:9092)
-KAFKA_TOPIC=webhook-events             # Defaults to 'webhook-events'
-KAFKA_CONSUMER_GROUP=webhook-consumers # Defaults to 'webhook-consumers'
+PAYMENTS_STRIPE_SECRET_KEY=
+PAYMENTS_STRIPE_WEBHOOK_SECRET=
+EMAIL_RESEND_API_KEY=
+EMAIL_SENDER_ADDRESS=
 
 # Application
-WEBAPP_URI=
-SERVER_PORT=
-DEFAULT_EMAIL_SENDER_ADDRESS=
+APP_PRODUCT_NAME=
+APP_WEBAPP_URI=
+APP_SERVER_PORT=
 ```
+
+Variables that the server starts without. If a key is empty, the feature that needs it does not work:
+
+```bash
+EVENTS_BROKERS=                        # Comma-separated. Defaults to 'localhost:9092'
+AI_GEMINI_API_KEY=                     # Content generation
+ADMIN_EMAILS=                          # Comma-separated
+AUTH_GITHUB_OAUTH_CLIENT_ID=           # GitHub connection, with AUTH_GITHUB_OAUTH_CLIENT_SECRET
+SOCIAL_GITHUB_WEBHOOK_SECRET=
+STORAGE_TYPE=                          # 'local' (default) or 's3', with the STORAGE_S3_* variables
+STORAGE_PUBLIC_URL_BASE=
+```
+
+Each social platform has its own `SOCIAL_*` keys. `internal/infra/config/config.go` holds the full list. Topic and group names are constants, so they have no variable. See [KAFKA_SETUP.md](KAFKA_SETUP.md).
 
 Optional database pool variables. The handler pool serves the HTTP requests of core. The worker pool is read but not used yet:
 
@@ -56,12 +65,7 @@ OPS_GAUGE_INTERVAL=                    # Defaults to '30s'
 
 ## Environment Check
 
-```go
-if os.Getenv("GO_ENV") != "production" {
-    err := godotenv.Load("env.local")
-    // handle err
-}
-```
+`GO_ENV` selects the environment. If it is not `production` or `test`, the server loads `env.local` first, and it does not start if that file is missing.
 
 ## Build Commands
 
@@ -88,10 +92,7 @@ Terraform in the `infra` repo sets the command of each service. The workflow `me
 make dev-up
 
 # Build server image. Run it from the repo root, because the image also holds platform/.
-docker build -t base-server -f services/core/Dockerfile .
-
-# Run with compose (full stack)
-docker-compose -f docker-compose.services.yml up
+docker build -t meerkat-core -f services/core/Dockerfile .
 ```
 
 ## Database Migrations
@@ -109,10 +110,6 @@ docker run --platform linux/amd64 --rm \
 ```
 
 Docker config: multi-stage build, Alpine Linux base, health check at `/health`.
-
-## WebSocket Server
-
-Runs on `SERVER_PORT + 1`. Read/write timeouts are set to 0 (no timeout for WebSocket connections).
 
 ## Security Patterns
 
