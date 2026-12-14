@@ -43,16 +43,14 @@ type asyncEvent struct {
 // narrower mock if needed.
 type AsyncPublishStore interface {
 	GetPostByID(ctx context.Context, accountID, id uuid.UUID) (store.Post, error)
-	GetPlatformPostByID(ctx context.Context, id uuid.UUID) (store.PlatformPost, error)
 	GetPlatformPostsByPostID(ctx context.Context, postID uuid.UUID) ([]store.PlatformPost, error)
 	GetPlatformConnectionByAccountAndPlatform(ctx context.Context, accountID uuid.UUID, platform, platformUserID string) (store.PlatformConnection, error)
 	ListPlatformConnectionsByAccount(ctx context.Context, accountID uuid.UUID) ([]store.PlatformConnection, error)
 	GetMediaByIDs(ctx context.Context, ids []uuid.UUID) ([]store.Media, error)
 	UpdatePostStatus(ctx context.Context, accountID, id uuid.UUID, status string, publishedAt *time.Time) error
 	UpdatePlatformPostStatus(ctx context.Context, id uuid.UUID, status string, platformPostID *string, publishedAt any, errorMessage *string, attemptCount *int, nextRetryAt *time.Time, lastAttemptAt *time.Time) error
-	SetPlatformPostQueued(ctx context.Context, id uuid.UUID) error
-	SetPlatformPostAwaitingMedia(ctx context.Context, id uuid.UUID, handle json.RawMessage) error
-	SetPlatformPostMediaReady(ctx context.Context, id uuid.UUID, handle json.RawMessage) error
+	TransitionPlatformPost(ctx context.Context, params store.TransitionPlatformPostParams) (store.PlatformPost, bool, error)
+	FailPlatformPost(ctx context.Context, params store.FailPlatformPostParams) (bool, error)
 	ListPlatformPostsAwaitingMedia(ctx context.Context, limit int) ([]store.RetryablePlatformPost, error)
 }
 
@@ -166,6 +164,27 @@ func lookupConnection(
 		}
 	}
 	return store.PlatformConnection{}, fmt.Errorf("no connection for platform %s", platform)
+}
+
+// failPlatformPost writes failed for the async workers and reconciles the parent
+// post only when the write applied.
+func failPlatformPost(
+	ctx context.Context,
+	s AsyncPublishStore,
+	params store.FailPlatformPostParams,
+	accountID, postID uuid.UUID,
+	logger *observability.Logger,
+) {
+	applied, err := s.FailPlatformPost(ctx, params)
+	if err != nil {
+		logger.Error(ctx, "failed to mark platform post failed", err)
+		return
+	}
+	if !applied {
+		logger.Info(ctx, fmt.Sprintf("platform post %s moved on, failed write not applied", params.ID))
+		return
+	}
+	reconcileParentStatus(ctx, s, accountID, postID, logger)
 }
 
 // reconcileParentStatus re-reads the platform_posts for a parent post

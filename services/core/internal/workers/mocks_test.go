@@ -21,10 +21,21 @@ type mockPublishStore struct {
 	updatePlatformPostStatus         func(ctx context.Context, id uuid.UUID, status string, platformPostID *string, publishedAt any, errMessage *string, attemptCount *int, nextRetryAt *time.Time, lastAttemptAt *time.Time) error
 	getMediaByIDs                    func(ctx context.Context, ids []uuid.UUID) ([]store.Media, error)
 	claimPlatformPostForPublishing   func(ctx context.Context, id uuid.UUID) (bool, error)
+	failPlatformPost                 func(ctx context.Context, params store.FailPlatformPostParams) (bool, error)
 
 	// Track calls for assertions
 	updatePlatformPostStatusCalls []updatePlatformPostStatusCall
 	updatePostStatusCalls         []updatePostStatusCall
+	failPlatformPostCalls         []store.FailPlatformPostParams
+}
+
+// FailPlatformPost records the call. The default result is a write that applied.
+func (m *mockPublishStore) FailPlatformPost(ctx context.Context, params store.FailPlatformPostParams) (bool, error) {
+	m.failPlatformPostCalls = append(m.failPlatformPostCalls, params)
+	if m.failPlatformPost != nil {
+		return m.failPlatformPost(ctx, params)
+	}
+	return true, nil
 }
 
 func (m *mockPublishStore) ClaimPlatformPostForPublishing(ctx context.Context, id uuid.UUID) (bool, error) {
@@ -113,6 +124,44 @@ type mockRetryStore struct {
 	mockPublishStore
 	getRetryablePlatformPosts       func(ctx context.Context, now time.Time, limit int) ([]store.RetryablePlatformPost, error)
 	getStuckPublishingPlatformPosts func(ctx context.Context, stuckBefore time.Time, limit int) ([]store.RetryablePlatformPost, error)
+	getStuckUploadingPlatformPosts  func(ctx context.Context, stuckBefore time.Time, limit int) ([]store.RetryablePlatformPost, error)
+	claimPlatformPostForRetry       func(ctx context.Context, id uuid.UUID, now time.Time) (store.PlatformPost, bool, error)
+
+	// call tracking
+	claimPlatformPostForRetryCalls []uuid.UUID
+	stuckUploadingCutoffs          []time.Time
+}
+
+// ClaimPlatformPostForRetry records the call. The default result is a row with the ID and
+// the status publishing, and true.
+func (m *mockRetryStore) ClaimPlatformPostForRetry(ctx context.Context, id uuid.UUID, now time.Time) (store.PlatformPost, bool, error) {
+	m.claimPlatformPostForRetryCalls = append(m.claimPlatformPostForRetryCalls, id)
+	if m.claimPlatformPostForRetry != nil {
+		return m.claimPlatformPostForRetry(ctx, id, now)
+	}
+	// When the test lists rows, the default claim returns the listed row, so that the worker
+	// keeps the content and the attempt count of the row that the test set up.
+	if m.getRetryablePlatformPosts != nil {
+		listed, err := m.getRetryablePlatformPosts(ctx, now, 50)
+		if err == nil {
+			for _, row := range listed {
+				if row.ID == id {
+					claimed := row.PlatformPost
+					claimed.Status = store.PlatformPostStatusPublishing
+					return claimed, true, nil
+				}
+			}
+		}
+	}
+	return store.PlatformPost{ID: id, Status: store.PlatformPostStatusPublishing}, true, nil
+}
+
+func (m *mockRetryStore) GetStuckUploadingPlatformPosts(ctx context.Context, stuckBefore time.Time, limit int) ([]store.RetryablePlatformPost, error) {
+	m.stuckUploadingCutoffs = append(m.stuckUploadingCutoffs, stuckBefore)
+	if m.getStuckUploadingPlatformPosts != nil {
+		return m.getStuckUploadingPlatformPosts(ctx, stuckBefore, limit)
+	}
+	return nil, nil
 }
 
 func (m *mockRetryStore) GetRetryablePlatformPosts(ctx context.Context, now time.Time, limit int) ([]store.RetryablePlatformPost, error) {
@@ -171,52 +220,30 @@ func (m *mockTokenRefresher) EnsureFreshConnection(ctx context.Context, conn sto
 // ─── Async publish mocks (used by T1–T5) ────────────────────────────────────
 
 // mockAsyncStore embeds mockPublishStore and adds the extra methods needed by
-// AsyncPublishStore (SetPlatformPostQueued, SetPlatformPostAwaitingMedia,
-// SetPlatformPostMediaReady, GetPlatformPostByID, ListPlatformPostsAwaitingMedia).
+// AsyncPublishStore (TransitionPlatformPost, ListPlatformPostsAwaitingMedia).
 type mockAsyncStore struct {
 	mockPublishStore
 
-	getPlatformPostByID            func(ctx context.Context, id uuid.UUID) (store.PlatformPost, error)
-	setPlatformPostQueued          func(ctx context.Context, id uuid.UUID) error
-	setPlatformPostAwaitingMedia   func(ctx context.Context, id uuid.UUID, handle json.RawMessage) error
-	setPlatformPostMediaReady      func(ctx context.Context, id uuid.UUID, handle json.RawMessage) error
 	listPlatformPostsAwaitingMedia func(ctx context.Context, limit int) ([]store.RetryablePlatformPost, error)
+	transitionPlatformPost         func(ctx context.Context, params store.TransitionPlatformPostParams) (store.PlatformPost, bool, error)
 
 	// call tracking
-	setPlatformPostQueuedCalls        []uuid.UUID
-	setPlatformPostAwaitingMediaCalls []uuid.UUID
-	setPlatformPostMediaReadyCalls    []uuid.UUID
+	transitionCalls []store.TransitionPlatformPostParams
 }
 
-func (m *mockAsyncStore) GetPlatformPostByID(ctx context.Context, id uuid.UUID) (store.PlatformPost, error) {
-	if m.getPlatformPostByID != nil {
-		return m.getPlatformPostByID(ctx, id)
+// TransitionPlatformPost records the call. The default result is a row with the ID, the To
+// status and the handle of the call, and true.
+func (m *mockAsyncStore) TransitionPlatformPost(ctx context.Context, params store.TransitionPlatformPostParams) (store.PlatformPost, bool, error) {
+	m.transitionCalls = append(m.transitionCalls, params)
+	if m.transitionPlatformPost != nil {
+		return m.transitionPlatformPost(ctx, params)
 	}
-	return store.PlatformPost{}, nil
-}
-
-func (m *mockAsyncStore) SetPlatformPostQueued(ctx context.Context, id uuid.UUID) error {
-	m.setPlatformPostQueuedCalls = append(m.setPlatformPostQueuedCalls, id)
-	if m.setPlatformPostQueued != nil {
-		return m.setPlatformPostQueued(ctx, id)
+	row := store.PlatformPost{ID: params.ID, Status: params.To}
+	if len(params.MediaHandle) > 0 {
+		handle := params.MediaHandle
+		row.MediaHandle = &handle
 	}
-	return nil
-}
-
-func (m *mockAsyncStore) SetPlatformPostAwaitingMedia(ctx context.Context, id uuid.UUID, handle json.RawMessage) error {
-	m.setPlatformPostAwaitingMediaCalls = append(m.setPlatformPostAwaitingMediaCalls, id)
-	if m.setPlatformPostAwaitingMedia != nil {
-		return m.setPlatformPostAwaitingMedia(ctx, id, handle)
-	}
-	return nil
-}
-
-func (m *mockAsyncStore) SetPlatformPostMediaReady(ctx context.Context, id uuid.UUID, handle json.RawMessage) error {
-	m.setPlatformPostMediaReadyCalls = append(m.setPlatformPostMediaReadyCalls, id)
-	if m.setPlatformPostMediaReady != nil {
-		return m.setPlatformPostMediaReady(ctx, id, handle)
-	}
-	return nil
+	return row, true, nil
 }
 
 func (m *mockAsyncStore) ListPlatformPostsAwaitingMedia(ctx context.Context, limit int) ([]store.RetryablePlatformPost, error) {

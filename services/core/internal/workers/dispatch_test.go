@@ -24,6 +24,8 @@ func TestDispatchWorker_Handle(t *testing.T) {
 	pp1ID := uuid.New()
 	pp2ID := uuid.New()
 	pp3ID := uuid.New()
+	errPostNotFound := errors.New("not found")
+	errPlatformPostsLoad := errors.New("db error")
 
 	makeEvent := func(pID uuid.UUID) []byte {
 		b, _ := json.Marshal(PublishEvent{PostID: pID, AccountID: accountID})
@@ -58,7 +60,11 @@ func TestDispatchWorker_Handle(t *testing.T) {
 			assertFn: func(t *testing.T, s *mockAsyncStore, pub *mockEventPublisher, err error) {
 				t.Helper()
 				require.NoError(t, err)
-				assert.Len(t, s.setPlatformPostQueuedCalls, 2)
+				require.Len(t, s.transitionCalls, 2)
+				for _, call := range s.transitionCalls {
+					assert.Equal(t, store.PlatformPostStatusPending, call.From)
+					assert.Equal(t, store.PlatformPostStatusQueued, call.To)
+				}
 				assert.Len(t, pub.publishCalls, 2)
 				for _, call := range pub.publishCalls {
 					assert.Equal(t, TopicPlatformPublishRequested, call.Topic)
@@ -88,8 +94,8 @@ func TestDispatchWorker_Handle(t *testing.T) {
 				t.Helper()
 				require.NoError(t, err)
 				// Only the pending one gets queued + event
-				assert.Len(t, s.setPlatformPostQueuedCalls, 1)
-				assert.Equal(t, pp1ID, s.setPlatformPostQueuedCalls[0])
+				require.Len(t, s.transitionCalls, 1)
+				assert.Equal(t, pp1ID, s.transitionCalls[0].ID)
 				assert.Len(t, pub.publishCalls, 1)
 			},
 		},
@@ -99,7 +105,7 @@ func TestDispatchWorker_Handle(t *testing.T) {
 				s := &mockAsyncStore{
 					mockPublishStore: mockPublishStore{
 						getPostByID: func(_ context.Context, _, _ uuid.UUID) (store.Post, error) {
-							return store.Post{}, errors.New("not found")
+							return store.Post{}, errPostNotFound
 						},
 					},
 				}
@@ -107,7 +113,7 @@ func TestDispatchWorker_Handle(t *testing.T) {
 			},
 			assertFn: func(t *testing.T, s *mockAsyncStore, pub *mockEventPublisher, err error) {
 				t.Helper()
-				require.Error(t, err)
+				require.ErrorIs(t, err, errPostNotFound)
 				assert.Len(t, pub.publishCalls, 0)
 			},
 		},
@@ -120,7 +126,7 @@ func TestDispatchWorker_Handle(t *testing.T) {
 							return store.Post{ID: postID, AccountID: accountID}, nil
 						},
 						getPlatformPostsByPostID: func(_ context.Context, _ uuid.UUID) ([]store.PlatformPost, error) {
-							return nil, errors.New("db error")
+							return nil, errPlatformPostsLoad
 						},
 					},
 				}
@@ -128,14 +134,13 @@ func TestDispatchWorker_Handle(t *testing.T) {
 			},
 			assertFn: func(t *testing.T, s *mockAsyncStore, pub *mockEventPublisher, err error) {
 				t.Helper()
-				require.Error(t, err)
+				require.ErrorIs(t, err, errPlatformPostsLoad)
 				assert.Len(t, pub.publishCalls, 0)
 			},
 		},
 		{
-			name: "SetPlatformPostQueued failure logs and continues to next platform post",
+			name: "lost claim sends no event",
 			setup: func() (*mockAsyncStore, *mockEventPublisher, []byte) {
-				callCount := 0
 				s := &mockAsyncStore{
 					mockPublishStore: mockPublishStore{
 						getPostByID: func(_ context.Context, _, _ uuid.UUID) (store.Post, error) {
@@ -148,12 +153,42 @@ func TestDispatchWorker_Handle(t *testing.T) {
 							}, nil
 						},
 					},
-					setPlatformPostQueued: func(_ context.Context, id uuid.UUID) error {
-						callCount++
-						if id == pp1ID {
-							return errors.New("db write failed")
+					transitionPlatformPost: func(_ context.Context, params store.TransitionPlatformPostParams) (store.PlatformPost, bool, error) {
+						if params.ID == pp1ID {
+							return store.PlatformPost{}, false, nil
 						}
-						return nil
+						return store.PlatformPost{ID: params.ID, PostID: postID, Status: params.To}, true, nil
+					},
+				}
+				return s, &mockEventPublisher{}, makeEvent(postID)
+			},
+			assertFn: func(t *testing.T, s *mockAsyncStore, pub *mockEventPublisher, err error) {
+				t.Helper()
+				require.NoError(t, err)
+				require.Len(t, pub.publishCalls, 1)
+				assert.Equal(t, pp2ID.String(), pub.publishCalls[0].Key)
+			},
+		},
+		{
+			name: "claim error continues with the next row",
+			setup: func() (*mockAsyncStore, *mockEventPublisher, []byte) {
+				s := &mockAsyncStore{
+					mockPublishStore: mockPublishStore{
+						getPostByID: func(_ context.Context, _, _ uuid.UUID) (store.Post, error) {
+							return store.Post{ID: postID, AccountID: accountID}, nil
+						},
+						getPlatformPostsByPostID: func(_ context.Context, _ uuid.UUID) ([]store.PlatformPost, error) {
+							return []store.PlatformPost{
+								{ID: pp1ID, PostID: postID, Platform: "x", Status: store.PlatformPostStatusPending},
+								{ID: pp2ID, PostID: postID, Platform: "linkedin", Status: store.PlatformPostStatusPending},
+							}, nil
+						},
+					},
+					transitionPlatformPost: func(_ context.Context, params store.TransitionPlatformPostParams) (store.PlatformPost, bool, error) {
+						if params.ID == pp1ID {
+							return store.PlatformPost{}, false, errors.New("db write failed")
+						}
+						return store.PlatformPost{ID: params.ID, PostID: postID, Status: params.To}, true, nil
 					},
 				}
 				return s, &mockEventPublisher{}, makeEvent(postID)

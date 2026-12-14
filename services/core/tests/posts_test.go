@@ -397,6 +397,7 @@ func TestPostsAPI_GetPostDetails(t *testing.T) {
 		name       string
 		setup      func(t *testing.T) (token, postID string)
 		wantStatus int
+		assertBody func(t *testing.T, body []byte, postID string)
 	}{
 		{
 			name: "200 returns post with platform posts",
@@ -406,6 +407,40 @@ func TestPostsAPI_GetPostDetails(t *testing.T) {
 				return u.Token, p.ID.String()
 			},
 			wantStatus: http.StatusOK,
+		},
+		{
+			name: "200 shows an uploading platform post as queued",
+			setup: func(t *testing.T) (string, string) {
+				u := seedUserWithAccount(t, c.Store)
+				p := seedPost(t, c.Store, u.AccountID, seedPostOpts{})
+				_, err := c.Store.GetDB().ExecContext(context.Background(),
+					`INSERT INTO platform_posts (post_id, platform, status) VALUES ($1, $2, $3)`,
+					p.ID, "x", store.PlatformPostStatusUploading)
+				require.NoError(t, err)
+				t.Cleanup(func() {
+					_, _ = c.Store.GetDB().ExecContext(context.Background(),
+						`DELETE FROM platform_posts WHERE post_id = $1`, p.ID)
+				})
+				return u.Token, p.ID.String()
+			},
+			wantStatus: http.StatusOK,
+			assertBody: func(t *testing.T, body []byte, postID string) {
+				var got struct {
+					PlatformPosts []struct {
+						Status string `json:"status"`
+					} `json:"platform_posts"`
+				}
+				require.NoError(t, json.Unmarshal(body, &got))
+				require.Len(t, got.PlatformPosts, 1)
+				assert.Equal(t, store.PlatformPostStatusQueued, got.PlatformPosts[0].Status)
+
+				parsedPostID, err := uuid.Parse(postID)
+				require.NoError(t, err)
+				rows, err := c.Store.GetPlatformPostsByPostID(context.Background(), parsedPostID)
+				require.NoError(t, err)
+				require.Len(t, rows, 1)
+				assert.Equal(t, store.PlatformPostStatusUploading, rows[0].Status, "the database row stays uploading")
+			},
 		},
 		{
 			name: "401 when no token",
@@ -436,8 +471,11 @@ func TestPostsAPI_GetPostDetails(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			token, postID := tt.setup(t)
-			resp, _ := c.Request(t, http.MethodGet, "/api/protected/posts/"+postID+"/details", nil, token)
+			resp, body := c.Request(t, http.MethodGet, "/api/protected/posts/"+postID+"/details", nil, token)
 			assert.Equal(t, tt.wantStatus, resp.StatusCode)
+			if tt.assertBody != nil {
+				tt.assertBody(t, body, postID)
+			}
 		})
 	}
 }

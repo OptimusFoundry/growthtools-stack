@@ -274,7 +274,7 @@ func TestPostProcessor_ListPosts(t *testing.T) {
 
 		_, err := proc.ListPosts(context.Background(), store.ListPostsParams{AccountID: accountID})
 
-		require.Error(t, err)
+		require.ErrorIs(t, err, ErrFailedCreatePost)
 	})
 }
 
@@ -640,6 +640,44 @@ func TestPostProcessor_GetPostWithPlatformPosts(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, "post content", result.Post.Content)
 		assert.Len(t, result.PlatformPosts, 1)
+	})
+
+	t.Run("shows uploading as queued", func(t *testing.T) {
+		t.Parallel()
+		tests := []struct {
+			name         string
+			storeStatus  []string
+			wantStatuses []string
+		}{
+			{
+				name:         "uploading becomes queued and other statuses stay",
+				storeStatus:  []string{store.PlatformPostStatusUploading, store.PlatformPostStatusAwaitingMedia, store.PlatformPostStatusFailed},
+				wantStatuses: []string{store.PlatformPostStatusQueued, store.PlatformPostStatusAwaitingMedia, store.PlatformPostStatusFailed},
+			},
+		}
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				t.Parallel()
+				ctrl := gomock.NewController(t)
+				mockStore := NewMockPostStore(ctrl)
+				rows := make([]store.PlatformPost, 0, len(tt.storeStatus))
+				for _, status := range tt.storeStatus {
+					rows = append(rows, store.PlatformPost{ID: uuid.New(), Platform: "x", Status: status})
+				}
+				mockStore.EXPECT().GetPostByID(gomock.Any(), accountID, postID).Return(store.Post{ID: postID}, nil)
+				mockStore.EXPECT().GetPlatformPostsByPostID(gomock.Any(), postID).Return(rows, nil)
+				proc := New(mockStore, NewMockEventPublisher(ctrl), logger)
+
+				result, err := proc.GetPostWithPlatformPosts(context.Background(), accountID, postID)
+
+				require.NoError(t, err)
+				gotStatuses := make([]string, 0, len(result.PlatformPosts))
+				for _, platformPost := range result.PlatformPosts {
+					gotStatuses = append(gotStatuses, platformPost.Status)
+				}
+				assert.Equal(t, tt.wantStatuses, gotStatuses)
+			})
+		}
 	})
 
 	t.Run("returns capture media pool in capture order", func(t *testing.T) {

@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"encoding/json"
 	"testing"
 	"time"
 
@@ -481,4 +482,588 @@ func TestGetPublishedPlatformPostsForAnalytics(t *testing.T) {
 
 		assert.Equal(t, 0, len(filtered), "should be empty for account with no published posts")
 	})
+}
+
+// platformPostSeed sets the columns of a platform post row that a test needs in a given state.
+type platformPostSeed struct {
+	Status       string
+	AttemptCount int
+	MaxAttempts  int
+	ErrorMessage *string
+	NextRetryAt  *time.Time
+	MediaHandle  string
+	UpdatedAt    *time.Time
+	Platform     string
+}
+
+// seedPlatformPost creates a platform post under postID and forces it into the seeded state.
+func seedPlatformPost(t *testing.T, s *Store, postID uuid.UUID, seed platformPostSeed) PlatformPost {
+	t.Helper()
+	ctx := context.Background()
+
+	platform := seed.Platform
+	if platform == "" {
+		platform = PlatformX
+	}
+	maxAttempts := seed.MaxAttempts
+	if maxAttempts == 0 {
+		maxAttempts = 3
+	}
+	created, err := s.CreatePlatformPost(ctx, CreatePlatformPostParams{PostID: postID, Platform: platform})
+	require.NoError(t, err)
+
+	var mediaHandle any
+	if seed.MediaHandle != "" {
+		mediaHandle = seed.MediaHandle
+	}
+	_, err = s.GetDB().ExecContext(ctx, `
+UPDATE platform_posts
+SET status = $2,
+    attempt_count = $3,
+    max_attempts = $4,
+    error_message = $5,
+    next_retry_at = $6,
+    media_handle = $7,
+    updated_at = COALESCE($8, updated_at)
+WHERE id = $1`,
+		created.ID, seed.Status, seed.AttemptCount, maxAttempts, seed.ErrorMessage, seed.NextRetryAt, mediaHandle, seed.UpdatedAt)
+	require.NoError(t, err)
+
+	seeded, err := s.GetPlatformPostByID(ctx, created.ID)
+	require.NoError(t, err)
+	return seeded
+}
+
+// createExtraPost adds another parent post to an existing account.
+func createExtraPost(t *testing.T, s *Store, accountID uuid.UUID) uuid.UUID {
+	t.Helper()
+	post, err := s.CreatePost(context.Background(), CreatePostParams{
+		AccountID:   accountID,
+		Content:     "extra parent post " + uuid.New().String()[:8],
+		ContentType: ContentTypeText,
+		Status:      PostStatusDraft,
+		Source:      PostSourceManual,
+	})
+	require.NoError(t, err)
+	return post.ID
+}
+
+// runOverlappingClaims makes the first claim inside an open transaction and starts the second
+// claim on the pool. The second claim must wait for the row lock, so it must not return before
+// the commit. A method that reads the status first and writes later does not wait.
+func runOverlappingClaims(t *testing.T, s *Store, claim func(ctx context.Context) (bool, error)) (firstClaimed, secondClaimed bool) {
+	t.Helper()
+	ctx := context.Background()
+
+	txCtx, tx, err := s.BeginTx(ctx)
+	require.NoError(t, err)
+	defer func() { _ = tx.Rollback() }()
+
+	firstClaimed, err = claim(txCtx)
+	require.NoError(t, err)
+
+	type claimResult struct {
+		claimed bool
+		err     error
+	}
+	secondDone := make(chan claimResult, 1)
+	go func() {
+		claimed, claimErr := claim(ctx)
+		secondDone <- claimResult{claimed: claimed, err: claimErr}
+	}()
+
+	select {
+	case early := <-secondDone:
+		t.Fatalf("the second claim returned before the first claim committed: claimed=%v err=%v", early.claimed, early.err)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	require.NoError(t, tx.Commit())
+
+	select {
+	case second := <-secondDone:
+		require.NoError(t, second.err)
+		return firstClaimed, second.claimed
+	case <-time.After(10 * time.Second):
+		t.Fatal("the second claim did not return after the commit")
+		return false, false
+	}
+}
+
+func TestTransitionPlatformPost_ConcurrentClaims(t *testing.T) {
+	t.Parallel()
+	if testing.Short() {
+		t.Skip("skipping store test in short mode")
+	}
+
+	s := SetupTestStore(t)
+
+	tests := []struct {
+		name string
+		from string
+		to   string
+	}{
+		{name: "pending to queued", from: PlatformPostStatusPending, to: PlatformPostStatusQueued},
+		{name: "queued to uploading", from: PlatformPostStatusQueued, to: PlatformPostStatusUploading},
+		{name: "uploading to awaiting_media", from: PlatformPostStatusUploading, to: PlatformPostStatusAwaitingMedia},
+		{name: "uploading to media_ready", from: PlatformPostStatusUploading, to: PlatformPostStatusMediaReady},
+		{name: "awaiting_media to media_ready", from: PlatformPostStatusAwaitingMedia, to: PlatformPostStatusMediaReady},
+		{name: "media_ready to publishing", from: PlatformPostStatusMediaReady, to: PlatformPostStatusPublishing},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			_, postID := createTestPost(t, s)
+			row := seedPlatformPost(t, s, postID, platformPostSeed{Status: tt.from})
+
+			firstClaimed, secondClaimed := runOverlappingClaims(t, s, func(ctx context.Context) (bool, error) {
+				_, claimed, err := s.TransitionPlatformPost(ctx, TransitionPlatformPostParams{ID: row.ID, From: tt.from, To: tt.to})
+				return claimed, err
+			})
+
+			assert.True(t, firstClaimed, "the first claim wins")
+			assert.False(t, secondClaimed, "the second claim loses")
+			stored, err := s.GetPlatformPostByID(context.Background(), row.ID)
+			require.NoError(t, err)
+			assert.Equal(t, tt.to, stored.Status)
+		})
+	}
+}
+
+func TestClaimPlatformPostForRetry_ConcurrentClaims(t *testing.T) {
+	t.Parallel()
+	if testing.Short() {
+		t.Skip("skipping store test in short mode")
+	}
+
+	s := SetupTestStore(t)
+
+	tests := []struct {
+		name string
+	}{
+		{name: "one of two overlapping claims of a due failed row wins"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			_, postID := createTestPost(t, s)
+			retryAt := time.Now().Add(-time.Minute)
+			row := seedPlatformPost(t, s, postID, platformPostSeed{
+				Status: PlatformPostStatusFailed, AttemptCount: 1, MaxAttempts: 3, NextRetryAt: &retryAt,
+			})
+
+			firstClaimed, secondClaimed := runOverlappingClaims(t, s, func(ctx context.Context) (bool, error) {
+				_, claimed, err := s.ClaimPlatformPostForRetry(ctx, row.ID, time.Now())
+				return claimed, err
+			})
+
+			assert.True(t, firstClaimed, "the first claim wins")
+			assert.False(t, secondClaimed, "the second claim loses")
+			stored, err := s.GetPlatformPostByID(context.Background(), row.ID)
+			require.NoError(t, err)
+			assert.Equal(t, PlatformPostStatusPublishing, stored.Status)
+		})
+	}
+}
+
+func TestTransitionPlatformPost(t *testing.T) {
+	t.Parallel()
+	if testing.Short() {
+		t.Skip("skipping store test in short mode")
+	}
+
+	s := SetupTestStore(t)
+	const handleOld = `{"container_id":"old"}`
+	const handleNew = `{"container_id":"new"}`
+	errMsg := "earlier failure"
+	retryAt := time.Now().Add(time.Minute)
+
+	tests := []struct {
+		name         string
+		seed         platformPostSeed
+		unknownID    bool
+		from         string
+		to           string
+		handle       json.RawMessage
+		wantClaimed  bool
+		wantStatus   string
+		wantHandle   string // empty means a nil handle
+		checkCleared bool   // the returned row has no error and no retry time, attempt_count 2
+	}{
+		{
+			name:         "returns the updated row",
+			seed:         platformPostSeed{Status: PlatformPostStatusPending, AttemptCount: 2, ErrorMessage: &errMsg, NextRetryAt: &retryAt},
+			from:         PlatformPostStatusPending,
+			to:           PlatformPostStatusQueued,
+			wantClaimed:  true,
+			wantStatus:   PlatformPostStatusQueued,
+			checkCleared: true,
+		},
+		{
+			name:        "stores a new handle",
+			seed:        platformPostSeed{Status: PlatformPostStatusUploading},
+			from:        PlatformPostStatusUploading,
+			to:          PlatformPostStatusAwaitingMedia,
+			handle:      json.RawMessage(handleNew),
+			wantClaimed: true,
+			wantStatus:  PlatformPostStatusAwaitingMedia,
+			wantHandle:  handleNew,
+		},
+		{
+			name:        "empty handle keeps the stored handle",
+			seed:        platformPostSeed{Status: PlatformPostStatusAwaitingMedia, MediaHandle: handleOld},
+			from:        PlatformPostStatusAwaitingMedia,
+			to:          PlatformPostStatusMediaReady,
+			handle:      nil,
+			wantClaimed: true,
+			wantStatus:  PlatformPostStatusMediaReady,
+			wantHandle:  handleOld,
+		},
+		{
+			name:        "handle update is refused after the row moved",
+			seed:        platformPostSeed{Status: PlatformPostStatusMediaReady, MediaHandle: handleOld},
+			from:        PlatformPostStatusAwaitingMedia,
+			to:          PlatformPostStatusAwaitingMedia,
+			handle:      json.RawMessage(handleNew),
+			wantClaimed: false,
+			wantStatus:  PlatformPostStatusMediaReady,
+			wantHandle:  handleOld,
+		},
+		{
+			name:        "unknown id is not claimed",
+			unknownID:   true,
+			from:        PlatformPostStatusPending,
+			to:          PlatformPostStatusQueued,
+			wantClaimed: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := context.Background()
+			id := uuid.New()
+			if !tt.unknownID {
+				_, postID := createTestPost(t, s)
+				id = seedPlatformPost(t, s, postID, tt.seed).ID
+			}
+
+			got, claimed, err := s.TransitionPlatformPost(ctx, TransitionPlatformPostParams{ID: id, From: tt.from, To: tt.to, MediaHandle: tt.handle})
+
+			require.NoError(t, err)
+			require.Equal(t, tt.wantClaimed, claimed)
+			if !tt.wantClaimed {
+				// Control: the same transition on a row in the expected state applies.
+				_, controlPostID := createTestPost(t, s)
+				control := seedPlatformPost(t, s, controlPostID, platformPostSeed{Status: tt.from})
+				controlGot, controlClaimed, controlErr := s.TransitionPlatformPost(ctx, TransitionPlatformPostParams{ID: control.ID, From: tt.from, To: tt.to, MediaHandle: tt.handle})
+				require.NoError(t, controlErr)
+				require.True(t, controlClaimed, "a row in the expected state is claimed")
+				assert.Equal(t, tt.to, controlGot.Status)
+			}
+			if tt.unknownID {
+				assert.Equal(t, PlatformPost{}, got)
+				return
+			}
+			stored, err := s.GetPlatformPostByID(ctx, id)
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantStatus, stored.Status)
+			if tt.wantHandle == "" {
+				assert.Nil(t, stored.MediaHandle)
+			} else {
+				require.NotNil(t, stored.MediaHandle)
+				assert.JSONEq(t, tt.wantHandle, string(*stored.MediaHandle))
+			}
+			if !tt.wantClaimed {
+				assert.Equal(t, PlatformPost{}, got)
+				return
+			}
+			assert.Equal(t, id, got.ID)
+			assert.Equal(t, tt.wantStatus, got.Status)
+			if tt.wantHandle != "" {
+				require.NotNil(t, got.MediaHandle)
+				assert.JSONEq(t, tt.wantHandle, string(*got.MediaHandle))
+			}
+			if tt.checkCleared {
+				assert.Nil(t, got.ErrorMessage)
+				assert.Nil(t, got.NextRetryAt)
+				assert.Equal(t, 2, got.AttemptCount)
+			}
+		})
+	}
+}
+
+func TestClaimPlatformPostForRetry(t *testing.T) {
+	t.Parallel()
+	if testing.Short() {
+		t.Skip("skipping store test in short mode")
+	}
+
+	s := SetupTestStore(t)
+	now := time.Now().UTC()
+	past := now.Add(-time.Minute)
+	future := now.Add(time.Hour)
+	errMsg := "earlier failure"
+
+	type claimCase struct {
+		name string
+		seed platformPostSeed
+	}
+	groups := []struct {
+		name        string
+		wantClaimed bool
+		cases       []claimCase
+	}{
+		{
+			name:        "claims a due row",
+			wantClaimed: true,
+			cases: []claimCase{
+				{name: "failed row with retry time in the past", seed: platformPostSeed{Status: PlatformPostStatusFailed, AttemptCount: 1, MaxAttempts: 3, NextRetryAt: &past, ErrorMessage: &errMsg}},
+			},
+		},
+		{
+			name:        "refuses a row that is not claimable",
+			wantClaimed: false,
+			cases: []claimCase{
+				{name: "retry time in the future", seed: platformPostSeed{Status: PlatformPostStatusFailed, AttemptCount: 1, MaxAttempts: 3, NextRetryAt: &future, ErrorMessage: &errMsg}},
+				{name: "retry time is NULL", seed: platformPostSeed{Status: PlatformPostStatusFailed, AttemptCount: 1, MaxAttempts: 3, ErrorMessage: &errMsg}},
+				{name: "attempt_count equals max_attempts", seed: platformPostSeed{Status: PlatformPostStatusFailed, AttemptCount: 3, MaxAttempts: 3, NextRetryAt: &past, ErrorMessage: &errMsg}},
+				{name: "status publishing", seed: platformPostSeed{Status: PlatformPostStatusPublishing, AttemptCount: 1, MaxAttempts: 3, NextRetryAt: &past}},
+				{name: "status published", seed: platformPostSeed{Status: PlatformPostStatusPublished, AttemptCount: 1, MaxAttempts: 3, NextRetryAt: &past}},
+			},
+		},
+	}
+
+	for _, group := range groups {
+		t.Run(group.name, func(t *testing.T) {
+			t.Parallel()
+			for _, tt := range group.cases {
+				t.Run(tt.name, func(t *testing.T) {
+					t.Parallel()
+					ctx := context.Background()
+					_, postID := createTestPost(t, s)
+					before := seedPlatformPost(t, s, postID, tt.seed)
+
+					got, claimed, err := s.ClaimPlatformPostForRetry(ctx, before.ID, now)
+
+					require.NoError(t, err)
+					require.Equal(t, group.wantClaimed, claimed)
+					stored, err := s.GetPlatformPostByID(ctx, before.ID)
+					require.NoError(t, err)
+					if group.wantClaimed {
+						assert.Equal(t, before.ID, got.ID)
+						assert.Equal(t, PlatformPostStatusPublishing, got.Status)
+						assert.Equal(t, PlatformPostStatusPublishing, stored.Status)
+						assert.Equal(t, 1, stored.AttemptCount)
+						assert.Nil(t, stored.ErrorMessage)
+						assert.Nil(t, stored.NextRetryAt)
+						return
+					}
+					assert.Equal(t, PlatformPost{}, got)
+					assert.Equal(t, before, stored, "the row does not change")
+
+					// Control: a due failed row is claimed by the same call.
+					_, controlPostID := createTestPost(t, s)
+					control := seedPlatformPost(t, s, controlPostID, platformPostSeed{Status: PlatformPostStatusFailed, AttemptCount: 1, MaxAttempts: 3, NextRetryAt: &past, ErrorMessage: &errMsg})
+					controlGot, controlClaimed, controlErr := s.ClaimPlatformPostForRetry(ctx, control.ID, now)
+					require.NoError(t, controlErr)
+					require.True(t, controlClaimed, "a due row is claimed")
+					assert.Equal(t, PlatformPostStatusPublishing, controlGot.Status)
+				})
+			}
+		})
+	}
+}
+
+func TestFailPlatformPost(t *testing.T) {
+	t.Parallel()
+	if testing.Short() {
+		t.Skip("skipping store test in short mode")
+	}
+
+	s := SetupTestStore(t)
+
+	t.Run("fails the row that the caller holds", func(t *testing.T) {
+		t.Parallel()
+		ctx := context.Background()
+		_, postID := createTestPost(t, s)
+		row := seedPlatformPost(t, s, postID, platformPostSeed{Status: PlatformPostStatusPublishing, AttemptCount: 1})
+		retryAt := time.Now().Add(time.Minute).UTC()
+
+		applied, err := s.FailPlatformPost(ctx, FailPlatformPostParams{
+			ID: row.ID, From: PlatformPostStatusPublishing, AttemptCount: 1, ErrorMessage: "platform said no", NextRetryAt: &retryAt,
+		})
+
+		require.NoError(t, err)
+		require.True(t, applied)
+		stored, err := s.GetPlatformPostByID(ctx, row.ID)
+		require.NoError(t, err)
+		assert.Equal(t, PlatformPostStatusFailed, stored.Status)
+		assert.Equal(t, 2, stored.AttemptCount)
+		require.NotNil(t, stored.ErrorMessage)
+		assert.Equal(t, "platform said no", *stored.ErrorMessage)
+		require.NotNil(t, stored.NextRetryAt)
+		assert.WithinDuration(t, retryAt, *stored.NextRetryAt, time.Second)
+		assert.NotNil(t, stored.LastAttemptAt)
+	})
+
+	lateWriteTests := []struct {
+		name string
+		seed platformPostSeed
+	}{
+		{name: "row is now published", seed: platformPostSeed{Status: PlatformPostStatusPublished, AttemptCount: 1}},
+		{name: "row is now awaiting_media", seed: platformPostSeed{Status: PlatformPostStatusAwaitingMedia, AttemptCount: 1}},
+		{name: "row is in publishing again with attempt_count 2", seed: platformPostSeed{Status: PlatformPostStatusPublishing, AttemptCount: 2}},
+	}
+	t.Run("late write does not change a row that moved on", func(t *testing.T) {
+		t.Parallel()
+		for _, tt := range lateWriteTests {
+			t.Run(tt.name, func(t *testing.T) {
+				t.Parallel()
+				ctx := context.Background()
+				_, postID := createTestPost(t, s)
+				before := seedPlatformPost(t, s, postID, tt.seed)
+				retryAt := time.Now().Add(time.Minute).UTC()
+
+				applied, err := s.FailPlatformPost(ctx, FailPlatformPostParams{
+					ID: before.ID, From: PlatformPostStatusPublishing, AttemptCount: 1, ErrorMessage: "late failure", NextRetryAt: &retryAt,
+				})
+
+				require.NoError(t, err)
+				assert.False(t, applied)
+				stored, err := s.GetPlatformPostByID(ctx, before.ID)
+				require.NoError(t, err)
+				assert.Equal(t, before, stored, "the row does not change")
+
+				// Control: the same write applies to a row that the caller still holds.
+				_, controlPostID := createTestPost(t, s)
+				control := seedPlatformPost(t, s, controlPostID, platformPostSeed{Status: PlatformPostStatusPublishing, AttemptCount: 1})
+				controlApplied, controlErr := s.FailPlatformPost(ctx, FailPlatformPostParams{
+					ID: control.ID, From: PlatformPostStatusPublishing, AttemptCount: 1, ErrorMessage: "late failure", NextRetryAt: &retryAt,
+				})
+				require.NoError(t, controlErr)
+				assert.True(t, controlApplied, "the held row is failed")
+			})
+		}
+	})
+
+	t.Run("age condition", func(t *testing.T) {
+		t.Parallel()
+		ctx := context.Background()
+		_, postID := createTestPost(t, s)
+		older := time.Now().Add(-16 * time.Minute).UTC()
+		newer := time.Now().Add(-14 * time.Minute).UTC()
+		olderRow := seedPlatformPost(t, s, postID, platformPostSeed{Status: PlatformPostStatusUploading, UpdatedAt: &older, Platform: PlatformX})
+		newerRow := seedPlatformPost(t, s, postID, platformPostSeed{Status: PlatformPostStatusUploading, UpdatedAt: &newer, Platform: PlatformLinkedIn})
+		cutoff := time.Now().Add(-15 * time.Minute).UTC()
+		retryAt := time.Now().Add(time.Minute).UTC()
+
+		olderApplied, err := s.FailPlatformPost(ctx, FailPlatformPostParams{
+			ID: olderRow.ID, From: PlatformPostStatusUploading, AttemptCount: 0, ErrorMessage: "stuck", NextRetryAt: &retryAt, UpdatedBefore: &cutoff,
+		})
+		require.NoError(t, err)
+		newerApplied, err := s.FailPlatformPost(ctx, FailPlatformPostParams{
+			ID: newerRow.ID, From: PlatformPostStatusUploading, AttemptCount: 0, ErrorMessage: "stuck", NextRetryAt: &retryAt, UpdatedBefore: &cutoff,
+		})
+		require.NoError(t, err)
+
+		assert.True(t, olderApplied)
+		assert.False(t, newerApplied)
+		storedOlder, err := s.GetPlatformPostByID(ctx, olderRow.ID)
+		require.NoError(t, err)
+		assert.Equal(t, PlatformPostStatusFailed, storedOlder.Status)
+		require.NotNil(t, storedOlder.NextRetryAt)
+		storedNewer, err := s.GetPlatformPostByID(ctx, newerRow.ID)
+		require.NoError(t, err)
+		assert.Equal(t, newerRow, storedNewer, "the newer row does not change")
+	})
+}
+
+func TestUpdatePlatformPostStatus_PublishedAlwaysApplies(t *testing.T) {
+	t.Parallel()
+	if testing.Short() {
+		t.Skip("skipping store test in short mode")
+	}
+
+	s := SetupTestStore(t)
+
+	tests := []struct {
+		name string
+		from string
+	}{
+		{name: "from uploading", from: PlatformPostStatusUploading},
+		{name: "from publishing", from: PlatformPostStatusPublishing},
+		{name: "from failed", from: PlatformPostStatusFailed},
+		{name: "from published", from: PlatformPostStatusPublished},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := context.Background()
+			_, postID := createTestPost(t, s)
+			row := seedPlatformPost(t, s, postID, platformPostSeed{Status: tt.from, AttemptCount: 1})
+			platformPostID := "x-" + uuid.New().String()[:8]
+			now := time.Now().UTC()
+			attempt := 2
+
+			err := s.UpdatePlatformPostStatus(ctx, row.ID, PlatformPostStatusPublished, &platformPostID, &now, nil, &attempt, nil, &now)
+
+			require.NoError(t, err)
+			stored, err := s.GetPlatformPostByID(ctx, row.ID)
+			require.NoError(t, err)
+			assert.Equal(t, PlatformPostStatusPublished, stored.Status)
+			require.NotNil(t, stored.PlatformPostID)
+			assert.Equal(t, platformPostID, *stored.PlatformPostID)
+			assert.Equal(t, 2, stored.AttemptCount)
+		})
+	}
+}
+
+func TestGetStuckUploadingPlatformPosts(t *testing.T) {
+	t.Parallel()
+	if testing.Short() {
+		t.Skip("skipping store test in short mode")
+	}
+
+	s := SetupTestStore(t)
+
+	tests := []struct {
+		name string
+	}{
+		{name: "returns only old uploading rows with a live parent"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := context.Background()
+			accountID, postID := createTestPost(t, s)
+			older := time.Now().Add(-16 * time.Minute).UTC()
+			newer := time.Now().Add(-14 * time.Minute).UTC()
+			stuckRow := seedPlatformPost(t, s, postID, platformPostSeed{Status: PlatformPostStatusUploading, UpdatedAt: &older, Platform: PlatformX})
+			seedPlatformPost(t, s, postID, platformPostSeed{Status: PlatformPostStatusUploading, UpdatedAt: &newer, Platform: PlatformLinkedIn})
+			seedPlatformPost(t, s, postID, platformPostSeed{Status: PlatformPostStatusPublishing, UpdatedAt: &older, Platform: PlatformThreads})
+			deletedPostID := createExtraPost(t, s, accountID)
+			seedPlatformPost(t, s, deletedPostID, platformPostSeed{Status: PlatformPostStatusUploading, UpdatedAt: &older, Platform: PlatformX})
+			_, err := s.GetDB().ExecContext(ctx, `UPDATE posts SET deleted_at = NOW() WHERE id = $1`, deletedPostID)
+			require.NoError(t, err)
+
+			got, err := s.GetStuckUploadingPlatformPosts(ctx, time.Now().Add(-15*time.Minute), 1000)
+
+			require.NoError(t, err)
+			require.NotNil(t, got)
+			ownRows := make([]RetryablePlatformPost, 0)
+			for _, row := range got {
+				if row.AccountID == accountID {
+					ownRows = append(ownRows, row)
+				}
+			}
+			require.Len(t, ownRows, 1)
+			assert.Equal(t, stuckRow.ID, ownRows[0].ID)
+			assert.Equal(t, PlatformPostStatusUploading, ownRows[0].Status)
+		})
+	}
 }

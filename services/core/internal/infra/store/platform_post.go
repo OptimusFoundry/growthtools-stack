@@ -241,89 +241,136 @@ func (s *Store) GetStuckPublishingPlatformPosts(ctx context.Context, stuckBefore
 	return posts, nil
 }
 
+// TransitionPlatformPostParams describes one conditional status move.
+type TransitionPlatformPostParams struct {
+	ID          uuid.UUID
+	From        string
+	To          string
+	MediaHandle json.RawMessage // empty keeps the stored handle
+}
+
+const sqlTransitionPlatformPost = `
+UPDATE platform_posts
+SET status = $3::platform_post_status,
+    media_handle = COALESCE($4::jsonb, media_handle),
+    error_message = NULL,
+    next_retry_at = NULL,
+    updated_at = CURRENT_TIMESTAMP
+WHERE id = $1
+  AND status = $2::platform_post_status
+RETURNING ` + platformPostColumns
+
+// TransitionPlatformPost moves a row from From to To only if the row is in From.
+// One conditional UPDATE decides the winner, so concurrent callers cannot both claim.
+func (s *Store) TransitionPlatformPost(ctx context.Context, params TransitionPlatformPostParams) (PlatformPost, bool, error) {
+	var handle any
+	if len(params.MediaHandle) > 0 {
+		handle = []byte(params.MediaHandle)
+	}
+	var pp PlatformPost
+	err := s.q(ctx).GetContext(ctx, &pp, sqlTransitionPlatformPost, params.ID, params.From, params.To, handle)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return PlatformPost{}, false, nil
+		}
+		return PlatformPost{}, false, fmt.Errorf("failed to transition platform post: %w", err)
+	}
+	return pp, true, nil
+}
+
+const sqlClaimPlatformPostForRetry = `
+UPDATE platform_posts
+SET status = 'publishing',
+    error_message = NULL,
+    next_retry_at = NULL,
+    updated_at = CURRENT_TIMESTAMP
+WHERE id = $1
+  AND status = 'failed'
+  AND attempt_count < max_attempts
+  AND next_retry_at IS NOT NULL
+  AND next_retry_at <= $2
+RETURNING ` + platformPostColumns
+
+// ClaimPlatformPostForRetry moves a due failed row into publishing.
+func (s *Store) ClaimPlatformPostForRetry(ctx context.Context, id uuid.UUID, now time.Time) (PlatformPost, bool, error) {
+	var pp PlatformPost
+	err := s.q(ctx).GetContext(ctx, &pp, sqlClaimPlatformPostForRetry, id, now)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return PlatformPost{}, false, nil
+		}
+		return PlatformPost{}, false, fmt.Errorf("failed to claim platform post for retry: %w", err)
+	}
+	return pp, true, nil
+}
+
+// FailPlatformPostParams describes one conditional write of failed.
+type FailPlatformPostParams struct {
+	ID            uuid.UUID
+	From          string // the working state that the caller holds
+	AttemptCount  int    // attempt_count of the row that the caller holds
+	ErrorMessage  string
+	NextRetryAt   *time.Time // nil means no automatic retry
+	UpdatedBefore *time.Time // only the stuck rules set it
+}
+
+const sqlFailPlatformPost = `
+UPDATE platform_posts
+SET status = 'failed',
+    error_message = $4,
+    attempt_count = attempt_count + 1,
+    next_retry_at = $5,
+    last_attempt_at = CURRENT_TIMESTAMP,
+    updated_at = CURRENT_TIMESTAMP
+WHERE id = $1
+  AND status = $2::platform_post_status
+  AND attempt_count = $3
+  AND ($6::timestamptz IS NULL OR updated_at < $6::timestamptz)
+`
+
+// FailPlatformPost writes failed only if the row still matches From and AttemptCount.
+// A row that moved on is not an error: the result is false.
+func (s *Store) FailPlatformPost(ctx context.Context, params FailPlatformPostParams) (bool, error) {
+	res, err := s.q(ctx).ExecContext(ctx, sqlFailPlatformPost, params.ID, params.From, params.AttemptCount, params.ErrorMessage, params.NextRetryAt, params.UpdatedBefore)
+	if err != nil {
+		return false, fmt.Errorf("failed to mark platform post failed: %w", err)
+	}
+	rows, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("failed to get rows affected: %w", err)
+	}
+	return rows == 1, nil
+}
+
+const sqlGetStuckUploadingPlatformPosts = `
+SELECT pp.id, pp.post_id, pp.platform, pp.platform_post_id, pp.status, pp.content, pp.thread_segments, pp.media_handle,
+       pp.published_at, pp.error_message, pp.engagement, pp.attempt_count, pp.max_attempts,
+       pp.next_retry_at, pp.last_attempt_at, pp.created_at, pp.updated_at,
+       p.account_id
+FROM platform_posts pp
+JOIN posts p ON p.id = pp.post_id
+WHERE pp.status = 'uploading'
+  AND pp.updated_at < $1
+  AND p.deleted_at IS NULL
+ORDER BY pp.updated_at ASC
+LIMIT $2
+`
+
+// GetStuckUploadingPlatformPosts finds platform posts stuck in uploading state.
+func (s *Store) GetStuckUploadingPlatformPosts(ctx context.Context, stuckBefore time.Time, limit int) ([]RetryablePlatformPost, error) {
+	posts := make([]RetryablePlatformPost, 0)
+	err := s.q(ctx).SelectContext(ctx, &posts, sqlGetStuckUploadingPlatformPosts, stuckBefore, limit)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get stuck uploading platform posts: %w", err)
+	}
+	return posts, nil
+}
+
 // -----------------------------------------------------------------------------
 // Async publish pipeline — state transitions owned by the new workers
 // (dispatcher, uploader, reconciler, finalizer). These share a few
 // primitives that the old blocking PublishWorker didn't need.
 // -----------------------------------------------------------------------------
-
-const sqlSetPlatformPostQueued = `
-UPDATE platform_posts
-SET status = 'queued',
-    error_message = NULL,
-    updated_at = CURRENT_TIMESTAMP
-WHERE id = $1
-`
-
-// SetPlatformPostQueued moves a row into the async pipeline. Called by
-// the dispatcher right after writing platform.publish.requested.
-func (s *Store) SetPlatformPostQueued(ctx context.Context, id uuid.UUID) error {
-	res, err := s.q(ctx).ExecContext(ctx, sqlSetPlatformPostQueued, id)
-	if err != nil {
-		return fmt.Errorf("failed to mark platform post queued: %w", err)
-	}
-	rows, err := res.RowsAffected()
-	if err != nil {
-		return fmt.Errorf("failed to get rows affected: %w", err)
-	}
-	if rows == 0 {
-		return ErrNotFound
-	}
-	return nil
-}
-
-const sqlSetPlatformPostAwaitingMedia = `
-UPDATE platform_posts
-SET status = 'awaiting_media',
-    media_handle = $2,
-    updated_at = CURRENT_TIMESTAMP
-WHERE id = $1
-`
-
-// SetPlatformPostAwaitingMedia stores the platform-returned handle and
-// flips status into the reconciler-owned state. handle is an opaque
-// JSON blob — the uploader adapter decides the shape.
-func (s *Store) SetPlatformPostAwaitingMedia(ctx context.Context, id uuid.UUID, handle json.RawMessage) error {
-	res, err := s.q(ctx).ExecContext(ctx, sqlSetPlatformPostAwaitingMedia, id, handle)
-	if err != nil {
-		return fmt.Errorf("failed to mark platform post awaiting_media: %w", err)
-	}
-	rows, err := res.RowsAffected()
-	if err != nil {
-		return fmt.Errorf("failed to get rows affected: %w", err)
-	}
-	if rows == 0 {
-		return ErrNotFound
-	}
-	return nil
-}
-
-const sqlSetPlatformPostMediaReady = `
-UPDATE platform_posts
-SET status = 'media_ready',
-    media_handle = COALESCE($2, media_handle),
-    updated_at = CURRENT_TIMESTAMP
-WHERE id = $1
-`
-
-// SetPlatformPostMediaReady signals the finalizer that media is ready
-// to attach. handle may be nil (e.g. Bluesky images that were never in
-// awaiting_media) or updated (X returns a refreshed processing_info
-// block on STATUS calls — keeping it for debugability).
-func (s *Store) SetPlatformPostMediaReady(ctx context.Context, id uuid.UUID, handle json.RawMessage) error {
-	res, err := s.q(ctx).ExecContext(ctx, sqlSetPlatformPostMediaReady, id, handle)
-	if err != nil {
-		return fmt.Errorf("failed to mark platform post media_ready: %w", err)
-	}
-	rows, err := res.RowsAffected()
-	if err != nil {
-		return fmt.Errorf("failed to get rows affected: %w", err)
-	}
-	if rows == 0 {
-		return ErrNotFound
-	}
-	return nil
-}
 
 const sqlListPlatformPostsAwaitingMedia = `
 SELECT pp.id, pp.post_id, pp.platform, pp.platform_post_id, pp.status, pp.content, pp.thread_segments, pp.media_handle,

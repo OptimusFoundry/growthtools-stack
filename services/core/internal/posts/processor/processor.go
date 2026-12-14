@@ -384,6 +384,14 @@ func (p *PostProcessor) SchedulePost(ctx context.Context, accountID, postID uuid
 	return updated, nil
 }
 
+// publicPlatformPostStatus hides the internal uploading state, so the API contract stays the same.
+func publicPlatformPostStatus(status string) string {
+	if status == store.PlatformPostStatusUploading {
+		return store.PlatformPostStatusQueued
+	}
+	return status
+}
+
 // GetPostWithPlatformPosts retrieves a post along with all of its platform posts
 func (p *PostProcessor) GetPostWithPlatformPosts(ctx context.Context, accountID, postID uuid.UUID) (PostWithPlatformPosts, error) {
 	ctx = observability.WithFields(ctx,
@@ -405,6 +413,9 @@ func (p *PostProcessor) GetPostWithPlatformPosts(ctx context.Context, accountID,
 	if err != nil {
 		p.logger.Error(ctx, "failed to get platform posts", err)
 		return PostWithPlatformPosts{}, ErrFailedCreatePost
+	}
+	for i := range platformPosts {
+		platformPosts[i].Status = publicPlatformPostStatus(platformPosts[i].Status)
 	}
 
 	media := make([]store.Media, 0)
@@ -911,7 +922,7 @@ func (p *PostProcessor) GetPostAnalytics(ctx context.Context, accountID, postID 
 		platformPosts = append(platformPosts, PlatformPostAnalytics{
 			PlatformPostID:         row.PlatformPostID.String(),
 			Platform:               row.Platform,
-			Status:                 row.Status,
+			Status:                 publicPlatformPostStatus(row.Status),
 			PublishedAt:            row.PublishedAt,
 			PostURL:                buildPostURL(row.Platform, row.PlatformPostIDStr),
 			AnalyticsUnavailableAt: row.AnalyticsUnavailableAt,

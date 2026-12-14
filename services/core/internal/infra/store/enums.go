@@ -75,8 +75,8 @@ const (
 //
 // Lifecycle:
 //
-//	pending → queued → awaiting_media → media_ready → publishing → published
-//	                                                           ↘ failed
+//	pending → queued → uploading → awaiting_media → media_ready → publishing → published
+//	                                                                     ↘ failed
 //
 // Text-only posts and images on platforms with no async processing
 // (Bluesky images) skip straight from queued to media_ready on upload.
@@ -85,6 +85,7 @@ const (
 const (
 	PlatformPostStatusPending       = "pending"
 	PlatformPostStatusQueued        = "queued"
+	PlatformPostStatusUploading     = "uploading"
 	PlatformPostStatusAwaitingMedia = "awaiting_media"
 	PlatformPostStatusMediaReady    = "media_ready"
 	PlatformPostStatusPublishing    = "publishing"

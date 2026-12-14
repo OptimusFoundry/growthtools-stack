@@ -16,6 +16,20 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// finalizeRun holds one FinalizerWorker with the doubles that a case can change before it runs.
+type finalizeRun struct {
+	store          *mockAsyncStore
+	adapter        *mockAsyncAdapter
+	useSyncAdapter bool
+	tokenRefreshes int
+	callLog        []string
+	finalizeHandle json.RawMessage
+	payload        []byte
+
+	// claimResult is the result of the media_ready to publishing claim.
+	claimResult func() (store.PlatformPost, bool, error)
+}
+
 func TestFinalizerWorker_Handle(t *testing.T) {
 	t.Parallel()
 
@@ -25,16 +39,17 @@ func TestFinalizerWorker_Handle(t *testing.T) {
 	postID := uuid.New()
 	ppID := uuid.New()
 
-	defaultHandle := json.RawMessage(`{"items":[]}`)
+	claimedHandle := json.RawMessage(`{"items":[]}`)
 
-	defaultPP := store.PlatformPost{
+	// claimedPP is the row that the media_ready to publishing claim returns by default.
+	claimedPP := store.PlatformPost{
 		ID:           ppID,
 		PostID:       postID,
 		Platform:     "x",
-		Status:       store.PlatformPostStatusMediaReady,
+		Status:       store.PlatformPostStatusPublishing,
 		MaxAttempts:  3,
 		AttemptCount: 0,
-		MediaHandle:  &defaultHandle,
+		MediaHandle:  &claimedHandle,
 	}
 
 	defaultConn := store.PlatformConnection{
@@ -43,315 +58,253 @@ func TestFinalizerWorker_Handle(t *testing.T) {
 		AccountID:   accountID,
 	}
 
-	makeEvent := func() []byte {
-		b, _ := json.Marshal(asyncEvent{
-			PlatformPostID: ppID,
-			PostID:         postID,
-			AccountID:      accountID,
-		})
-		return b
+	withAttempt := func(attempt int) func() (store.PlatformPost, bool, error) {
+		return func() (store.PlatformPost, bool, error) {
+			row := claimedPP
+			row.AttemptCount = attempt
+			return row, true, nil
+		}
+	}
+
+	newFinalizeRun := func() *finalizeRun {
+		run := &finalizeRun{store: &mockAsyncStore{}, adapter: &mockAsyncAdapter{}}
+		run.claimResult = func() (store.PlatformPost, bool, error) { return claimedPP, true, nil }
+		run.store.getPostByID = func(_ context.Context, _, _ uuid.UUID) (store.Post, error) {
+			return store.Post{ID: postID, AccountID: accountID}, nil
+		}
+		run.store.listPlatformConnectionsByAccount = func(_ context.Context, _ uuid.UUID) ([]store.PlatformConnection, error) {
+			return []store.PlatformConnection{defaultConn}, nil
+		}
+		run.store.getPlatformPostsByPostID = func(_ context.Context, _ uuid.UUID) ([]store.PlatformPost, error) {
+			return []store.PlatformPost{claimedPP}, nil
+		}
+		run.store.transitionPlatformPost = func(_ context.Context, params store.TransitionPlatformPostParams) (store.PlatformPost, bool, error) {
+			run.callLog = append(run.callLog, "claim")
+			return run.claimResult()
+		}
+		run.adapter.finalizeFn = func(_ context.Context, _ adapters.PostSpec, handle json.RawMessage, _ store.PlatformConnection) (adapters.PlatformPostResult, error) {
+			run.callLog = append(run.callLog, "finalize")
+			run.finalizeHandle = handle
+			return adapters.PlatformPostResult{PlatformPostID: "tweet-123", URL: "https://x.com/status/123"}, nil
+		}
+		b, _ := json.Marshal(asyncEvent{PlatformPostID: ppID, PostID: postID, AccountID: accountID})
+		run.payload = b
+		return run
 	}
 
 	tests := []struct {
-		name      string
-		pp        store.PlatformPost
-		adapter   adapters.PlatformAdapter
-		refresher TokenRefresher
-		storeFn   func() *mockAsyncStore
-		assertFn  func(t *testing.T, s *mockAsyncStore, err error)
-		payload   []byte
+		name     string
+		setup    func(run *finalizeRun)
+		wantErr  error
+		errText  string
+		assertFn func(t *testing.T, run *finalizeRun)
 	}{
 		{
-			name: "happy path: Finalize succeeds, platform post marked published",
-			pp:   defaultPP,
-			adapter: &mockAsyncAdapter{
-				finalizeFn: func(_ context.Context, _ adapters.PostSpec, _ json.RawMessage, _ store.PlatformConnection) (adapters.PlatformPostResult, error) {
-					return adapters.PlatformPostResult{PlatformPostID: "tweet-123", URL: "https://x.com/status/123"}, nil
-				},
-			},
-			storeFn: func() *mockAsyncStore {
-				return &mockAsyncStore{
-					mockPublishStore: mockPublishStore{
-						getPostByID: func(_ context.Context, _, _ uuid.UUID) (store.Post, error) {
-							return store.Post{ID: postID, AccountID: accountID}, nil
-						},
-						listPlatformConnectionsByAccount: func(_ context.Context, _ uuid.UUID) ([]store.PlatformConnection, error) {
-							return []store.PlatformConnection{defaultConn}, nil
-						},
-						getPlatformPostsByPostID: func(_ context.Context, _ uuid.UUID) ([]store.PlatformPost, error) {
-							return []store.PlatformPost{defaultPP}, nil
-						},
-					},
-					getPlatformPostByID: func(_ context.Context, _ uuid.UUID) (store.PlatformPost, error) {
-						return defaultPP, nil
-					},
-				}
-			},
-			assertFn: func(t *testing.T, s *mockAsyncStore, err error) {
-				t.Helper()
-				require.NoError(t, err)
-				// First call is publishing flip, second is published
-				published := false
-				for _, c := range s.updatePlatformPostStatusCalls {
-					if c.Status == store.PlatformPostStatusPublished {
-						published = true
-						pidStr := "tweet-123"
-						assert.Equal(t, &pidStr, c.PlatformID)
-						assert.NotNil(t, c.PublishedAt)
-					}
-				}
-				assert.True(t, published, "expected at least one call with published status")
+			name:  "happy path: Finalize succeeds, platform post marked published",
+			setup: func(run *finalizeRun) {},
+			assertFn: func(t *testing.T, run *finalizeRun) {
+				require.Len(t, run.store.transitionCalls, 1)
+				claim := run.store.transitionCalls[0]
+				assert.Equal(t, ppID, claim.ID)
+				assert.Equal(t, store.PlatformPostStatusMediaReady, claim.From)
+				assert.Equal(t, store.PlatformPostStatusPublishing, claim.To)
+				assert.JSONEq(t, string(claimedHandle), string(run.finalizeHandle), "Finalize gets the handle of the claimed row")
+				require.Len(t, run.store.updatePlatformPostStatusCalls, 1, "no separate write of publishing")
+				call := run.store.updatePlatformPostStatusCalls[0]
+				assert.Equal(t, store.PlatformPostStatusPublished, call.Status)
+				pidStr := "tweet-123"
+				assert.Equal(t, &pidStr, call.PlatformID)
+				assert.NotNil(t, call.PublishedAt)
 			},
 		},
 		{
-			name: "platform post not in media_ready state is skipped",
-			pp: store.PlatformPost{
-				ID:       ppID,
-				PostID:   postID,
-				Status:   store.PlatformPostStatusPublished,
-				Platform: "x",
+			name: "lost claim makes no platform call",
+			setup: func(run *finalizeRun) {
+				run.claimResult = func() (store.PlatformPost, bool, error) { return store.PlatformPost{}, false, nil }
 			},
-			adapter: &mockAsyncAdapter{},
-			storeFn: func() *mockAsyncStore {
-				pp := defaultPP
-				pp.Status = store.PlatformPostStatusPublished
-				return &mockAsyncStore{
-					getPlatformPostByID: func(_ context.Context, _ uuid.UUID) (store.PlatformPost, error) {
-						return pp, nil
-					},
-				}
-			},
-			assertFn: func(t *testing.T, s *mockAsyncStore, err error) {
-				t.Helper()
-				require.NoError(t, err)
-				assert.Len(t, s.updatePlatformPostStatusCalls, 0)
+			assertFn: func(t *testing.T, run *finalizeRun) {
+				require.Len(t, run.store.transitionCalls, 1, "the worker tried to claim the row")
+				assert.Equal(t, store.PlatformPostStatusMediaReady, run.store.transitionCalls[0].From)
+				assert.Equal(t, store.PlatformPostStatusPublishing, run.store.transitionCalls[0].To)
+				assert.Equal(t, 0, run.tokenRefreshes, "no token refresh")
+				assert.Equal(t, 0, run.adapter.finalizeCalls, "no Finalize call")
+				assert.Empty(t, run.store.updatePlatformPostStatusCalls, "no status write")
+				assert.Empty(t, run.store.failPlatformPostCalls, "no failed write")
+				assert.Empty(t, run.store.updatePostStatusCalls, "no parent update")
 			},
 		},
 		{
-			name: "Finalize failure marks platform post failed with exponential backoff",
-			pp: store.PlatformPost{
-				ID:           ppID,
-				PostID:       postID,
-				Platform:     "x",
-				Status:       store.PlatformPostStatusMediaReady,
-				MaxAttempts:  3,
-				AttemptCount: 1, // attempt 2 out of 3
-				MediaHandle:  &defaultHandle,
+			name: "claim error makes no platform call",
+			setup: func(run *finalizeRun) {
+				run.claimResult = func() (store.PlatformPost, bool, error) {
+					return store.PlatformPost{}, false, errFinalizeClaimQuery
+				}
 			},
-			adapter: &mockAsyncAdapter{
-				finalizeFn: func(_ context.Context, _ adapters.PostSpec, _ json.RawMessage, _ store.PlatformConnection) (adapters.PlatformPostResult, error) {
+			wantErr: errFinalizeClaimQuery,
+			errText: "claim platform post",
+			assertFn: func(t *testing.T, run *finalizeRun) {
+				assert.Equal(t, 0, run.tokenRefreshes)
+				assert.Equal(t, 0, run.adapter.finalizeCalls)
+				assert.Empty(t, run.store.updatePlatformPostStatusCalls)
+				assert.Empty(t, run.store.failPlatformPostCalls)
+			},
+		},
+		{
+			name: "claims before finalize and counts one attempt",
+			setup: func(run *finalizeRun) {
+				run.claimResult = withAttempt(1)
+			},
+			assertFn: func(t *testing.T, run *finalizeRun) {
+				assert.Equal(t, []string{"claim", "finalize"}, run.callLog)
+				require.Len(t, run.store.updatePlatformPostStatusCalls, 1)
+				call := run.store.updatePlatformPostStatusCalls[0]
+				assert.Equal(t, store.PlatformPostStatusPublished, call.Status)
+				require.NotNil(t, call.AttemptCount)
+				assert.Equal(t, 2, *call.AttemptCount)
+			},
+		},
+		{
+			name: "parent post load error fails the claimed row",
+			setup: func(run *finalizeRun) {
+				run.claimResult = withAttempt(1)
+				run.store.getPostByID = func(_ context.Context, _, _ uuid.UUID) (store.Post, error) {
+					return store.Post{}, errors.New("post load failed")
+				}
+			},
+			assertFn: func(t *testing.T, run *finalizeRun) {
+				require.Len(t, run.store.failPlatformPostCalls, 1)
+				call := run.store.failPlatformPostCalls[0]
+				assert.Equal(t, store.PlatformPostStatusPublishing, call.From)
+				assert.Equal(t, 1, call.AttemptCount)
+				assert.Contains(t, call.ErrorMessage, "load parent post")
+				assert.Equal(t, 0, run.adapter.finalizeCalls)
+			},
+		},
+		{
+			name: "failed write names the held attempt",
+			setup: func(run *finalizeRun) {
+				run.claimResult = withAttempt(1)
+				run.adapter.finalizeFn = func(context.Context, adapters.PostSpec, json.RawMessage, store.PlatformConnection) (adapters.PlatformPostResult, error) {
 					return adapters.PlatformPostResult{}, errors.New("api error")
-				},
-			},
-			storeFn: func() *mockAsyncStore {
-				pp := defaultPP
-				pp.AttemptCount = 1
-				return &mockAsyncStore{
-					mockPublishStore: mockPublishStore{
-						getPostByID: func(_ context.Context, _, _ uuid.UUID) (store.Post, error) {
-							return store.Post{ID: postID, AccountID: accountID}, nil
-						},
-						listPlatformConnectionsByAccount: func(_ context.Context, _ uuid.UUID) ([]store.PlatformConnection, error) {
-							return []store.PlatformConnection{defaultConn}, nil
-						},
-						getPlatformPostsByPostID: func(_ context.Context, _ uuid.UUID) ([]store.PlatformPost, error) {
-							return []store.PlatformPost{pp}, nil
-						},
-					},
-					getPlatformPostByID: func(_ context.Context, _ uuid.UUID) (store.PlatformPost, error) {
-						return pp, nil
-					},
 				}
 			},
-			assertFn: func(t *testing.T, s *mockAsyncStore, err error) {
-				t.Helper()
-				require.NoError(t, err)
-				// Find the failed status call
-				var failCall *updatePlatformPostStatusCall
-				for i := range s.updatePlatformPostStatusCalls {
-					if s.updatePlatformPostStatusCalls[i].Status == store.PlatformPostStatusFailed {
-						failCall = &s.updatePlatformPostStatusCalls[i]
-						break
-					}
-				}
-				require.NotNil(t, failCall, "expected failed status update")
-				require.NotNil(t, failCall.NextRetryAt, "attempt 2 < maxAttempts 3 should schedule retry")
-				// Exponential backoff: attempt 2 -> ~5 minutes
-				expectedRetry := time.Now().Add(5 * time.Minute)
-				assert.WithinDuration(t, expectedRetry, *failCall.NextRetryAt, 10*time.Second)
+			assertFn: func(t *testing.T, run *finalizeRun) {
+				require.Len(t, run.store.failPlatformPostCalls, 1)
+				call := run.store.failPlatformPostCalls[0]
+				assert.Equal(t, ppID, call.ID)
+				assert.Equal(t, store.PlatformPostStatusPublishing, call.From)
+				assert.Equal(t, 1, call.AttemptCount)
+				assert.Contains(t, call.ErrorMessage, "Finalize")
+				require.NotNil(t, call.NextRetryAt, "attempt 2 < maxAttempts 3 should schedule retry")
+				assert.WithinDuration(t, computeNextRetryAt(2), *call.NextRetryAt, 10*time.Second)
+				assert.Empty(t, run.store.updatePlatformPostStatusCalls)
 			},
 		},
 		{
 			name: "Finalize failure at max attempts does NOT schedule next retry",
-			pp: store.PlatformPost{
-				ID:           ppID,
-				PostID:       postID,
-				Platform:     "x",
-				Status:       store.PlatformPostStatusMediaReady,
-				MaxAttempts:  3,
-				AttemptCount: 2, // this is the last attempt
-				MediaHandle:  &defaultHandle,
-			},
-			adapter: &mockAsyncAdapter{
-				finalizeFn: func(_ context.Context, _ adapters.PostSpec, _ json.RawMessage, _ store.PlatformConnection) (adapters.PlatformPostResult, error) {
+			setup: func(run *finalizeRun) {
+				run.claimResult = withAttempt(2)
+				run.adapter.finalizeFn = func(context.Context, adapters.PostSpec, json.RawMessage, store.PlatformConnection) (adapters.PlatformPostResult, error) {
 					return adapters.PlatformPostResult{}, errors.New("still broken")
-				},
-			},
-			storeFn: func() *mockAsyncStore {
-				pp := defaultPP
-				pp.AttemptCount = 2
-				return &mockAsyncStore{
-					mockPublishStore: mockPublishStore{
-						getPostByID: func(_ context.Context, _, _ uuid.UUID) (store.Post, error) {
-							return store.Post{ID: postID, AccountID: accountID}, nil
-						},
-						listPlatformConnectionsByAccount: func(_ context.Context, _ uuid.UUID) ([]store.PlatformConnection, error) {
-							return []store.PlatformConnection{defaultConn}, nil
-						},
-						getPlatformPostsByPostID: func(_ context.Context, _ uuid.UUID) ([]store.PlatformPost, error) {
-							return []store.PlatformPost{pp}, nil
-						},
-					},
-					getPlatformPostByID: func(_ context.Context, _ uuid.UUID) (store.PlatformPost, error) {
-						return pp, nil
-					},
 				}
 			},
-			assertFn: func(t *testing.T, s *mockAsyncStore, err error) {
-				t.Helper()
-				require.NoError(t, err)
-				var failCall *updatePlatformPostStatusCall
-				for i := range s.updatePlatformPostStatusCalls {
-					if s.updatePlatformPostStatusCalls[i].Status == store.PlatformPostStatusFailed {
-						failCall = &s.updatePlatformPostStatusCalls[i]
-						break
-					}
-				}
-				require.NotNil(t, failCall)
-				assert.Nil(t, failCall.NextRetryAt, "at max attempts, no retry should be scheduled")
+			assertFn: func(t *testing.T, run *finalizeRun) {
+				require.Len(t, run.store.failPlatformPostCalls, 1)
+				call := run.store.failPlatformPostCalls[0]
+				assert.Equal(t, 2, call.AttemptCount)
+				assert.Nil(t, call.NextRetryAt, "at max attempts, no retry should be scheduled")
 			},
 		},
 		{
-			name:    "connection not found marks failed",
-			pp:      defaultPP,
-			adapter: &mockAsyncAdapter{},
-			storeFn: func() *mockAsyncStore {
-				return &mockAsyncStore{
-					mockPublishStore: mockPublishStore{
-						getPostByID: func(_ context.Context, _, _ uuid.UUID) (store.Post, error) {
-							return store.Post{ID: postID, AccountID: accountID}, nil
-						},
-						listPlatformConnectionsByAccount: func(_ context.Context, _ uuid.UUID) ([]store.PlatformConnection, error) {
-							return []store.PlatformConnection{}, nil
-						},
-						getPlatformPostsByPostID: func(_ context.Context, _ uuid.UUID) ([]store.PlatformPost, error) {
-							return []store.PlatformPost{defaultPP}, nil
-						},
-					},
-					getPlatformPostByID: func(_ context.Context, _ uuid.UUID) (store.PlatformPost, error) {
-						return defaultPP, nil
-					},
+			name: "failed write that does not apply leaves the parent",
+			setup: func(run *finalizeRun) {
+				run.adapter.finalizeFn = func(context.Context, adapters.PostSpec, json.RawMessage, store.PlatformConnection) (adapters.PlatformPostResult, error) {
+					return adapters.PlatformPostResult{}, errors.New("api error")
 				}
+				run.store.failPlatformPost = func(context.Context, store.FailPlatformPostParams) (bool, error) { return false, nil }
 			},
-			assertFn: func(t *testing.T, s *mockAsyncStore, err error) {
-				t.Helper()
-				require.NoError(t, err)
-				var failCall *updatePlatformPostStatusCall
-				for i := range s.updatePlatformPostStatusCalls {
-					if s.updatePlatformPostStatusCalls[i].Status == store.PlatformPostStatusFailed {
-						failCall = &s.updatePlatformPostStatusCalls[i]
-						break
-					}
-				}
-				require.NotNil(t, failCall)
-				require.NotNil(t, failCall.ErrMessage)
-				assert.Contains(t, *failCall.ErrMessage, "connection")
+			assertFn: func(t *testing.T, run *finalizeRun) {
+				assert.Len(t, run.store.failPlatformPostCalls, 1)
+				assert.Empty(t, run.store.updatePostStatusCalls)
 			},
 		},
 		{
-			name:    "non-async adapter marks failed",
-			pp:      defaultPP,
-			adapter: &mockAdapter{}, // does not implement AsyncPlatformAdapter
-			storeFn: func() *mockAsyncStore {
-				return &mockAsyncStore{
-					mockPublishStore: mockPublishStore{
-						getPostByID: func(_ context.Context, _, _ uuid.UUID) (store.Post, error) {
-							return store.Post{ID: postID, AccountID: accountID}, nil
-						},
-						listPlatformConnectionsByAccount: func(_ context.Context, _ uuid.UUID) ([]store.PlatformConnection, error) {
-							return []store.PlatformConnection{defaultConn}, nil
-						},
-						getPlatformPostsByPostID: func(_ context.Context, _ uuid.UUID) ([]store.PlatformPost, error) {
-							return []store.PlatformPost{defaultPP}, nil
-						},
-					},
-					getPlatformPostByID: func(_ context.Context, _ uuid.UUID) (store.PlatformPost, error) {
-						return defaultPP, nil
-					},
+			name: "connection not found marks failed",
+			setup: func(run *finalizeRun) {
+				run.store.listPlatformConnectionsByAccount = func(_ context.Context, _ uuid.UUID) ([]store.PlatformConnection, error) {
+					return []store.PlatformConnection{}, nil
 				}
 			},
-			assertFn: func(t *testing.T, s *mockAsyncStore, err error) {
-				t.Helper()
-				require.NoError(t, err)
-				var failCall *updatePlatformPostStatusCall
-				for i := range s.updatePlatformPostStatusCalls {
-					if s.updatePlatformPostStatusCalls[i].Status == store.PlatformPostStatusFailed {
-						failCall = &s.updatePlatformPostStatusCalls[i]
-						break
-					}
-				}
-				require.NotNil(t, failCall)
-				require.NotNil(t, failCall.ErrMessage)
-				assert.Contains(t, *failCall.ErrMessage, "not async-capable")
+			assertFn: func(t *testing.T, run *finalizeRun) {
+				require.Len(t, run.store.failPlatformPostCalls, 1)
+				call := run.store.failPlatformPostCalls[0]
+				assert.Equal(t, store.PlatformPostStatusPublishing, call.From)
+				assert.Contains(t, call.ErrorMessage, "connection")
+			},
+		},
+		{
+			name: "non-async adapter marks failed",
+			setup: func(run *finalizeRun) {
+				run.useSyncAdapter = true
+			},
+			assertFn: func(t *testing.T, run *finalizeRun) {
+				require.Len(t, run.store.failPlatformPostCalls, 1)
+				call := run.store.failPlatformPostCalls[0]
+				assert.Equal(t, store.PlatformPostStatusPublishing, call.From)
+				assert.Contains(t, call.ErrorMessage, "not async-capable")
 			},
 		},
 		{
 			name: "invalid event JSON returns error",
-			storeFn: func() *mockAsyncStore {
-				return &mockAsyncStore{}
+			setup: func(run *finalizeRun) {
+				run.payload = []byte("not json")
 			},
-			assertFn: func(t *testing.T, s *mockAsyncStore, err error) {
-				t.Helper()
-				require.Error(t, err)
-				assert.Contains(t, err.Error(), "unmarshal")
+			errText: "unmarshal",
+			assertFn: func(t *testing.T, run *finalizeRun) {
+				assert.Empty(t, run.store.transitionCalls)
 			},
-			payload: []byte("not json"),
 		},
 	}
 
 	for _, tc := range tests {
-		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			s := tc.storeFn()
+			run := newFinalizeRun()
+			tc.setup(run)
 
-			var registry *adapters.AdapterRegistry
-			if tc.adapter != nil {
-				registry = adapters.NewAdapterRegistry(map[string]adapters.PlatformAdapter{"x": tc.adapter})
-			} else {
-				registry = adapters.NewAdapterRegistry(map[string]adapters.PlatformAdapter{})
+			var adapter adapters.PlatformAdapter = run.adapter
+			if run.useSyncAdapter {
+				adapter = &mockAdapter{} // does not implement AsyncPlatformAdapter
 			}
-
-			refresher := tc.refresher
-			if refresher == nil {
-				refresher = &mockTokenRefresher{}
+			registry := adapters.NewAdapterRegistry(map[string]adapters.PlatformAdapter{"x": adapter})
+			refresher := &mockTokenRefresher{
+				ensureFreshFn: func(_ context.Context, conn store.PlatformConnection) (store.PlatformConnection, error) {
+					run.tokenRefreshes++
+					return conn, nil
+				},
 			}
-
 			w := &FinalizerWorker{
-				store:          s,
+				store:          run.store,
 				registry:       registry,
 				tokenRefresher: refresher,
 				logger:         logger,
 			}
 
-			payload := tc.payload
-			if payload == nil {
-				payload = makeEvent()
-			}
+			err := w.handle(context.Background(), nil, run.payload)
 
-			err := w.handle(context.Background(), nil, payload)
-			tc.assertFn(t, s, err)
+			if tc.wantErr != nil {
+				require.ErrorIs(t, err, tc.wantErr)
+			} else if tc.errText == "" {
+				require.NoError(t, err)
+			}
+			if tc.errText != "" {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), tc.errText)
+			}
+			tc.assertFn(t, run)
 		})
 	}
 }
+
+var errFinalizeClaimQuery = errors.New("finalize claim query failed")

@@ -81,13 +81,45 @@ func TestReadyReconciler_Advance(t *testing.T) {
 			},
 			assertFn: func(t *testing.T, s *mockAsyncStore, pub *mockEventPublisher) {
 				t.Helper()
-				assert.Len(t, s.setPlatformPostMediaReadyCalls, 1)
+				require.Len(t, s.transitionCalls, 1)
+				call := s.transitionCalls[0]
+				assert.Equal(t, ppID, call.ID)
+				assert.Equal(t, store.PlatformPostStatusAwaitingMedia, call.From)
+				assert.Equal(t, store.PlatformPostStatusMediaReady, call.To)
 				require.Len(t, pub.publishCalls, 1)
 				assert.Equal(t, TopicPlatformPublishReady, pub.publishCalls[0].Topic)
 			},
 		},
 		{
-			name: "CheckReady returns ready=false updates handle in db and waits",
+			name: "lost claim sends no event",
+			row:  freshRow,
+			setup: func() (*mockAsyncStore, *mockEventPublisher, adapters.PlatformAdapter) {
+				s := &mockAsyncStore{
+					mockPublishStore: mockPublishStore{
+						listPlatformConnectionsByAccount: func(_ context.Context, _ uuid.UUID) ([]store.PlatformConnection, error) {
+							return []store.PlatformConnection{defaultConn}, nil
+						},
+					},
+					transitionPlatformPost: func(context.Context, store.TransitionPlatformPostParams) (store.PlatformPost, bool, error) {
+						return store.PlatformPost{}, false, nil
+					},
+				}
+				adapter := &mockAsyncAdapter{
+					checkReadyFn: func(_ context.Context, h json.RawMessage, _ store.PlatformConnection) (bool, json.RawMessage, error) {
+						return true, h, nil
+					},
+				}
+				return s, &mockEventPublisher{}, adapter
+			},
+			assertFn: func(t *testing.T, s *mockAsyncStore, pub *mockEventPublisher) {
+				t.Helper()
+				assert.Len(t, s.transitionCalls, 1)
+				assert.Empty(t, pub.publishCalls, "no event")
+				assert.Empty(t, s.failPlatformPostCalls, "no failed write")
+			},
+		},
+		{
+			name: "handle update stays in awaiting_media",
 			row:  freshRow,
 			setup: func() (*mockAsyncStore, *mockEventPublisher, adapters.PlatformAdapter) {
 				s := &mockAsyncStore{
@@ -106,8 +138,13 @@ func TestReadyReconciler_Advance(t *testing.T) {
 			},
 			assertFn: func(t *testing.T, s *mockAsyncStore, pub *mockEventPublisher) {
 				t.Helper()
-				assert.Len(t, s.setPlatformPostAwaitingMediaCalls, 1)
-				assert.Len(t, pub.publishCalls, 0)
+				require.Len(t, s.transitionCalls, 1)
+				call := s.transitionCalls[0]
+				assert.Equal(t, ppID, call.ID)
+				assert.Equal(t, store.PlatformPostStatusAwaitingMedia, call.From)
+				assert.Equal(t, store.PlatformPostStatusAwaitingMedia, call.To)
+				assert.JSONEq(t, `{"updated":true}`, string(call.MediaHandle))
+				assert.Empty(t, pub.publishCalls)
 			},
 		},
 		{
@@ -133,10 +170,12 @@ func TestReadyReconciler_Advance(t *testing.T) {
 			},
 			assertFn: func(t *testing.T, s *mockAsyncStore, pub *mockEventPublisher) {
 				t.Helper()
-				require.Len(t, s.updatePlatformPostStatusCalls, 1)
-				call := s.updatePlatformPostStatusCalls[0]
-				assert.Equal(t, store.PlatformPostStatusFailed, call.Status)
-				require.NotNil(t, call.ErrMessage)
+				require.Len(t, s.failPlatformPostCalls, 1)
+				call := s.failPlatformPostCalls[0]
+				assert.Equal(t, ppID, call.ID)
+				assert.Equal(t, store.PlatformPostStatusAwaitingMedia, call.From)
+				assert.Equal(t, 0, call.AttemptCount)
+				assert.Contains(t, call.ErrorMessage, "CheckReady")
 				assert.NotNil(t, call.NextRetryAt) // attempt 1 < maxAttempts 3
 			},
 		},
@@ -157,11 +196,10 @@ func TestReadyReconciler_Advance(t *testing.T) {
 			},
 			assertFn: func(t *testing.T, s *mockAsyncStore, pub *mockEventPublisher) {
 				t.Helper()
-				require.Len(t, s.updatePlatformPostStatusCalls, 1)
-				call := s.updatePlatformPostStatusCalls[0]
-				assert.Equal(t, store.PlatformPostStatusFailed, call.Status)
-				require.NotNil(t, call.ErrMessage)
-				assert.Contains(t, *call.ErrMessage, "stuck-after")
+				require.Len(t, s.failPlatformPostCalls, 1)
+				call := s.failPlatformPostCalls[0]
+				assert.Equal(t, store.PlatformPostStatusAwaitingMedia, call.From)
+				assert.Contains(t, call.ErrorMessage, "stuck-after")
 			},
 		},
 		{
@@ -194,11 +232,10 @@ func TestReadyReconciler_Advance(t *testing.T) {
 			},
 			assertFn: func(t *testing.T, s *mockAsyncStore, pub *mockEventPublisher) {
 				t.Helper()
-				require.Len(t, s.updatePlatformPostStatusCalls, 1)
-				call := s.updatePlatformPostStatusCalls[0]
-				assert.Equal(t, store.PlatformPostStatusFailed, call.Status)
-				require.NotNil(t, call.ErrMessage)
-				assert.Contains(t, *call.ErrMessage, "missing media_handle")
+				require.Len(t, s.failPlatformPostCalls, 1)
+				call := s.failPlatformPostCalls[0]
+				assert.Equal(t, store.PlatformPostStatusAwaitingMedia, call.From)
+				assert.Contains(t, call.ErrorMessage, "missing media_handle")
 			},
 		},
 		{
@@ -216,11 +253,10 @@ func TestReadyReconciler_Advance(t *testing.T) {
 			},
 			assertFn: func(t *testing.T, s *mockAsyncStore, pub *mockEventPublisher) {
 				t.Helper()
-				require.Len(t, s.updatePlatformPostStatusCalls, 1)
-				call := s.updatePlatformPostStatusCalls[0]
-				assert.Equal(t, store.PlatformPostStatusFailed, call.Status)
-				require.NotNil(t, call.ErrMessage)
-				assert.Contains(t, *call.ErrMessage, "no adapter")
+				require.Len(t, s.failPlatformPostCalls, 1)
+				call := s.failPlatformPostCalls[0]
+				assert.Equal(t, store.PlatformPostStatusAwaitingMedia, call.From)
+				assert.Contains(t, call.ErrorMessage, "no adapter")
 			},
 		},
 		{
@@ -239,11 +275,10 @@ func TestReadyReconciler_Advance(t *testing.T) {
 			},
 			assertFn: func(t *testing.T, s *mockAsyncStore, pub *mockEventPublisher) {
 				t.Helper()
-				require.Len(t, s.updatePlatformPostStatusCalls, 1)
-				call := s.updatePlatformPostStatusCalls[0]
-				assert.Equal(t, store.PlatformPostStatusFailed, call.Status)
-				require.NotNil(t, call.ErrMessage)
-				assert.Contains(t, *call.ErrMessage, "not async-capable")
+				require.Len(t, s.failPlatformPostCalls, 1)
+				call := s.failPlatformPostCalls[0]
+				assert.Equal(t, store.PlatformPostStatusAwaitingMedia, call.From)
+				assert.Contains(t, call.ErrorMessage, "not async-capable")
 			},
 		},
 		{
@@ -264,9 +299,10 @@ func TestReadyReconciler_Advance(t *testing.T) {
 			},
 			assertFn: func(t *testing.T, s *mockAsyncStore, pub *mockEventPublisher) {
 				t.Helper()
-				require.Len(t, s.updatePlatformPostStatusCalls, 1)
-				call := s.updatePlatformPostStatusCalls[0]
-				assert.Equal(t, store.PlatformPostStatusFailed, call.Status)
+				require.Len(t, s.failPlatformPostCalls, 1)
+				call := s.failPlatformPostCalls[0]
+				assert.Equal(t, store.PlatformPostStatusAwaitingMedia, call.From)
+				assert.Contains(t, call.ErrorMessage, "connection")
 			},
 		},
 	}
@@ -329,9 +365,10 @@ func TestReadyReconciler_Tick(t *testing.T) {
 
 	t.Run("tick store error returns wrapped error", func(t *testing.T) {
 		t.Parallel()
+		errListAwaitingMedia := errors.New("db error")
 		s := &mockAsyncStore{
 			listPlatformPostsAwaitingMedia: func(_ context.Context, _ int) ([]store.RetryablePlatformPost, error) {
-				return nil, errors.New("db error")
+				return nil, errListAwaitingMedia
 			},
 		}
 		reconciler := &ReadyReconciler{
@@ -345,6 +382,6 @@ func TestReadyReconciler_Tick(t *testing.T) {
 			stuckAfter:     3 * time.Minute,
 		}
 		err := reconciler.tick(context.Background())
-		require.Error(t, err)
+		require.ErrorIs(t, err, errListAwaitingMedia)
 	})
 }

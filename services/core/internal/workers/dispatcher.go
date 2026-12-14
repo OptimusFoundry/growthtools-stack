@@ -70,8 +70,17 @@ func (w *DispatchWorker) handle(ctx context.Context, key, value []byte) error {
 			continue
 		}
 
-		if err := w.store.SetPlatformPostQueued(ctx, pp.ID); err != nil {
+		_, claimed, err := w.store.TransitionPlatformPost(ctx, store.TransitionPlatformPostParams{
+			ID:   pp.ID,
+			From: store.PlatformPostStatusPending,
+			To:   store.PlatformPostStatusQueued,
+		})
+		if err != nil {
 			w.logger.Error(ctx, fmt.Sprintf("failed to mark %s queued", pp.ID), err)
+			continue
+		}
+		if !claimed {
+			w.logger.Info(ctx, fmt.Sprintf("platform post %s no longer pending, skipping", pp.ID))
 			continue
 		}
 
