@@ -4,7 +4,8 @@
       "workflow": ".github/workflows/meerkat-server.yml",
       "paths": [
         "services/",
-        "database/"
+        "database/",
+        "docker-compose.yml"
       ],
       "steps": [
         {

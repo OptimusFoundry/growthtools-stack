@@ -71,7 +71,7 @@ func (h *Handler) HandleCreatePost(c *gin.Context) {
 
 ## getAccountID Helper
 
-Every handler struct needs this helper:
+A handler that reads the account ID uses this helper:
 
 ```go
 func (h *Handler) getAccountID(c *gin.Context) (uuid.UUID, bool) {
@@ -124,13 +124,13 @@ func (p *Processor) CreatePost(ctx context.Context, accountID uuid.UUID, params 
 Add routes in `internal/infra/api/api.go` inside the appropriate group:
 
 ```go
-postsGroup := protected.Group("/posts")
+postsGroup := protectedGroup.Group("/posts")
 {
-    postsGroup.POST("",              a.postHandler.HandleCreatePost)
-    postsGroup.GET("",               a.postHandler.HandleListPosts)
-    postsGroup.GET("/:post_id",      a.postHandler.HandleGetPost)
-    postsGroup.PUT("/:post_id",      a.postHandler.HandleUpdatePost)
-    postsGroup.DELETE("/:post_id",   a.postHandler.HandleDeletePost)
+    postsGroup.POST("",              a.postsHandler.HandleCreatePost)
+    postsGroup.GET("",               a.postsHandler.HandleListPosts)
+    postsGroup.GET("/:id",      a.postsHandler.HandleGetPost)
+    postsGroup.PUT("/:id",      a.postsHandler.HandleUpdatePost)
+    postsGroup.DELETE("/:id",   a.postsHandler.HandleDeletePost)
 }
 ```
 
@@ -146,7 +146,7 @@ Construct each dependency one time, in `internal/infra/bootstrap/`:
 
 ```go
 // Path parameter
-postIDStr := c.Param("post_id")
+postIDStr := c.Param("id")
 postID, err := uuid.Parse(postIDStr)
 if err != nil {
     apierrors.BadRequest(c, "INVALID_ID", "Invalid post ID format")

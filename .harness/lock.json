@@ -798,7 +798,7 @@
     },
     "AGENTS.md": {
       "class": "rendered",
-      "sha256": "d5862dc4c9b1c92654303b5da0141a0fa991c2b4d9e03adb071a4cd2b2a85118"
+      "sha256": "70a3ad11537d7fbfc1e1de7c22497911ebe063fba9bb0b81bcecf6136bb511e1"
     },
     "CLAUDE.md": {
       "class": "rendered",
@@ -1141,6 +1141,6 @@
     "evals",
     "*-workspace"
   ],
-  "inputs_sha256": "40b6bf3b1be5347a7c745b76c0288ec58e1ee643745b887c2d610575f38a6540",
+  "inputs_sha256": "3ed155ee5ae3afc8c2675fd5e8fe8a44b2d61742e7291132802f33e724c16447",
   "source_version": "v5.1.0"
 }

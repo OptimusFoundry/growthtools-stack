@@ -13,7 +13,7 @@ A Go-based server application with webhook delivery, Kafka event streaming, and 
 Start all services (PostgreSQL, Kafka, Zookeeper) with migrations:
 
 ```bash
-docker-compose -f ../docker-compose.yml up -d
+docker-compose -f ../../docker-compose.yml up -d
 ```
 
 This will start:
@@ -50,20 +50,20 @@ go run main.go
 ### Stopping Services
 
 ```bash
-docker-compose -f ../docker-compose.yml down
+docker-compose -f ../../docker-compose.yml down
 ```
 
 To also remove volumes (database data):
 
 ```bash
-docker-compose -f ../docker-compose.yml down -v
+docker-compose -f ../../docker-compose.yml down -v
 ```
 
 ## Production Database Migrations
 
 ### Step 1: Build the docker image
 ```bash
-docker build -t flyway-migrate -f dbmigrator.dockerfile .
+docker build -t flyway-migrate -f "$(git rev-parse --show-toplevel)/database/dbmigrator.dockerfile" "$(git rev-parse --show-toplevel)/database"
 ```
 
 ### Step 2: Connect to DB using AWS SSM

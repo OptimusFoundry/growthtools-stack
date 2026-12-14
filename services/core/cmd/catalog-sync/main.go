@@ -1,4 +1,4 @@
-// catalog-sync reconciles base-server/catalog.yml with Stripe + the local DB.
+// catalog-sync reconciles services/core/catalog.yml with Stripe + the local DB.
 //
 // Stripe phase: upserts products (by metadata.catalog_key) and prices (by
 // lookup_key). Never edits an existing price — Stripe disallows mutating

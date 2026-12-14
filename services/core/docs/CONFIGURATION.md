@@ -70,7 +70,7 @@ docker-compose -f docker-compose.services.yml up
 
 ```bash
 # Build migration container
-docker build -t flyway-migrate -f dbmigrator.dockerfile .
+docker build -t flyway-migrate -f "$(git rev-parse --show-toplevel)/database/dbmigrator.dockerfile" "$(git rev-parse --show-toplevel)/database"
 
 # Run migrations
 docker run --platform linux/amd64 --rm \
