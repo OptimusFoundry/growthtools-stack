@@ -106,14 +106,16 @@ func TestBlogDraftGenerator_GenerateBlogFromCommit(t *testing.T) {
 	happyMarkdown := happyJSON
 
 	tests := []struct {
-		name    string
-		mocks   func(t *testing.T, s *MockBlogDraftStore, d *MockGitHubDiffFetcher, f *MockS3Fetcher, ai *mockAIClient)
-		wantErr error
-		assert  func(t *testing.T, ai *mockAIClient)
+		name          string
+		mocks         func(t *testing.T, s *MockBlogDraftStore, d *MockGitHubDiffFetcher, f *MockS3Fetcher, ai *mockAIClient, tx *txProbe)
+		wantErr       error
+		wantCommits   int32
+		wantRollbacks int32
+		assert        func(t *testing.T, ai *mockAIClient)
 	}{
 		{
 			name: "happy path: fetches diff, fetches screenshots, calls AI, persists draft, links commit",
-			mocks: func(t *testing.T, s *MockBlogDraftStore, d *MockGitHubDiffFetcher, f *MockS3Fetcher, ai *mockAIClient) {
+			mocks: func(t *testing.T, s *MockBlogDraftStore, d *MockGitHubDiffFetcher, f *MockS3Fetcher, ai *mockAIClient, tx *txProbe) {
 				commit := newCommitForBlog(t)
 				s.EXPECT().GetGitHubCommitForBlog(gomock.Any(), gomock.Any()).Return(commit, nil)
 				d.EXPECT().GetCommitDiff(gomock.Any(), "gh_token_abc", "acme", "widget", "deadbeef").
@@ -125,10 +127,15 @@ func TestBlogDraftGenerator_GenerateBlogFromCommit(t *testing.T) {
 				ai.createFn = func(_ context.Context, _ string, _ []aiclient.Message, _ int) (string, error) {
 					return happyMarkdown, nil
 				}
-				s.EXPECT().GetBlogPostBySlug(gomock.Any(), commit.AccountID, "ship-the-blog-pipeline").
-					Return(store.BlogPost{}, store.ErrNotFound)
 				bpID := uuid.New()
-				s.EXPECT().CreateBlogPost(gomock.Any(), gomock.Cond(func(p store.CreateBlogPostParams) bool {
+				// The AI call is done before BeginTx; slug, create and link run in the transaction.
+				begin := s.EXPECT().BeginTx(gomock.Any()).DoAndReturn(tx.begin)
+				slug := s.EXPECT().GetBlogPostBySlug(gomock.Any(), commit.AccountID, "ship-the-blog-pipeline").
+					DoAndReturn(func(ctx context.Context, _ uuid.UUID, _ string) (store.BlogPost, error) {
+						assert.True(t, inTx(ctx), "the slug lookup must run with the transaction context")
+						return store.BlogPost{}, store.ErrNotFound
+					})
+				create := s.EXPECT().CreateBlogPost(gomock.Any(), gomock.Cond(func(p store.CreateBlogPostParams) bool {
 					return p.AccountID == commit.AccountID &&
 						p.Title == "Ship the blog pipeline" &&
 						p.Slug == "ship-the-blog-pipeline" &&
@@ -136,9 +143,19 @@ func TestBlogDraftGenerator_GenerateBlogFromCommit(t *testing.T) {
 						p.Excerpt != nil &&
 						*p.Excerpt == "We added an async blog generator that consumes Kafka events and produces drafts." &&
 						strings.HasPrefix(p.Content, "# Ship the blog pipeline")
-				})).Return(store.BlogPost{ID: bpID, AccountID: commit.AccountID}, nil)
-				s.EXPECT().UpdateGitHubCommitBlogPostID(gomock.Any(), commit.ID, bpID).Return(nil)
+				})).DoAndReturn(func(ctx context.Context, _ store.CreateBlogPostParams) (store.BlogPost, error) {
+					assert.True(t, inTx(ctx), "CreateBlogPost must run with the transaction context")
+					return store.BlogPost{ID: bpID, AccountID: commit.AccountID}, nil
+				})
+				link := s.EXPECT().UpdateGitHubCommitBlogPostID(gomock.Any(), commit.ID, bpID).
+					DoAndReturn(func(ctx context.Context, _, _ uuid.UUID) (bool, error) {
+						assert.True(t, inTx(ctx), "the link must run with the transaction context")
+						assert.Equal(t, int32(0), tx.commits.Load(), "the link must run before Commit")
+						return true, nil
+					})
+				gomock.InOrder(begin, slug, create, link)
 			},
+			wantCommits: 1,
 			assert: func(t *testing.T, ai *mockAIClient) {
 				assert.Equal(t, 2, ai.lastImgs)
 				assert.Contains(t, ai.lastUser, "acme/widget")
@@ -149,7 +166,7 @@ func TestBlogDraftGenerator_GenerateBlogFromCommit(t *testing.T) {
 		},
 		{
 			name: "guard: commit already has blog_post_id",
-			mocks: func(t *testing.T, s *MockBlogDraftStore, d *MockGitHubDiffFetcher, f *MockS3Fetcher, ai *mockAIClient) {
+			mocks: func(t *testing.T, s *MockBlogDraftStore, d *MockGitHubDiffFetcher, f *MockS3Fetcher, ai *mockAIClient, tx *txProbe) {
 				commit := newCommitForBlog(t)
 				existing := uuid.New()
 				commit.BlogPostID = &existing
@@ -159,7 +176,7 @@ func TestBlogDraftGenerator_GenerateBlogFromCommit(t *testing.T) {
 		},
 		{
 			name: "guard: capture output missing",
-			mocks: func(t *testing.T, s *MockBlogDraftStore, d *MockGitHubDiffFetcher, f *MockS3Fetcher, ai *mockAIClient) {
+			mocks: func(t *testing.T, s *MockBlogDraftStore, d *MockGitHubDiffFetcher, f *MockS3Fetcher, ai *mockAIClient, tx *txProbe) {
 				commit := newCommitForBlog(t)
 				commit.CaptureOutput = nil
 				s.EXPECT().GetGitHubCommitForBlog(gomock.Any(), gomock.Any()).Return(commit, nil)
@@ -168,7 +185,7 @@ func TestBlogDraftGenerator_GenerateBlogFromCommit(t *testing.T) {
 		},
 		{
 			name: "guard: capture output reports error",
-			mocks: func(t *testing.T, s *MockBlogDraftStore, d *MockGitHubDiffFetcher, f *MockS3Fetcher, ai *mockAIClient) {
+			mocks: func(t *testing.T, s *MockBlogDraftStore, d *MockGitHubDiffFetcher, f *MockS3Fetcher, ai *mockAIClient, tx *txProbe) {
 				commit := newCommitForBlog(t)
 				raw := json.RawMessage(`{"error":"chrome crashed"}`)
 				commit.CaptureOutput = &raw
@@ -178,7 +195,7 @@ func TestBlogDraftGenerator_GenerateBlogFromCommit(t *testing.T) {
 		},
 		{
 			name: "hard error: commit lookup fails",
-			mocks: func(t *testing.T, s *MockBlogDraftStore, d *MockGitHubDiffFetcher, f *MockS3Fetcher, ai *mockAIClient) {
+			mocks: func(t *testing.T, s *MockBlogDraftStore, d *MockGitHubDiffFetcher, f *MockS3Fetcher, ai *mockAIClient, tx *txProbe) {
 				s.EXPECT().GetGitHubCommitForBlog(gomock.Any(), gomock.Any()).
 					Return(store.GitHubCommitForBlog{}, errors.New("db down"))
 			},
@@ -186,7 +203,7 @@ func TestBlogDraftGenerator_GenerateBlogFromCommit(t *testing.T) {
 		},
 		{
 			name: "hard error: diff fetch fails",
-			mocks: func(t *testing.T, s *MockBlogDraftStore, d *MockGitHubDiffFetcher, f *MockS3Fetcher, ai *mockAIClient) {
+			mocks: func(t *testing.T, s *MockBlogDraftStore, d *MockGitHubDiffFetcher, f *MockS3Fetcher, ai *mockAIClient, tx *txProbe) {
 				commit := newCommitForBlog(t)
 				s.EXPECT().GetGitHubCommitForBlog(gomock.Any(), gomock.Any()).Return(commit, nil)
 				d.EXPECT().GetCommitDiff(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
@@ -196,7 +213,7 @@ func TestBlogDraftGenerator_GenerateBlogFromCommit(t *testing.T) {
 		},
 		{
 			name: "hard error: AI call fails",
-			mocks: func(t *testing.T, s *MockBlogDraftStore, d *MockGitHubDiffFetcher, f *MockS3Fetcher, ai *mockAIClient) {
+			mocks: func(t *testing.T, s *MockBlogDraftStore, d *MockGitHubDiffFetcher, f *MockS3Fetcher, ai *mockAIClient, tx *txProbe) {
 				commit := newCommitForBlog(t)
 				s.EXPECT().GetGitHubCommitForBlog(gomock.Any(), gomock.Any()).Return(commit, nil)
 				d.EXPECT().GetCommitDiff(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return("diff", nil)
@@ -212,7 +229,7 @@ func TestBlogDraftGenerator_GenerateBlogFromCommit(t *testing.T) {
 		},
 		{
 			name: "hard error: AI returns markdown with no title heading",
-			mocks: func(t *testing.T, s *MockBlogDraftStore, d *MockGitHubDiffFetcher, f *MockS3Fetcher, ai *mockAIClient) {
+			mocks: func(t *testing.T, s *MockBlogDraftStore, d *MockGitHubDiffFetcher, f *MockS3Fetcher, ai *mockAIClient, tx *txProbe) {
 				commit := newCommitForBlog(t)
 				s.EXPECT().GetGitHubCommitForBlog(gomock.Any(), gomock.Any()).Return(commit, nil)
 				d.EXPECT().GetCommitDiff(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return("diff", nil)
@@ -228,7 +245,7 @@ func TestBlogDraftGenerator_GenerateBlogFromCommit(t *testing.T) {
 		},
 		{
 			name: "slug collision: appends 8-char UUID suffix in a single attempt",
-			mocks: func(t *testing.T, s *MockBlogDraftStore, d *MockGitHubDiffFetcher, f *MockS3Fetcher, ai *mockAIClient) {
+			mocks: func(t *testing.T, s *MockBlogDraftStore, d *MockGitHubDiffFetcher, f *MockS3Fetcher, ai *mockAIClient, tx *txProbe) {
 				commit := newCommitForBlog(t)
 				s.EXPECT().GetGitHubCommitForBlog(gomock.Any(), gomock.Any()).Return(commit, nil)
 				d.EXPECT().GetCommitDiff(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return("diff", nil)
@@ -239,6 +256,7 @@ func TestBlogDraftGenerator_GenerateBlogFromCommit(t *testing.T) {
 				ai.createFn = func(context.Context, string, []aiclient.Message, int) (string, error) { return happyMarkdown, nil }
 				// Base slug collides — expect exactly one lookup, then a
 				// UUID-suffixed slug handed to CreateBlogPost. No second lookup.
+				s.EXPECT().BeginTx(gomock.Any()).DoAndReturn(tx.begin)
 				s.EXPECT().GetBlogPostBySlug(gomock.Any(), commit.AccountID, "ship-the-blog-pipeline").
 					Return(store.BlogPost{ID: uuid.New()}, nil)
 				bpID := uuid.New()
@@ -246,12 +264,13 @@ func TestBlogDraftGenerator_GenerateBlogFromCommit(t *testing.T) {
 				s.EXPECT().CreateBlogPost(gomock.Any(), gomock.Cond(func(p store.CreateBlogPostParams) bool {
 					return suffixPattern.MatchString(p.Slug)
 				})).Return(store.BlogPost{ID: bpID, AccountID: commit.AccountID}, nil)
-				s.EXPECT().UpdateGitHubCommitBlogPostID(gomock.Any(), commit.ID, bpID).Return(nil)
+				s.EXPECT().UpdateGitHubCommitBlogPostID(gomock.Any(), commit.ID, bpID).Return(true, nil)
 			},
+			wantCommits: 1,
 		},
 		{
 			name: "screenshot fetch failure is tolerated; generation continues without the bad image",
-			mocks: func(t *testing.T, s *MockBlogDraftStore, d *MockGitHubDiffFetcher, f *MockS3Fetcher, ai *mockAIClient) {
+			mocks: func(t *testing.T, s *MockBlogDraftStore, d *MockGitHubDiffFetcher, f *MockS3Fetcher, ai *mockAIClient, tx *txProbe) {
 				commit := newCommitForBlog(t)
 				s.EXPECT().GetGitHubCommitForBlog(gomock.Any(), gomock.Any()).Return(commit, nil)
 				d.EXPECT().GetCommitDiff(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return("diff", nil)
@@ -261,20 +280,22 @@ func TestBlogDraftGenerator_GenerateBlogFromCommit(t *testing.T) {
 				f.EXPECT().GetFile(gomock.Any(), "captures/xyz/step-2.png").
 					Return(io.NopCloser(bytes.NewReader([]byte("ok"))), "image/png", nil)
 				ai.createFn = func(context.Context, string, []aiclient.Message, int) (string, error) { return happyMarkdown, nil }
+				s.EXPECT().BeginTx(gomock.Any()).DoAndReturn(tx.begin)
 				s.EXPECT().GetBlogPostBySlug(gomock.Any(), commit.AccountID, "ship-the-blog-pipeline").
 					Return(store.BlogPost{}, store.ErrNotFound)
 				s.EXPECT().CreateBlogPost(gomock.Any(), gomock.Any()).
 					Return(store.BlogPost{ID: uuid.New(), AccountID: commit.AccountID}, nil)
-				s.EXPECT().UpdateGitHubCommitBlogPostID(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil)
+				s.EXPECT().UpdateGitHubCommitBlogPostID(gomock.Any(), gomock.Any(), gomock.Any()).Return(true, nil)
 			},
+			wantCommits: 1,
 			assert: func(t *testing.T, ai *mockAIClient) {
 				// Only the second screenshot made it through.
 				assert.Equal(t, 1, ai.lastImgs)
 			},
 		},
 		{
-			name: "UpdateGitHubCommitBlogPostID failure is swallowed after CreateBlogPost",
-			mocks: func(t *testing.T, s *MockBlogDraftStore, d *MockGitHubDiffFetcher, f *MockS3Fetcher, ai *mockAIClient) {
+			name: "UpdateGitHubCommitBlogPostID failure rolls back and returns ErrBlogGenerationFailed",
+			mocks: func(t *testing.T, s *MockBlogDraftStore, d *MockGitHubDiffFetcher, f *MockS3Fetcher, ai *mockAIClient, tx *txProbe) {
 				commit := newCommitForBlog(t)
 				s.EXPECT().GetGitHubCommitForBlog(gomock.Any(), gomock.Any()).Return(commit, nil)
 				d.EXPECT().GetCommitDiff(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return("diff", nil)
@@ -283,15 +304,48 @@ func TestBlogDraftGenerator_GenerateBlogFromCommit(t *testing.T) {
 					f.EXPECT().GetFile(gomock.Any(), key).Return(body, "image/png", nil)
 				}
 				ai.createFn = func(context.Context, string, []aiclient.Message, int) (string, error) { return happyMarkdown, nil }
+				s.EXPECT().BeginTx(gomock.Any()).DoAndReturn(tx.begin)
 				s.EXPECT().GetBlogPostBySlug(gomock.Any(), gomock.Any(), gomock.Any()).
 					Return(store.BlogPost{}, store.ErrNotFound)
 				bpID := uuid.New()
 				s.EXPECT().CreateBlogPost(gomock.Any(), gomock.Any()).
 					Return(store.BlogPost{ID: bpID, AccountID: commit.AccountID}, nil)
 				s.EXPECT().UpdateGitHubCommitBlogPostID(gomock.Any(), gomock.Any(), bpID).
-					Return(errors.New("link failed"))
+					Return(false, errors.New("link failed"))
 			},
-			// No wantErr — function returns nil.
+			wantErr:       ErrBlogGenerationFailed,
+			wantRollbacks: 1,
+		},
+		{
+			name: "BeginTx fails returns ErrBlogGenerationFailed and writes nothing",
+			mocks: func(t *testing.T, s *MockBlogDraftStore, d *MockGitHubDiffFetcher, f *MockS3Fetcher, ai *mockAIClient, tx *txProbe) {
+				commit := newCommitForBlog(t)
+				s.EXPECT().GetGitHubCommitForBlog(gomock.Any(), gomock.Any()).Return(commit, nil)
+				d.EXPECT().GetCommitDiff(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return("diff", nil)
+				for _, key := range []string{"captures/xyz/step-1.png", "captures/xyz/step-2.png"} {
+					f.EXPECT().GetFile(gomock.Any(), key).Return(io.NopCloser(bytes.NewReader([]byte("ok"))), "image/png", nil)
+				}
+				ai.createFn = func(context.Context, string, []aiclient.Message, int) (string, error) { return happyMarkdown, nil }
+				s.EXPECT().BeginTx(gomock.Any()).Return(context.Background(), nil, errors.New("pool exhausted"))
+			},
+			wantErr: ErrBlogGenerationFailed,
+		},
+		{
+			name: "CreateBlogPost fails rolls back and skips the link",
+			mocks: func(t *testing.T, s *MockBlogDraftStore, d *MockGitHubDiffFetcher, f *MockS3Fetcher, ai *mockAIClient, tx *txProbe) {
+				commit := newCommitForBlog(t)
+				s.EXPECT().GetGitHubCommitForBlog(gomock.Any(), gomock.Any()).Return(commit, nil)
+				d.EXPECT().GetCommitDiff(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return("diff", nil)
+				for _, key := range []string{"captures/xyz/step-1.png", "captures/xyz/step-2.png"} {
+					f.EXPECT().GetFile(gomock.Any(), key).Return(io.NopCloser(bytes.NewReader([]byte("ok"))), "image/png", nil)
+				}
+				ai.createFn = func(context.Context, string, []aiclient.Message, int) (string, error) { return happyMarkdown, nil }
+				s.EXPECT().BeginTx(gomock.Any()).DoAndReturn(tx.begin)
+				s.EXPECT().GetBlogPostBySlug(gomock.Any(), gomock.Any(), gomock.Any()).Return(store.BlogPost{}, store.ErrNotFound)
+				s.EXPECT().CreateBlogPost(gomock.Any(), gomock.Any()).Return(store.BlogPost{}, errors.New("db exploded"))
+			},
+			wantErr:       ErrBlogGenerationFailed,
+			wantRollbacks: 1,
 		},
 	}
 
@@ -303,10 +357,13 @@ func TestBlogDraftGenerator_GenerateBlogFromCommit(t *testing.T) {
 			df := NewMockGitHubDiffFetcher(ctrl)
 			s3f := NewMockS3Fetcher(ctrl)
 			ai := &mockAIClient{}
-			tt.mocks(t, bs, df, s3f, ai)
+			tx := newTxProbe(nil)
+			tt.mocks(t, bs, df, s3f, ai, tx)
 
 			g := NewBlogDraftGenerator(bs, aiAdapter{m: ai}, s3f, df, logger)
 			err := g.GenerateBlogFromCommit(context.Background(), uuid.New())
+			assert.Equal(t, tt.wantCommits, tx.commits.Load(), "Commit calls")
+			assert.Equal(t, tt.wantRollbacks, tx.rollbacks.Load(), "Rollback calls")
 			if tt.wantErr != nil {
 				require.ErrorIs(t, err, tt.wantErr)
 				return
@@ -357,7 +414,8 @@ func TestBlogJSONResponse_Parse(t *testing.T) {
 		raw := "Just prose, no JSON."
 		var resp blogJSONResponse
 		err := json.Unmarshal([]byte(raw), &resp)
-		require.Error(t, err)
+		var syntaxErr *json.SyntaxError
+		require.ErrorAs(t, err, &syntaxErr)
 	})
 }
 

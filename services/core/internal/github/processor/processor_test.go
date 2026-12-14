@@ -192,7 +192,7 @@ func TestGitHubProcessor_HandleWebhookEvent(t *testing.T) {
 			mockStore := NewMockGitHubStore(ctrl)
 			tt.mocks(mockStore)
 
-			proc := New(mockStore, testWebhookSecret, logger)
+			proc := New(mockStore, nil, testWebhookSecret, logger)
 			sig := tt.sigFn(tt.payload)
 			err := proc.HandleWebhookEvent(context.Background(), tt.deliveryID, tt.eventType, tt.payload, sig)
 
@@ -257,7 +257,7 @@ func TestGitHubProcessor_GetConnection(t *testing.T) {
 			mockStore := NewMockGitHubStore(ctrl)
 			tt.mocks(mockStore)
 
-			proc := New(mockStore, testWebhookSecret, logger)
+			proc := New(mockStore, nil, testWebhookSecret, logger)
 			conn, err := proc.GetConnection(context.Background(), userID)
 
 			if tt.wantErr != nil {
@@ -331,7 +331,7 @@ func TestGitHubProcessor_Disconnect(t *testing.T) {
 			mockClient := NewMockGitHubClient(ctrl)
 			tt.mocks(mockStore, mockClient)
 
-			proc := NewWithOAuth(mockStore, mockClient, NewMockEventPublisher(ctrl), testWebhookSecret, "client-id", "http://localhost", logger)
+			proc := NewWithOAuth(mockStore, mockClient, NewMockOutboxWriter(ctrl), testWebhookSecret, "client-id", "http://localhost", logger)
 			err := proc.Disconnect(context.Background(), userID)
 
 			if tt.wantErr != nil {
@@ -401,7 +401,7 @@ func TestGitHubProcessor_ListAvailableRepos(t *testing.T) {
 			mockClient := NewMockGitHubClient(ctrl)
 			tt.mocks(mockStore, mockClient)
 
-			proc := NewWithOAuth(mockStore, mockClient, NewMockEventPublisher(ctrl), testWebhookSecret, "client-id", "http://localhost", logger)
+			proc := NewWithOAuth(mockStore, mockClient, NewMockOutboxWriter(ctrl), testWebhookSecret, "client-id", "http://localhost", logger)
 			repos, err := proc.ListAvailableRepos(context.Background(), userID, 1)
 
 			if tt.wantErr != nil {
@@ -478,7 +478,7 @@ func TestGitHubProcessor_ConnectRepo(t *testing.T) {
 			mockClient := NewMockGitHubClient(ctrl)
 			tt.mocks(mockStore, mockClient)
 
-			proc := NewWithOAuth(mockStore, mockClient, NewMockEventPublisher(ctrl), testWebhookSecret, "client-id", "http://localhost", logger)
+			proc := NewWithOAuth(mockStore, mockClient, NewMockOutboxWriter(ctrl), testWebhookSecret, "client-id", "http://localhost", logger)
 			_, err := proc.ConnectRepo(context.Background(), userID, "alice", "repo1")
 
 			if tt.wantErr != nil {
@@ -551,7 +551,7 @@ func TestGitHubProcessor_DisconnectRepo(t *testing.T) {
 			mockClient := NewMockGitHubClient(ctrl)
 			tt.mocks(mockStore, mockClient)
 
-			proc := NewWithOAuth(mockStore, mockClient, NewMockEventPublisher(ctrl), testWebhookSecret, "client-id", "http://localhost", logger)
+			proc := NewWithOAuth(mockStore, mockClient, NewMockOutboxWriter(ctrl), testWebhookSecret, "client-id", "http://localhost", logger)
 			err := proc.DisconnectRepo(context.Background(), userID, "alice", "repo1")
 
 			if tt.wantErr != nil {
@@ -630,7 +630,7 @@ func TestGitHubProcessor_ListRecentCommits(t *testing.T) {
 			mockStore := NewMockGitHubStore(ctrl)
 			tt.mocks(mockStore)
 
-			proc := New(mockStore, testWebhookSecret, logger)
+			proc := New(mockStore, nil, testWebhookSecret, logger)
 			commits, total, err := proc.ListRecentCommits(context.Background(), userID, 10, 20)
 
 			if tt.wantErr != nil {
@@ -693,7 +693,7 @@ func TestGitHubProcessor_GetCommit(t *testing.T) {
 			mockStore := NewMockGitHubStore(ctrl)
 			tt.mocks(mockStore)
 
-			proc := New(mockStore, testWebhookSecret, logger)
+			proc := New(mockStore, nil, testWebhookSecret, logger)
 			got, err := proc.GetCommit(context.Background(), userID, commitID)
 
 			if tt.wantErr != nil {
@@ -819,7 +819,7 @@ func TestGitHubProcessor_GetCommit_RewritesCaptureURLs(t *testing.T) {
 			mockStore.EXPECT().GetGitHubCommitByIDForUser(gomock.Any(), userID, commitID).
 				Return(store.GitHubCommit{ID: commitID, CaptureOutput: tt.output(t)}, nil)
 
-			proc := New(mockStore, testWebhookSecret, logger)
+			proc := New(mockStore, nil, testWebhookSecret, logger)
 			proc.SetURLSigner(mockSigner)
 
 			got, err := proc.GetCommit(context.Background(), userID, commitID)
@@ -933,7 +933,7 @@ func TestGitHubProcessor_CompleteOAuth(t *testing.T) {
 			mockClient := NewMockGitHubClient(ctrl)
 			tt.mocks(mockStore, mockClient)
 
-			proc := NewWithOAuth(mockStore, mockClient, NewMockEventPublisher(ctrl), testWebhookSecret, "client-id", "http://localhost", logger)
+			proc := NewWithOAuth(mockStore, mockClient, NewMockOutboxWriter(ctrl), testWebhookSecret, "client-id", "http://localhost", logger)
 			tt.setup(&proc)
 
 			_, err := proc.CompleteOAuth(context.Background(), tt.state, tt.code)
@@ -972,7 +972,7 @@ func TestGitHubProcessor_InitOAuth(t *testing.T) {
 			ctrl := gomock.NewController(t)
 			mockStore := NewMockGitHubStore(ctrl)
 
-			proc := NewWithOAuth(mockStore, NewMockGitHubClient(ctrl), NewMockEventPublisher(ctrl), testWebhookSecret, "test-client-id", "http://localhost", logger)
+			proc := NewWithOAuth(mockStore, NewMockGitHubClient(ctrl), NewMockOutboxWriter(ctrl), testWebhookSecret, "test-client-id", "http://localhost", logger)
 			url, err := proc.InitOAuth(context.Background(), userID)
 
 			if tt.wantErr != nil {
@@ -992,10 +992,14 @@ func expiresInFuture() time.Time {
 	return time.Now().Add(10 * time.Minute)
 }
 
+// testCaptureAccountID is the account of every repo that makeRepo builds.
+var testCaptureAccountID = uuid.New()
+
 // makeRepo builds a minimal store.GitHubRepo for enqueueCaptureRequests tests.
 func makeRepo(connID uuid.UUID) store.GitHubRepo {
 	return store.GitHubRepo{
 		ID:           uuid.New(),
+		AccountID:    testCaptureAccountID,
 		ConnectionID: connID,
 		Owner:        "alice",
 		Name:         "myrepo",
@@ -1018,7 +1022,7 @@ func TestGitHubProcessor_EnqueueCaptureRequests(t *testing.T) {
 	tests := []struct {
 		name    string
 		commits func(repo store.GitHubRepo) []store.GitHubCommit
-		mocks   func(s *MockGitHubStore, c *MockGitHubClient, p *MockEventPublisher, connID uuid.UUID, repo store.GitHubRepo)
+		mocks   func(s *MockGitHubStore, c *MockGitHubClient, p *MockOutboxWriter, connID uuid.UUID, repo store.GitHubRepo)
 		// classifierMocks, when non-nil, wires a MockCommitClassifier into
 		// the processor with the given expectations. Leave nil to exercise
 		// the unfiltered path.
@@ -1042,36 +1046,22 @@ func TestGitHubProcessor_EnqueueCaptureRequests(t *testing.T) {
 			commits: func(repo store.GitHubRepo) []store.GitHubCommit {
 				return []store.GitHubCommit{makeCommit("abc123", "feat: add thing")}
 			},
-			mocks: func(s *MockGitHubStore, c *MockGitHubClient, p *MockEventPublisher, connID uuid.UUID, repo store.GitHubRepo) {
+			mocks: func(s *MockGitHubStore, c *MockGitHubClient, p *MockOutboxWriter, connID uuid.UUID, repo store.GitHubRepo) {
 				s.EXPECT().GetGitHubConnectionByID(gomock.Any(), connID).
 					Return(store.GitHubConnection{ID: connID, AccessToken: "tok"}, nil)
 				c.EXPECT().GetRepoReadme(gomock.Any(), "tok", "alice", "myrepo").
 					Return("# My App\n\nSee it live at https://myapp.example.com for details.", nil)
 				c.EXPECT().GetCommitDiff(gomock.Any(), "tok", "alice", "myrepo", "abc123").
 					Return("diff --git a/webapp/src/App.tsx b/webapp/src/App.tsx\n+added line", nil)
-				p.EXPECT().Publish(gomock.Any(), TopicCaptureRequests, gomock.Any(), gomock.AssignableToTypeOf(CaptureRequest{})).
-					DoAndReturn(func(_ context.Context, _ string, _ string, payload any) error {
-						req := payload.(CaptureRequest)
-						if req.Diff != "diff --git a/webapp/src/App.tsx b/webapp/src/App.tsx\n+added line" {
-							t.Errorf("unexpected Diff: %q", req.Diff)
-						}
-						if req.AppURL != "https://myapp.example.com" {
-							t.Errorf("unexpected AppURL: %q", req.AppURL)
-						}
-						if req.Message != "feat: add thing" {
-							t.Errorf("unexpected Message: %q", req.Message)
-						}
-						if req.SHA != "abc123" {
-							t.Errorf("unexpected SHA: %q", req.SHA)
-						}
-						if req.Owner != "alice" {
-							t.Errorf("unexpected Owner: %q", req.Owner)
-						}
-						if req.Repo != "myrepo" {
-							t.Errorf("unexpected Repo: %q", req.Repo)
-						}
-						return nil
-					})
+				expectCaptureInsert(t, p, func(req CaptureRequest) {
+					assert.Equal(t, "diff --git a/webapp/src/App.tsx b/webapp/src/App.tsx\n+added line", req.Diff)
+					assert.Equal(t, "https://myapp.example.com", req.AppURL)
+					assert.Equal(t, "feat: add thing", req.Message)
+					assert.Equal(t, "abc123", req.SHA)
+					assert.Equal(t, "alice", req.Owner)
+					assert.Equal(t, "myrepo", req.Repo)
+					assert.True(t, req.TwoPass)
+				})
 			},
 		},
 		{
@@ -1082,7 +1072,7 @@ func TestGitHubProcessor_EnqueueCaptureRequests(t *testing.T) {
 			commits: func(repo store.GitHubRepo) []store.GitHubCommit {
 				return []store.GitHubCommit{makeCommit("be0001", "chore: tweak backend logger")}
 			},
-			mocks: func(s *MockGitHubStore, c *MockGitHubClient, p *MockEventPublisher, connID uuid.UUID, repo store.GitHubRepo) {
+			mocks: func(s *MockGitHubStore, c *MockGitHubClient, p *MockOutboxWriter, connID uuid.UUID, repo store.GitHubRepo) {
 				s.EXPECT().GetGitHubConnectionByID(gomock.Any(), connID).
 					Return(store.GitHubConnection{ID: connID, AccessToken: "tok"}, nil)
 				c.EXPECT().GetRepoReadme(gomock.Any(), "tok", "alice", "myrepo").
@@ -1114,10 +1104,11 @@ func TestGitHubProcessor_EnqueueCaptureRequests(t *testing.T) {
 			commits: func(repo store.GitHubRepo) []store.GitHubCommit {
 				return []store.GitHubCommit{makeCommit("def456", "fix: bug")}
 			},
-			mocks: func(s *MockGitHubStore, c *MockGitHubClient, p *MockEventPublisher, connID uuid.UUID, repo store.GitHubRepo) {
+			mocks: func(s *MockGitHubStore, c *MockGitHubClient, p *MockOutboxWriter, connID uuid.UUID, repo store.GitHubRepo) {
 				s.EXPECT().GetGitHubConnectionByID(gomock.Any(), connID).
 					Return(store.GitHubConnection{}, errors.New("db exploded"))
-				// No GetRepoReadme, no GetCommitDiff, no Publish — strict controller
+				s.EXPECT().UpdateGitHubCommitCapture(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil)
+				// No GetRepoReadme, no GetCommitDiff, no Insert — strict controller
 				// will fail the test if any of those are called.
 			},
 		},
@@ -1127,21 +1118,16 @@ func TestGitHubProcessor_EnqueueCaptureRequests(t *testing.T) {
 			commits: func(repo store.GitHubRepo) []store.GitHubCommit {
 				return []store.GitHubCommit{makeCommit("ghi789", "chore: update deps")}
 			},
-			mocks: func(s *MockGitHubStore, c *MockGitHubClient, p *MockEventPublisher, connID uuid.UUID, repo store.GitHubRepo) {
+			mocks: func(s *MockGitHubStore, c *MockGitHubClient, p *MockOutboxWriter, connID uuid.UUID, repo store.GitHubRepo) {
 				s.EXPECT().GetGitHubConnectionByID(gomock.Any(), connID).
 					Return(store.GitHubConnection{ID: connID, AccessToken: "tok"}, nil)
 				c.EXPECT().GetRepoReadme(gomock.Any(), "tok", "alice", "myrepo").
 					Return("https://myapp.example.com", nil)
 				c.EXPECT().GetCommitDiff(gomock.Any(), "tok", "alice", "myrepo", "ghi789").
 					Return("", errors.New("diff API error"))
-				p.EXPECT().Publish(gomock.Any(), TopicCaptureRequests, gomock.Any(), gomock.AssignableToTypeOf(CaptureRequest{})).
-					DoAndReturn(func(_ context.Context, _ string, _ string, payload any) error {
-						req := payload.(CaptureRequest)
-						if req.Diff != "" {
-							t.Errorf("expected empty Diff on diff error, got %q", req.Diff)
-						}
-						return nil
-					})
+				expectCaptureInsert(t, p, func(req CaptureRequest) {
+					assert.Empty(t, req.Diff)
+				})
 			},
 		},
 		{
@@ -1153,7 +1139,7 @@ func TestGitHubProcessor_EnqueueCaptureRequests(t *testing.T) {
 					makeCommit("sha-second", "second commit"),
 				}
 			},
-			mocks: func(s *MockGitHubStore, c *MockGitHubClient, p *MockEventPublisher, connID uuid.UUID, repo store.GitHubRepo) {
+			mocks: func(s *MockGitHubStore, c *MockGitHubClient, p *MockOutboxWriter, connID uuid.UUID, repo store.GitHubRepo) {
 				s.EXPECT().GetGitHubConnectionByID(gomock.Any(), connID).
 					Return(store.GitHubConnection{ID: connID, AccessToken: "tok"}, nil)
 				c.EXPECT().GetRepoReadme(gomock.Any(), "tok", "alice", "myrepo").
@@ -1162,9 +1148,8 @@ func TestGitHubProcessor_EnqueueCaptureRequests(t *testing.T) {
 					Return("", errors.New("timeout"))
 				c.EXPECT().GetCommitDiff(gomock.Any(), "tok", "alice", "myrepo", "sha-second").
 					Return("diff for second", nil)
-				// Both commits must reach Publish.
-				p.EXPECT().Publish(gomock.Any(), TopicCaptureRequests, gomock.Any(), gomock.AssignableToTypeOf(CaptureRequest{})).
-					Times(2)
+				// Both commits must reach Insert.
+				expectCaptureInsert(t, p, nil).Times(2)
 			},
 		},
 		{
@@ -1174,7 +1159,7 @@ func TestGitHubProcessor_EnqueueCaptureRequests(t *testing.T) {
 			commits: func(repo store.GitHubRepo) []store.GitHubCommit {
 				return []store.GitHubCommit{makeCommit("longsha", "big change")}
 			},
-			mocks: func(s *MockGitHubStore, c *MockGitHubClient, p *MockEventPublisher, connID uuid.UUID, repo store.GitHubRepo) {
+			mocks: func(s *MockGitHubStore, c *MockGitHubClient, p *MockOutboxWriter, connID uuid.UUID, repo store.GitHubRepo) {
 				longDiff := strings.Repeat("x", 50_000)
 				s.EXPECT().GetGitHubConnectionByID(gomock.Any(), connID).
 					Return(store.GitHubConnection{ID: connID, AccessToken: "tok"}, nil)
@@ -1182,18 +1167,11 @@ func TestGitHubProcessor_EnqueueCaptureRequests(t *testing.T) {
 					Return("App: https://myapp.example.com", nil)
 				c.EXPECT().GetCommitDiff(gomock.Any(), "tok", "alice", "myrepo", "longsha").
 					Return(longDiff, nil)
-				p.EXPECT().Publish(gomock.Any(), TopicCaptureRequests, gomock.Any(), gomock.AssignableToTypeOf(CaptureRequest{})).
-					DoAndReturn(func(_ context.Context, _ string, _ string, payload any) error {
-						req := payload.(CaptureRequest)
-						const wantSuffix = "\n… [truncated]"
-						const maxChars = 40_000
-						want := strings.Repeat("x", maxChars) + wantSuffix
-						if req.Diff != want {
-							t.Errorf("truncated diff mismatch: len=%d, suffix=%q",
-								len(req.Diff), req.Diff[len(req.Diff)-len(wantSuffix):])
-						}
-						return nil
-					})
+				expectCaptureInsert(t, p, func(req CaptureRequest) {
+					const wantSuffix = "\n… [truncated]"
+					const maxChars = 40_000
+					assert.Equal(t, strings.Repeat("x", maxChars)+wantSuffix, req.Diff)
+				})
 			},
 		},
 		{
@@ -1203,7 +1181,7 @@ func TestGitHubProcessor_EnqueueCaptureRequests(t *testing.T) {
 			commits: func(repo store.GitHubRepo) []store.GitHubCommit {
 				return []store.GitHubCommit{makeCommit("skipsha", "chore: bump lockfile")}
 			},
-			mocks: func(s *MockGitHubStore, c *MockGitHubClient, p *MockEventPublisher, connID uuid.UUID, repo store.GitHubRepo) {
+			mocks: func(s *MockGitHubStore, c *MockGitHubClient, p *MockOutboxWriter, connID uuid.UUID, repo store.GitHubRepo) {
 				s.EXPECT().GetGitHubConnectionByID(gomock.Any(), connID).
 					Return(store.GitHubConnection{ID: connID, AccessToken: "tok"}, nil)
 				c.EXPECT().GetRepoReadme(gomock.Any(), "tok", "alice", "myrepo").Return("App: https://myapp.example.com", nil)
@@ -1226,14 +1204,15 @@ func TestGitHubProcessor_EnqueueCaptureRequests(t *testing.T) {
 			commits: func(repo store.GitHubRepo) []store.GitHubCommit {
 				return []store.GitHubCommit{makeCommit("failopensha", "feat: add thing")}
 			},
-			mocks: func(s *MockGitHubStore, c *MockGitHubClient, p *MockEventPublisher, connID uuid.UUID, repo store.GitHubRepo) {
+			mocks: func(s *MockGitHubStore, c *MockGitHubClient, p *MockOutboxWriter, connID uuid.UUID, repo store.GitHubRepo) {
 				s.EXPECT().GetGitHubConnectionByID(gomock.Any(), connID).
 					Return(store.GitHubConnection{ID: connID, AccessToken: "tok"}, nil)
 				c.EXPECT().GetRepoReadme(gomock.Any(), "tok", "alice", "myrepo").Return("App: https://myapp.example.com", nil)
 				c.EXPECT().GetCommitDiff(gomock.Any(), "tok", "alice", "myrepo", "failopensha").
 					Return("real diff", nil)
-				p.EXPECT().Publish(gomock.Any(), TopicCaptureRequests, gomock.Any(), gomock.AssignableToTypeOf(CaptureRequest{})).
-					Return(nil)
+				expectCaptureInsert(t, p, func(req CaptureRequest) {
+					assert.Equal(t, "real diff", req.Diff)
+				})
 			},
 			classifierMocks: func(cl *MockCommitClassifier, s *MockGitHubStore) {
 				cl.EXPECT().Classify(gomock.Any(), "feat: add thing", "real diff").
@@ -1249,14 +1228,15 @@ func TestGitHubProcessor_EnqueueCaptureRequests(t *testing.T) {
 			commits: func(repo store.GitHubRepo) []store.GitHubCommit {
 				return []store.GitHubCommit{makeCommit("keepsha", "feat: new pricing page")}
 			},
-			mocks: func(s *MockGitHubStore, c *MockGitHubClient, p *MockEventPublisher, connID uuid.UUID, repo store.GitHubRepo) {
+			mocks: func(s *MockGitHubStore, c *MockGitHubClient, p *MockOutboxWriter, connID uuid.UUID, repo store.GitHubRepo) {
 				s.EXPECT().GetGitHubConnectionByID(gomock.Any(), connID).
 					Return(store.GitHubConnection{ID: connID, AccessToken: "tok"}, nil)
 				c.EXPECT().GetRepoReadme(gomock.Any(), "tok", "alice", "myrepo").Return("App: https://myapp.example.com", nil)
 				c.EXPECT().GetCommitDiff(gomock.Any(), "tok", "alice", "myrepo", "keepsha").
 					Return("pricing diff", nil)
-				p.EXPECT().Publish(gomock.Any(), TopicCaptureRequests, gomock.Any(), gomock.AssignableToTypeOf(CaptureRequest{})).
-					Return(nil)
+				expectCaptureInsert(t, p, func(req CaptureRequest) {
+					assert.Equal(t, "pricing diff", req.Diff)
+				})
 			},
 			classifierMocks: func(cl *MockCommitClassifier, s *MockGitHubStore) {
 				cl.EXPECT().Classify(gomock.Any(), "feat: new pricing page", "pricing diff").
@@ -1272,12 +1252,13 @@ func TestGitHubProcessor_EnqueueCaptureRequests(t *testing.T) {
 			commits: func(repo store.GitHubRepo) []store.GitHubCommit {
 				return []store.GitHubCommit{makeCommit("readme-err-sha", "add feature")}
 			},
-			mocks: func(s *MockGitHubStore, c *MockGitHubClient, p *MockEventPublisher, connID uuid.UUID, repo store.GitHubRepo) {
+			mocks: func(s *MockGitHubStore, c *MockGitHubClient, p *MockOutboxWriter, connID uuid.UUID, repo store.GitHubRepo) {
 				s.EXPECT().GetGitHubConnectionByID(gomock.Any(), connID).
 					Return(store.GitHubConnection{ID: connID, AccessToken: "tok"}, nil)
 				c.EXPECT().GetRepoReadme(gomock.Any(), "tok", "alice", "myrepo").
 					Return("", errors.New("readme not found"))
-				// No GetCommitDiff, no Publish — strict controller fails if called.
+				s.EXPECT().UpdateGitHubCommitCapture(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil)
+				// No GetCommitDiff, no Insert — strict controller fails if called.
 			},
 		},
 		{
@@ -1287,12 +1268,13 @@ func TestGitHubProcessor_EnqueueCaptureRequests(t *testing.T) {
 			commits: func(repo store.GitHubRepo) []store.GitHubCommit {
 				return []store.GitHubCommit{makeCommit("no-app-sha", "add feature")}
 			},
-			mocks: func(s *MockGitHubStore, c *MockGitHubClient, p *MockEventPublisher, connID uuid.UUID, repo store.GitHubRepo) {
+			mocks: func(s *MockGitHubStore, c *MockGitHubClient, p *MockOutboxWriter, connID uuid.UUID, repo store.GitHubRepo) {
 				s.EXPECT().GetGitHubConnectionByID(gomock.Any(), connID).
 					Return(store.GitHubConnection{ID: connID, AccessToken: "tok"}, nil)
 				c.EXPECT().GetRepoReadme(gomock.Any(), "tok", "alice", "myrepo").
 					Return("# Project\n\nSee docs at https://docs.example.com for details.", nil)
-				// No GetCommitDiff, no Publish — strict controller fails if called.
+				s.EXPECT().UpdateGitHubCommitCapture(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil)
+				// No GetCommitDiff, no Insert — strict controller fails if called.
 			},
 		},
 		{
@@ -1310,7 +1292,7 @@ func TestGitHubProcessor_EnqueueCaptureRequests(t *testing.T) {
 			commits: func(repo store.GitHubRepo) []store.GitHubCommit {
 				return []store.GitHubCommit{makeCommit("sb001", "feat: restyle button")}
 			},
-			mocks: func(s *MockGitHubStore, c *MockGitHubClient, p *MockEventPublisher, connID uuid.UUID, repo store.GitHubRepo) {
+			mocks: func(s *MockGitHubStore, c *MockGitHubClient, p *MockOutboxWriter, connID uuid.UUID, repo store.GitHubRepo) {
 				s.EXPECT().GetGitHubConnectionByID(gomock.Any(), connID).
 					Return(store.GitHubConnection{ID: connID, AccessToken: "tok"}, nil)
 				c.EXPECT().GetRepoReadme(gomock.Any(), "tok", "alice", "myrepo").
@@ -1318,20 +1300,11 @@ func TestGitHubProcessor_EnqueueCaptureRequests(t *testing.T) {
 				c.EXPECT().GetCommitDiff(gomock.Any(), "tok", "alice", "myrepo", "sb001").
 					Return("diff --git a/webapp/src/proto-design-system/components/primitives/Button/Button.tsx "+
 						"b/webapp/src/proto-design-system/components/primitives/Button/Button.tsx\n+restyled", nil)
-				p.EXPECT().Publish(gomock.Any(), TopicCaptureRequests, gomock.Any(), gomock.AssignableToTypeOf(CaptureRequest{})).
-					DoAndReturn(func(_ context.Context, _ string, _ string, payload any) error {
-						req := payload.(CaptureRequest)
-						if len(req.StoryIDs) != 1 || req.StoryIDs[0] != "primitives-button--default" {
-							t.Errorf("unexpected StoryIDs: %v", req.StoryIDs)
-						}
-						if req.StorybookURL != "https://sb.example.com" {
-							t.Errorf("unexpected StorybookURL: %q", req.StorybookURL)
-						}
-						if req.StoryComponents["primitives-button--default"] != "Button" {
-							t.Errorf("unexpected StoryComponents: %v", req.StoryComponents)
-						}
-						return nil
-					})
+				expectCaptureInsert(t, p, func(req CaptureRequest) {
+					assert.Equal(t, []string{"primitives-button--default"}, req.StoryIDs)
+					assert.Equal(t, "https://sb.example.com", req.StorybookURL)
+					assert.Equal(t, "Button", req.StoryComponents["primitives-button--default"])
+				})
 			},
 			storybookMocks: func(sc *MockStorybookClient) {
 				sc.EXPECT().FetchIndex(gomock.Any(), "https://sb.example.com").Return(storybookclient.Index{
@@ -1354,7 +1327,7 @@ func TestGitHubProcessor_EnqueueCaptureRequests(t *testing.T) {
 			commits: func(repo store.GitHubRepo) []store.GitHubCommit {
 				return []store.GitHubCommit{makeCommit("sbrd001", "feat(badge): add pulse ring")}
 			},
-			mocks: func(s *MockGitHubStore, c *MockGitHubClient, p *MockEventPublisher, connID uuid.UUID, repo store.GitHubRepo) {
+			mocks: func(s *MockGitHubStore, c *MockGitHubClient, p *MockOutboxWriter, connID uuid.UUID, repo store.GitHubRepo) {
 				s.EXPECT().GetGitHubConnectionByID(gomock.Any(), connID).
 					Return(store.GitHubConnection{ID: connID, AccessToken: "tok"}, nil)
 				c.EXPECT().GetRepoReadme(gomock.Any(), "tok", "alice", "myrepo").
@@ -1362,20 +1335,11 @@ func TestGitHubProcessor_EnqueueCaptureRequests(t *testing.T) {
 				c.EXPECT().GetCommitDiff(gomock.Any(), "tok", "alice", "myrepo", "sbrd001").
 					Return("diff --git a/webapp/src/proto-design-system/components/primitives/Badge/Badge.tsx "+
 						"b/webapp/src/proto-design-system/components/primitives/Badge/Badge.tsx\n+pulse", nil)
-				p.EXPECT().Publish(gomock.Any(), TopicCaptureRequests, gomock.Any(), gomock.AssignableToTypeOf(CaptureRequest{})).
-					DoAndReturn(func(_ context.Context, _ string, _ string, payload any) error {
-						req := payload.(CaptureRequest)
-						if req.AppURL != "https://myapp.example.com" {
-							t.Errorf("unexpected AppURL: %q", req.AppURL)
-						}
-						if len(req.StoryIDs) != 1 || req.StoryIDs[0] != "primitives-badge--default" {
-							t.Errorf("unexpected StoryIDs: %v", req.StoryIDs)
-						}
-						if req.StorybookURL != "https://ui.protoapp.xyz" {
-							t.Errorf("unexpected StorybookURL: %q", req.StorybookURL)
-						}
-						return nil
-					})
+				expectCaptureInsert(t, p, func(req CaptureRequest) {
+					assert.Equal(t, "https://myapp.example.com", req.AppURL)
+					assert.Equal(t, []string{"primitives-badge--default"}, req.StoryIDs)
+					assert.Equal(t, "https://ui.protoapp.xyz", req.StorybookURL)
+				})
 			},
 			storybookMocks: func(sc *MockStorybookClient) {
 				sc.EXPECT().FetchIndex(gomock.Any(), "https://ui.protoapp.xyz").Return(storybookclient.Index{
@@ -1397,27 +1361,18 @@ func TestGitHubProcessor_EnqueueCaptureRequests(t *testing.T) {
 			commits: func(repo store.GitHubRepo) []store.GitHubCommit {
 				return []store.GitHubCommit{makeCommit("nosb001", "feat: add thing")}
 			},
-			mocks: func(s *MockGitHubStore, c *MockGitHubClient, p *MockEventPublisher, connID uuid.UUID, repo store.GitHubRepo) {
+			mocks: func(s *MockGitHubStore, c *MockGitHubClient, p *MockOutboxWriter, connID uuid.UUID, repo store.GitHubRepo) {
 				s.EXPECT().GetGitHubConnectionByID(gomock.Any(), connID).
 					Return(store.GitHubConnection{ID: connID, AccessToken: "tok"}, nil)
 				c.EXPECT().GetRepoReadme(gomock.Any(), "tok", "alice", "myrepo").
 					Return("App: https://myapp.example.com", nil)
 				c.EXPECT().GetCommitDiff(gomock.Any(), "tok", "alice", "myrepo", "nosb001").
 					Return("diff --git a/webapp/src/App.tsx b/webapp/src/App.tsx\n+added line", nil)
-				p.EXPECT().Publish(gomock.Any(), TopicCaptureRequests, gomock.Any(), gomock.AssignableToTypeOf(CaptureRequest{})).
-					DoAndReturn(func(_ context.Context, _ string, _ string, payload any) error {
-						req := payload.(CaptureRequest)
-						if len(req.StoryIDs) != 0 {
-							t.Errorf("expected empty StoryIDs, got %v", req.StoryIDs)
-						}
-						if req.StorybookURL != "" {
-							t.Errorf("expected empty StorybookURL, got %q", req.StorybookURL)
-						}
-						if len(req.StoryComponents) != 0 {
-							t.Errorf("expected empty StoryComponents, got %v", req.StoryComponents)
-						}
-						return nil
-					})
+				expectCaptureInsert(t, p, func(req CaptureRequest) {
+					assert.Empty(t, req.StoryIDs)
+					assert.Empty(t, req.StorybookURL)
+					assert.Empty(t, req.StoryComponents)
+				})
 			},
 			// No storybookMocks — repo has no StorybookURL/ComponentGlobs
 			// (default makeRepo fixture), so resolveStoryIDs must short-circuit
@@ -1431,7 +1386,7 @@ func TestGitHubProcessor_EnqueueCaptureRequests(t *testing.T) {
 			ctrl := gomock.NewController(t)
 			mockStore := NewMockGitHubStore(ctrl)
 			mockClient := NewMockGitHubClient(ctrl)
-			mockPublisher := NewMockEventPublisher(ctrl)
+			mockOutbox := NewMockOutboxWriter(ctrl)
 
 			connID := uuid.New()
 			repo := makeRepo(connID)
@@ -1440,9 +1395,9 @@ func TestGitHubProcessor_EnqueueCaptureRequests(t *testing.T) {
 			}
 			commits := tt.commits(repo)
 
-			tt.mocks(mockStore, mockClient, mockPublisher, connID, repo)
+			tt.mocks(mockStore, mockClient, mockOutbox, connID, repo)
 
-			proc := NewWithOAuth(mockStore, mockClient, mockPublisher, testWebhookSecret, "client-id", "http://localhost", logger)
+			proc := NewWithOAuth(mockStore, mockClient, mockOutbox, testWebhookSecret, "client-id", "http://localhost", logger)
 			if tt.classifierMocks != nil {
 				mockClassifier := NewMockCommitClassifier(ctrl)
 				tt.classifierMocks(mockClassifier, mockStore)

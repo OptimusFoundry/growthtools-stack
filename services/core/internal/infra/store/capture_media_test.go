@@ -66,7 +66,9 @@ func TestStore_GetGitHubCommitForDraftByPostID(t *testing.T) {
 		Status: PostStatusDraft, MediaIDs: UUIDArray{}, Tags: StringArray{}, Source: "github_event",
 	})
 	require.NoError(t, err)
-	require.NoError(t, s.UpdateGitHubCommitPostID(ctx, commit.ID, post.ID))
+	linked, err := s.UpdateGitHubCommitPostID(ctx, commit.ID, post.ID)
+	require.NoError(t, err)
+	require.True(t, linked)
 
 	t.Run("finds the commit for its post", func(t *testing.T) {
 		t.Parallel()

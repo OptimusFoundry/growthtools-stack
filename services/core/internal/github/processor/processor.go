@@ -14,6 +14,7 @@ import (
 	githubclient "meerkat/services/core/internal/infra/clients/github"
 	storybookclient "meerkat/services/core/internal/infra/clients/storybook"
 	"meerkat/services/core/internal/infra/store"
+	"meerkat/services/core/internal/outbox"
 
 	"github.com/google/uuid"
 )
@@ -64,7 +65,7 @@ type GitHubStore interface {
 	MarkGitHubCommitCaptureRequested(ctx context.Context, commitID uuid.UUID) (bool, error)
 	ResetGitHubCommitCapture(ctx context.Context, commitID uuid.UUID) error
 	UpdateGitHubCommitCapture(ctx context.Context, commitID uuid.UUID, captureOutput json.RawMessage) error
-	UpdateGitHubCommitPostID(ctx context.Context, commitID, postID uuid.UUID) error
+	UpdateGitHubCommitPostID(ctx context.Context, commitID, postID uuid.UUID) (linked bool, err error)
 	ListGitHubCommitsByConnection(ctx context.Context, connectionID uuid.UUID, limit, offset int) ([]store.GitHubCommitSummary, error)
 	CountGitHubCommitsByConnection(ctx context.Context, connectionID uuid.UUID) (int, error)
 	GetGitHubCommitByIDForUser(ctx context.Context, userID, commitID uuid.UUID) (store.GitHubCommit, error)
@@ -107,10 +108,9 @@ type StorybookClient interface {
 	FetchIndex(ctx context.Context, baseURL string) (storybookclient.Index, error)
 }
 
-// EventPublisher is the Kafka producer dependency (post and github both
-// already use this shape elsewhere in the codebase).
-type EventPublisher interface {
-	Publish(ctx context.Context, topic, key string, payload any) error
+// OutboxWriter writes events to the outbox in one transaction.
+type OutboxWriter interface {
+	Insert(ctx context.Context, events ...outbox.Event) error
 }
 
 // URLSigner turns a private storage key into a time-limited URL the browser
@@ -130,7 +130,7 @@ type oauthStateEntry struct {
 type GitHubProcessor struct {
 	store           GitHubStore
 	githubClient    GitHubClient
-	publisher       EventPublisher
+	outbox          OutboxWriter
 	urlSigner       URLSigner
 	classifier      CommitClassifier
 	storybookClient StorybookClient
@@ -173,9 +173,11 @@ func (p *GitHubProcessor) SetStorybookClient(c StorybookClient) {
 	p.storybookClient = c
 }
 
-func New(store GitHubStore, webhookSecret string, logger *observability.Logger) GitHubProcessor {
+// New creates a GitHubProcessor without OAuth. outboxWriter receives each capture request.
+func New(store GitHubStore, outboxWriter OutboxWriter, webhookSecret string, logger *observability.Logger) GitHubProcessor {
 	return GitHubProcessor{
 		store:         store,
+		outbox:        outboxWriter,
 		webhookSecret: webhookSecret,
 		oauthStates:   &sync.Map{},
 		logger:        logger,
@@ -183,12 +185,11 @@ func New(store GitHubStore, webhookSecret string, logger *observability.Logger) 
 }
 
 // NewWithOAuth creates a GitHubProcessor with OAuth and webhook capabilities.
-// publisher may be nil; when nil, commits are persisted but no capture is
-// enqueued — useful in tests and local dev without Kafka.
+// outboxWriter receives each capture request.
 func NewWithOAuth(
 	store GitHubStore,
 	githubClient GitHubClient,
-	publisher EventPublisher,
+	outboxWriter OutboxWriter,
 	webhookSecret string,
 	oauthClientID string,
 	webAppHost string,
@@ -197,7 +198,7 @@ func NewWithOAuth(
 	return GitHubProcessor{
 		store:         store,
 		githubClient:  githubClient,
-		publisher:     publisher,
+		outbox:        outboxWriter,
 		webhookSecret: webhookSecret,
 		oauthClientID: oauthClientID,
 		webAppHost:    webAppHost,

@@ -2,14 +2,14 @@ package workers
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 
+	"meerkat/platform/kafka"
 	"meerkat/platform/observability"
-	"meerkat/services/core/internal/infra/clients/kafka"
 	"meerkat/services/core/internal/infra/store"
 	"meerkat/services/core/internal/platform/adapters"
+	"meerkat/services/core/internal/workers/consume"
 
 	"github.com/google/uuid"
 )
@@ -21,17 +21,31 @@ type AnalyticsCollectEvent struct {
 	Platform       string    `json:"platform"`
 }
 
+// Validate refuses a nil account_id, a nil platform_post_id and an empty platform.
+func (e AnalyticsCollectEvent) Validate() error {
+	if e.AccountID == uuid.Nil {
+		return errors.New("account_id is nil")
+	}
+	if e.PlatformPostID == uuid.Nil {
+		return errors.New("platform_post_id is nil")
+	}
+	if e.Platform == "" {
+		return errors.New("platform is empty")
+	}
+	return nil
+}
+
 // AnalyticsStore defines store operations needed by the analytics worker
 type AnalyticsStore interface {
 	GetPlatformPostByID(ctx context.Context, id uuid.UUID) (store.PlatformPost, error)
+	GetPlatformPostOwner(ctx context.Context, platformPostID uuid.UUID) (store.PlatformPostOwner, error)
 	ListPlatformConnectionsByAccount(ctx context.Context, accountID uuid.UUID) ([]store.PlatformConnection, error)
 	RecordPostAnalytics(ctx context.Context, params store.RecordPostAnalyticsParams) (store.PostAnalytics, error)
 	MarkPlatformPostAnalyticsUnavailable(ctx context.Context, id uuid.UUID) error
 }
 
-// AnalyticsWorker consumes analytics.collect events and pulls metrics from platforms
+// AnalyticsWorker processes analytics.collect events and pulls metrics from platforms
 type AnalyticsWorker struct {
-	consumer       *kafka.Consumer
 	store          AnalyticsStore
 	registry       *adapters.AdapterRegistry
 	tokenRefresher TokenRefresher
@@ -39,36 +53,50 @@ type AnalyticsWorker struct {
 }
 
 // NewAnalyticsWorker creates a new analytics collection worker
-func NewAnalyticsWorker(brokers, groupID string, analyticsStore AnalyticsStore, registry *adapters.AdapterRegistry, tokenRefresher TokenRefresher, logger *observability.Logger) *AnalyticsWorker {
-	w := &AnalyticsWorker{
+func NewAnalyticsWorker(analyticsStore AnalyticsStore, registry *adapters.AdapterRegistry, tokenRefresher TokenRefresher, logger *observability.Logger) *AnalyticsWorker {
+	return &AnalyticsWorker{
 		store:          analyticsStore,
 		registry:       registry,
 		tokenRefresher: tokenRefresher,
 		logger:         logger,
 	}
-
-	w.consumer = kafka.NewConsumer(brokers, groupID, "analytics.collect", w.handle, logger)
-	return w
 }
 
-func (w *AnalyticsWorker) handle(ctx context.Context, key, value []byte) error {
-	var event AnalyticsCollectEvent
-	if err := json.Unmarshal(value, &event); err != nil {
-		return fmt.Errorf("failed to unmarshal analytics event: %w", err)
+// Process handles one analytics.collect envelope.
+func (w *AnalyticsWorker) Process(ctx context.Context, msg kafka.EventMessage) error {
+	event, err := consume.DecodeData[AnalyticsCollectEvent](msg)
+	if err != nil {
+		return err
 	}
 
 	ctx = observability.WithFields(ctx,
+		observability.Field{Key: "event_type", Value: "analytics.collect"},
 		observability.Field{Key: "platform_post_id", Value: event.PlatformPostID.String()},
+		observability.Field{Key: "account_id", Value: event.AccountID.String()},
 		observability.Field{Key: "platform", Value: event.Platform},
 	)
 
 	w.logger.Info(ctx, fmt.Sprintf("collecting analytics for platform post %s on %s", event.PlatformPostID, event.Platform))
 
-	// Get the platform post to find the platform-specific post ID
+	row, err := w.store.GetPlatformPostOwner(ctx, event.PlatformPostID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return fmt.Errorf("%w: platform post has no live owner row: %w", consume.ErrMalformed, err)
+		}
+		return fmt.Errorf("get platform post owner: %w", err)
+	}
+	if row.AccountID != event.AccountID || row.Platform != event.Platform {
+		return fmt.Errorf("%w: event owner differs from the platform post row", consume.ErrMalformed)
+	}
+	event.AccountID = row.AccountID
+	event.Platform = row.Platform
+
 	pp, err := w.store.GetPlatformPostByID(ctx, event.PlatformPostID)
 	if err != nil {
-		w.logger.Error(ctx, "failed to get platform post for analytics", err)
-		return nil
+		if errors.Is(err, store.ErrNotFound) {
+			return fmt.Errorf("platform post not found: %w: %w", consume.ErrAlreadyDone, err)
+		}
+		return fmt.Errorf("get platform post for analytics: %w", err)
 	}
 
 	if pp.PlatformPostID == nil || *pp.PlatformPostID == "" {
@@ -76,11 +104,9 @@ func (w *AnalyticsWorker) handle(ctx context.Context, key, value []byte) error {
 		return nil
 	}
 
-	// Get platform connection for auth
 	connections, err := w.store.ListPlatformConnectionsByAccount(ctx, event.AccountID)
 	if err != nil {
-		w.logger.Error(ctx, "failed to list connections for analytics", err)
-		return nil
+		return fmt.Errorf("list connections for analytics: %w", err)
 	}
 
 	var conn store.PlatformConnection
@@ -97,7 +123,6 @@ func (w *AnalyticsWorker) handle(ctx context.Context, key, value []byte) error {
 		return nil
 	}
 
-	// Ensure tokens are fresh before fetching analytics
 	if w.tokenRefresher != nil {
 		refreshed, refreshErr := w.tokenRefresher.EnsureFreshConnection(ctx, conn)
 		if refreshErr != nil {
@@ -107,7 +132,6 @@ func (w *AnalyticsWorker) handle(ctx context.Context, key, value []byte) error {
 		conn = refreshed
 	}
 
-	// Get adapter and fetch engagement
 	adapter, err := w.registry.Get(event.Platform)
 	if err != nil {
 		w.logger.Error(ctx, fmt.Sprintf("adapter not found for platform %s, skipping analytics", event.Platform), err)
@@ -127,7 +151,6 @@ func (w *AnalyticsWorker) handle(ctx context.Context, key, value []byte) error {
 		return nil
 	}
 
-	// Record analytics
 	_, err = w.store.RecordPostAnalytics(ctx, store.RecordPostAnalyticsParams{
 		PlatformPostID: event.PlatformPostID,
 		Platform:       event.Platform,
@@ -138,17 +161,11 @@ func (w *AnalyticsWorker) handle(ctx context.Context, key, value []byte) error {
 		Clicks:         engagement.Clicks,
 	})
 	if err != nil {
-		w.logger.Error(ctx, "failed to record analytics", err)
-		return nil
+		return fmt.Errorf("record analytics: %w", err)
 	}
 
 	w.logger.Info(ctx, fmt.Sprintf("recorded analytics for %s: impressions=%d, likes=%d", event.Platform, engagement.Impressions, engagement.Likes))
-
 	return nil
-}
-
-func (w *AnalyticsWorker) Start(ctx context.Context) error {
-	return w.consumer.Start(ctx)
 }
 
 func (w *AnalyticsWorker) Name() string {

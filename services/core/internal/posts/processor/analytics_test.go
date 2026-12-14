@@ -128,7 +128,7 @@ func TestPostProcessor_GetPostAnalytics(t *testing.T) {
 			ctrl := gomock.NewController(t)
 			m := NewMockPostStore(ctrl)
 			tt.mock(m)
-			proc := New(m, NewMockEventPublisher(ctrl), logger)
+			proc := New(m, NewMockOutboxWriter(ctrl), logger)
 
 			got, err := proc.GetPostAnalytics(context.Background(), accountID, postID)
 			if tt.wantErr != nil {

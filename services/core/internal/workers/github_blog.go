@@ -2,13 +2,11 @@ package workers
 
 import (
 	"context"
-	"encoding/json"
-	"errors"
-	"fmt"
 
+	"meerkat/platform/kafka"
 	"meerkat/platform/observability"
 	githubProcessor "meerkat/services/core/internal/github/processor"
-	"meerkat/services/core/internal/infra/clients/kafka"
+	"meerkat/services/core/internal/workers/consume"
 
 	"github.com/google/uuid"
 )
@@ -18,46 +16,30 @@ type BlogGenerator interface {
 	GenerateBlogFromCommit(ctx context.Context, commitID uuid.UUID) error
 }
 
-// BlogGeneratorWorker consumes github.blog.generate events and invokes the
-// blog generator to turn a completed capture into a long-form draft blog
-// post. Mirrors DraftGeneratorWorker exactly — same swallowing behaviour
-// so Kafka doesn't retry AI failures indefinitely.
+// BlogGeneratorWorker processes github.blog.generate events and invokes the
+// blog generator to turn a completed capture into a long-form draft blog post.
 type BlogGeneratorWorker struct {
-	consumer  *kafka.Consumer
 	generator BlogGenerator
 	logger    *observability.Logger
 }
 
-// NewBlogGeneratorWorker wires a consumer for the blog-generate topic.
-func NewBlogGeneratorWorker(brokers, groupID string, generator BlogGenerator, logger *observability.Logger) *BlogGeneratorWorker {
-	w := &BlogGeneratorWorker{generator: generator, logger: logger}
-	w.consumer = kafka.NewConsumer(brokers, groupID, TopicBlogGenerate, w.handle, logger)
-	return w
+// NewBlogGeneratorWorker creates the blog generator adapter.
+func NewBlogGeneratorWorker(generator BlogGenerator, logger *observability.Logger) *BlogGeneratorWorker {
+	return &BlogGeneratorWorker{generator: generator, logger: logger}
 }
 
-func (w *BlogGeneratorWorker) handle(ctx context.Context, key, value []byte) error {
-	var event BlogGenerateEvent
-	if err := json.Unmarshal(value, &event); err != nil {
-		return fmt.Errorf("failed to unmarshal blog generate event: %w", err)
+// Process handles one github.blog.generate envelope.
+func (w *BlogGeneratorWorker) Process(ctx context.Context, msg kafka.EventMessage) error {
+	event, err := consume.DecodeData[BlogGenerateEvent](msg)
+	if err != nil {
+		return err
 	}
 	ctx = observability.WithFields(ctx,
+		observability.Field{Key: "event_type", Value: "github.blog.generate"},
 		observability.Field{Key: "commit_id", Value: event.CommitID.String()},
 	)
-	err := w.generator.GenerateBlogFromCommit(ctx, event.CommitID)
-	if err == nil {
-		return nil
-	}
-	if errors.Is(err, githubProcessor.ErrBlogGuardTripped) {
-		return nil
-	}
-	// Swallow other errors — the processor already logged; Kafka redelivery
-	// won't un-break an AI or GitHub-API failure.
-	return nil
-}
-
-// Start runs the consumer loop until ctx is cancelled.
-func (w *BlogGeneratorWorker) Start(ctx context.Context) error {
-	return w.consumer.Start(ctx)
+	err = w.generator.GenerateBlogFromCommit(ctx, event.CommitID)
+	return generationResult(ctx, w.logger, err, githubProcessor.ErrBlogGuardTripped)
 }
 
 // Name reports the worker name for the manager's log lines.

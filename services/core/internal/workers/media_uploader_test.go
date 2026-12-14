@@ -6,9 +6,13 @@ import (
 	"errors"
 	"testing"
 
+	"meerkat/platform/kafka"
 	"meerkat/platform/observability"
 	"meerkat/services/core/internal/infra/store"
+	"meerkat/services/core/internal/infra/topics"
+	"meerkat/services/core/internal/outbox"
 	"meerkat/services/core/internal/platform/adapters"
+	"meerkat/services/core/internal/workers/consume"
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
@@ -18,14 +22,15 @@ import (
 // uploadRun holds one MediaUploadWorker with the doubles that a case can change before it runs.
 type uploadRun struct {
 	store          *mockAsyncStore
-	pub            *mockEventPublisher
+	writer         *mockOutboxWriter
+	txCounter      *fakeTx
 	asyncAdapter   *mockAsyncAdapter
 	syncAdapter    *mockAdapter
 	useSyncAdapter bool
 	noAdapter      bool
 	tokenRefreshes int
 	refreshErr     error
-	payload        []byte
+	envelope       kafka.EventMessage
 
 	// claimResult is the result of the queued to uploading claim.
 	claimResult func() (store.PlatformPost, bool, error)
@@ -33,7 +38,7 @@ type uploadRun struct {
 	laterTransition func(params store.TransitionPlatformPostParams) (store.PlatformPost, bool, error)
 }
 
-func TestMediaUploadWorker_Handle(t *testing.T) {
+func TestMediaUploadWorker_Process(t *testing.T) {
 	t.Parallel()
 
 	logger := observability.NewLogger()
@@ -59,13 +64,17 @@ func TestMediaUploadWorker_Handle(t *testing.T) {
 		AttemptCount: 0,
 	}
 
-	newUploadRun := func() *uploadRun {
+	newUploadRun := func(t *testing.T) *uploadRun {
+		t.Helper()
 		run := &uploadRun{
 			store:        &mockAsyncStore{},
-			pub:          &mockEventPublisher{},
+			writer:       &mockOutboxWriter{},
+			txCounter:    &fakeTx{},
 			asyncAdapter: &mockAsyncAdapter{},
 			syncAdapter:  &mockAdapter{},
 		}
+		run.store.beginTx = run.txCounter.begin
+		run.store.getPlatformPostOwner = ownerReadOf(accountID, postID, "x")
 		run.claimResult = func() (store.PlatformPost, bool, error) { return claimedPP, true, nil }
 		run.store.getPostByID = func(_ context.Context, _, _ uuid.UUID) (store.Post, error) {
 			return store.Post{ID: postID, AccountID: accountID, Content: "parent content"}, nil
@@ -86,8 +95,7 @@ func TestMediaUploadWorker_Handle(t *testing.T) {
 			row := store.PlatformPost{ID: params.ID, PostID: postID, Platform: "x", Status: params.To}
 			return row, true, nil
 		}
-		b, _ := json.Marshal(asyncEvent{PlatformPostID: ppID, PostID: postID, AccountID: accountID})
-		run.payload = b
+		run.envelope = envelopeOf(t, "platform.publish.requested", accountID, asyncEvent{PlatformPostID: ppID, PostID: postID, AccountID: accountID})
 		return run
 	}
 
@@ -115,8 +123,18 @@ func TestMediaUploadWorker_Handle(t *testing.T) {
 				assert.Equal(t, store.PlatformPostStatusUploading, ready.From)
 				assert.Equal(t, store.PlatformPostStatusMediaReady, ready.To)
 				assert.JSONEq(t, `{"items":[]}`, string(ready.MediaHandle))
-				require.Len(t, run.pub.publishCalls, 1)
-				assert.Equal(t, TopicPlatformPublishReady, run.pub.publishCalls[0].Topic)
+				require.Len(t, run.writer.events, 1)
+				event := run.writer.events[0]
+				assert.Equal(t, topics.PlatformPublishReady, event.Topic)
+				assert.Equal(t, "platform.publish.ready", event.Type)
+				assert.Equal(t, ppID.String(), event.Key)
+				assert.Equal(t, accountID, event.AccountID)
+				data := payloadOf(t, event)
+				assert.Equal(t, ppID.String(), data["platform_post_id"])
+				assert.Equal(t, postID.String(), data["post_id"])
+				assert.Equal(t, accountID.String(), data["account_id"])
+				assert.Equal(t, int32(1), run.txCounter.commits.Load(), "the transition and the event commit together")
+				assert.Equal(t, int32(0), run.txCounter.rollbacks.Load())
 			},
 		},
 		{
@@ -132,7 +150,7 @@ func TestMediaUploadWorker_Handle(t *testing.T) {
 				assert.Equal(t, store.PlatformPostStatusUploading, parked.From)
 				assert.Equal(t, store.PlatformPostStatusAwaitingMedia, parked.To)
 				assert.JSONEq(t, `{"items":[]}`, string(parked.MediaHandle))
-				assert.Empty(t, run.pub.publishCalls, "no event for a parked row")
+				assert.Empty(t, run.writer.events, "no event for a parked row")
 			},
 		},
 		{
@@ -198,7 +216,7 @@ func TestMediaUploadWorker_Handle(t *testing.T) {
 			assertFn: func(t *testing.T, run *uploadRun) {
 				assert.Equal(t, 0, run.tokenRefreshes, "no token refresh")
 				assert.Equal(t, 0, run.asyncAdapter.startCalls, "no StartPublish call")
-				assert.Empty(t, run.pub.publishCalls, "no event")
+				assert.Empty(t, run.writer.events, "no event")
 				assert.Empty(t, run.store.updatePlatformPostStatusCalls, "no published write")
 				assert.Empty(t, run.store.failPlatformPostCalls, "no failed write")
 				assert.Empty(t, run.store.updatePostStatusCalls, "no parent update")
@@ -272,7 +290,7 @@ func TestMediaUploadWorker_Handle(t *testing.T) {
 			assertFn: func(t *testing.T, run *uploadRun) {
 				require.Len(t, run.store.transitionCalls, 2)
 				assert.Equal(t, store.PlatformPostStatusMediaReady, run.store.transitionCalls[1].To)
-				assert.Empty(t, run.pub.publishCalls, "no event")
+				assert.Empty(t, run.writer.events, "no event")
 				assert.Empty(t, run.store.failPlatformPostCalls, "no failed write")
 			},
 		},
@@ -332,7 +350,7 @@ func TestMediaUploadWorker_Handle(t *testing.T) {
 				assert.Equal(t, 1, call.AttemptCount)
 				assert.Contains(t, call.ErrorMessage, "no adapter for platform x")
 				assert.Equal(t, 0, run.asyncAdapter.startCalls, "no StartPublish call")
-				assert.Empty(t, run.pub.publishCalls, "no event")
+				assert.Empty(t, run.writer.events, "no event")
 			},
 		},
 		{
@@ -353,7 +371,7 @@ func TestMediaUploadWorker_Handle(t *testing.T) {
 				assert.Equal(t, 1, call.AttemptCount)
 				assert.Contains(t, call.ErrorMessage, "thread_segments")
 				assert.Equal(t, 0, run.asyncAdapter.startCalls, "no StartPublish call")
-				assert.Empty(t, run.pub.publishCalls, "no event")
+				assert.Empty(t, run.writer.events, "no event")
 			},
 		},
 		{
@@ -375,17 +393,7 @@ func TestMediaUploadWorker_Handle(t *testing.T) {
 				assert.Equal(t, 1, call.AttemptCount)
 				assert.Contains(t, call.ErrorMessage, errTransitionQuery.Error())
 				assert.Equal(t, 1, run.asyncAdapter.startCalls)
-				assert.Empty(t, run.pub.publishCalls, "no event")
-			},
-		},
-		{
-			name: "invalid event JSON returns error",
-			setup: func(run *uploadRun) {
-				run.payload = []byte("not json")
-			},
-			errText: "unmarshal",
-			assertFn: func(t *testing.T, run *uploadRun) {
-				assert.Empty(t, run.store.transitionCalls)
+				assert.Empty(t, run.writer.events, "no event")
 			},
 		},
 	}
@@ -394,7 +402,7 @@ func TestMediaUploadWorker_Handle(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			run := newUploadRun()
+			run := newUploadRun(t)
 			tc.setup(run)
 
 			var adapter adapters.PlatformAdapter = run.asyncAdapter
@@ -415,26 +423,140 @@ func TestMediaUploadWorker_Handle(t *testing.T) {
 					return conn, nil
 				},
 			}
-			w := &MediaUploadWorker{
-				publisher:      run.pub,
-				store:          run.store,
-				registry:       registry,
-				tokenRefresher: refresher,
-				logger:         logger,
-			}
+			w := NewMediaUploadWorker(run.store, run.writer, registry, refresher, logger)
 
-			err := w.handle(context.Background(), nil, run.payload)
+			err := w.Process(tracedContext(t), run.envelope)
 
 			if tc.wantErr != nil {
 				require.ErrorIs(t, err, tc.wantErr)
-			} else if tc.errText == "" {
+				assert.Contains(t, err.Error(), tc.errText)
+			} else {
 				require.NoError(t, err)
 			}
-			if tc.errText != "" {
-				require.Error(t, err)
-				assert.Contains(t, err.Error(), tc.errText)
-			}
 			tc.assertFn(t, run)
+		})
+	}
+}
+
+// newReadyNowUploadRun builds a run whose async adapter is ready at once, so the readyNow
+// branch of Process reaches its transaction.
+func newReadyNowUploadRun(t *testing.T) (*uploadRun, *MediaUploadWorker) {
+	t.Helper()
+
+	accountID := uuid.New()
+	postID := uuid.New()
+	ppID := uuid.New()
+	run := &uploadRun{
+		store:        &mockAsyncStore{},
+		writer:       &mockOutboxWriter{},
+		txCounter:    &fakeTx{},
+		asyncAdapter: &mockAsyncAdapter{},
+	}
+	run.store.beginTx = run.txCounter.begin
+	run.store.getPlatformPostOwner = ownerReadOf(accountID, postID, "x")
+	run.store.getPostByID = func(context.Context, uuid.UUID, uuid.UUID) (store.Post, error) {
+		return store.Post{ID: postID, AccountID: accountID, Content: "parent content"}, nil
+	}
+	run.store.listPlatformConnectionsByAccount = func(context.Context, uuid.UUID) ([]store.PlatformConnection, error) {
+		return []store.PlatformConnection{{Platform: "x", AccessToken: "token123", AccountID: accountID}}, nil
+	}
+	run.store.getPlatformPostsByPostID = func(context.Context, uuid.UUID) ([]store.PlatformPost, error) {
+		return []store.PlatformPost{{ID: ppID, PostID: postID, Platform: "x", Status: store.PlatformPostStatusUploading}}, nil
+	}
+	run.store.transitionPlatformPost = func(_ context.Context, params store.TransitionPlatformPostParams) (store.PlatformPost, bool, error) {
+		return store.PlatformPost{ID: params.ID, PostID: postID, Platform: "x", Status: params.To, MaxAttempts: 3}, true, nil
+	}
+	run.asyncAdapter.startPublishFn = func(context.Context, adapters.PostSpec, store.PlatformConnection) (json.RawMessage, bool, error) {
+		return json.RawMessage(`{"items":[]}`), true, nil
+	}
+	run.envelope = envelopeOf(t, "platform.publish.requested", accountID, asyncEvent{PlatformPostID: ppID, PostID: postID, AccountID: accountID})
+
+	registry := adapters.NewAdapterRegistry(map[string]adapters.PlatformAdapter{"x": run.asyncAdapter})
+	return run, NewMediaUploadWorker(run.store, run.writer, registry, &mockTokenRefresher{}, observability.NewLogger())
+}
+
+func TestMediaUploadWorker_Process_Malformed(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		data map[string]any
+	}{
+		{name: "empty data returns ErrMalformed", data: nil},
+		{name: "wrong data type returns ErrMalformed", data: map[string]any{"platform_post_id": 42, "post_id": "x", "account_id": true}},
+		{name: "nil platform_post_id returns ErrMalformed", data: map[string]any{
+			"platform_post_id": uuid.Nil.String(), "post_id": uuid.NewString(), "account_id": uuid.NewString(),
+		}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			run, worker := newReadyNowUploadRun(t)
+			envelope := kafka.EventMessage{ID: uuid.NewString(), Type: "platform.publish.requested", Data: tt.data}
+
+			err := worker.Process(tracedContext(t), envelope)
+
+			require.ErrorIs(t, err, consume.ErrMalformed)
+			assert.Empty(t, run.store.transitionCalls, "no claim")
+			assert.Empty(t, run.writer.events)
+		})
+	}
+}
+
+func TestMediaUploadWorker_Process_AlreadyClaimed(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+	}{
+		{name: "a claim that returns false is a nil error with no platform call and no event"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			run, worker := newReadyNowUploadRun(t)
+			run.store.transitionPlatformPost = func(context.Context, store.TransitionPlatformPostParams) (store.PlatformPost, bool, error) {
+				return store.PlatformPost{}, false, nil
+			}
+
+			require.NoError(t, worker.Process(tracedContext(t), run.envelope))
+
+			assert.Equal(t, 0, run.asyncAdapter.startCalls, "no platform call")
+			assert.Empty(t, run.writer.events)
+			assert.Equal(t, 0, run.writer.insertCalls)
+		})
+	}
+}
+
+func TestMediaUploadWorker_Process_InsertFailure(t *testing.T) {
+	t.Parallel()
+
+	errOutboxDown := errors.New("outbox insert failed")
+
+	tests := []struct {
+		name string
+	}{
+		{name: "insert failure in the readyNow branch rolls back, fails the row and returns nil"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			run, worker := newReadyNowUploadRun(t)
+			run.writer.insertFn = func(context.Context, ...outbox.Event) error { return errOutboxDown }
+
+			require.NoError(t, worker.Process(tracedContext(t), run.envelope))
+
+			assert.Equal(t, int32(1), run.txCounter.rollbacks.Load(), "rollbacks")
+			assert.Equal(t, int32(0), run.txCounter.commits.Load(), "commits")
+			assert.Empty(t, run.writer.events, "no event")
+			require.Len(t, run.store.failPlatformPostCalls, 1)
+			assert.Contains(t, run.store.failPlatformPostCalls[0].ErrorMessage, errOutboxDown.Error())
 		})
 	}
 }

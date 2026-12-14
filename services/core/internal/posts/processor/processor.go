@@ -10,8 +10,11 @@ import (
 	"strings"
 	"time"
 
+	platformdb "meerkat/platform/db"
 	"meerkat/platform/observability"
 	"meerkat/services/core/internal/infra/store"
+	"meerkat/services/core/internal/infra/topics"
+	"meerkat/services/core/internal/outbox"
 
 	"github.com/google/uuid"
 )
@@ -49,11 +52,12 @@ type PostStore interface {
 	GetCalendarPlatformCounts(ctx context.Context, params store.CalendarParams) ([]store.CalendarPlatformRow, error)
 	GetLatestAnalyticsByPost(ctx context.Context, postID uuid.UUID) ([]store.PlatformPostLatest, error)
 	GetAnalyticsByPlatformPost(ctx context.Context, platformPostID uuid.UUID) ([]store.PostAnalytics, error)
+	BeginTx(ctx context.Context) (context.Context, *platformdb.Tx, error)
 }
 
-// EventPublisher publishes events to a message broker
-type EventPublisher interface {
-	Publish(ctx context.Context, topic string, key string, value interface{}) error
+// OutboxWriter writes events to the outbox in the transaction of the context.
+type OutboxWriter interface {
+	Insert(ctx context.Context, events ...outbox.Event) error
 }
 
 var (
@@ -71,18 +75,23 @@ var (
 
 type PostProcessor struct {
 	store     PostStore
-	publisher EventPublisher
+	writer    OutboxWriter
 	urlSigner URLSigner
 	titler    TitleGenerator
 	logger    *observability.Logger
 }
 
-func New(store PostStore, publisher EventPublisher, logger *observability.Logger) PostProcessor {
+func New(store PostStore, writer OutboxWriter, logger *observability.Logger) PostProcessor {
 	return PostProcessor{
-		store:     store,
-		publisher: publisher,
-		logger:    logger,
+		store:  store,
+		writer: writer,
+		logger: logger,
 	}
+}
+
+// GenerateTitle makes the fail-soft title call, so a caller can do it before it opens a transaction.
+func (p *PostProcessor) GenerateTitle(ctx context.Context, content string) string {
+	return p.generateTitle(ctx, content)
 }
 
 // SetURLSigner wires the presign dependency after construction so existing
@@ -307,8 +316,15 @@ func (p *PostProcessor) PublishPost(ctx context.Context, accountID, postID uuid.
 		return ErrFailedUpdatePost
 	}
 
+	txCtx, tx, err := p.store.BeginTx(ctx)
+	if err != nil {
+		p.logger.Error(ctx, "failed to begin publish transaction", err)
+		return ErrFailedUpdatePost
+	}
+	defer tx.Rollback()
+
 	// Only create platform_posts for platforms that don't already exist (saveDraft creates them with content)
-	existing, err := p.store.GetPlatformPostsByPostID(ctx, postID)
+	existing, err := p.store.GetPlatformPostsByPostID(txCtx, postID)
 	if err != nil {
 		p.logger.Error(ctx, "failed to get existing platform posts", err)
 		return ErrFailedUpdatePost
@@ -326,31 +342,44 @@ func (p *PostProcessor) PublishPost(ctx context.Context, accountID, postID uuid.
 			PostID:   postID,
 			Platform: platform,
 		}
-		_, err := p.store.CreatePlatformPost(ctx, params)
+		_, err := p.store.CreatePlatformPost(txCtx, params)
 		if err != nil {
 			p.logger.Error(ctx, "failed to create platform post", err)
 			return ErrFailedUpdatePost
 		}
 	}
 
-	err = p.store.UpdatePostStatus(ctx, accountID, postID, "publishing", nil)
+	err = p.store.UpdatePostStatus(txCtx, accountID, postID, "publishing", nil)
 	if err != nil {
 		p.logger.Error(ctx, "failed to update post status to publishing", err)
 		return ErrFailedUpdatePost
 	}
 
-	// Publish event to trigger the publish worker
-	event := map[string]interface{}{
-		"post_id":    postID.String(),
-		"account_id": accountID.String(),
-		"platforms":  platforms,
+	if err := p.writer.Insert(txCtx, newPostPublishEvent(accountID, postID, platforms)); err != nil {
+		p.logger.Error(ctx, "failed to write post.publish event to outbox", err)
+		return ErrFailedUpdatePost
 	}
-	if err := p.publisher.Publish(ctx, "post.publish", postID.String(), event); err != nil {
-		p.logger.Error(ctx, "failed to publish post.publish event", err)
-		// Don't fail the request — the scheduler can pick it up as a fallback
+
+	if err := tx.Commit(); err != nil {
+		p.logger.Error(ctx, "failed to commit publish transaction", err)
+		return ErrFailedUpdatePost
 	}
 
 	return nil
+}
+
+func newPostPublishEvent(accountID, postID uuid.UUID, platforms []string) outbox.Event {
+	return outbox.Event{
+		AccountID: accountID,
+		Topic:     topics.PostPublish,
+		Type:      "post.publish",
+		Key:       postID.String(),
+		Payload: map[string]any{
+			"post_id":    postID.String(),
+			"account_id": accountID.String(),
+			"platforms":  platforms,
+		},
+	}
 }
 
 // SchedulePost sets the post status to scheduled and records the scheduled time
@@ -479,6 +508,8 @@ type SaveDraftParams struct {
 	Platforms     []PlatformDraftContent
 	Source        string
 	GitHubEventID *uuid.UUID
+	// Title is a ready title. When non-nil, SaveDraft makes no title call.
+	Title *string
 }
 
 // SaveDraft creates a post with draft status and platform_post rows with adapted content
@@ -492,8 +523,12 @@ func (p *PostProcessor) SaveDraft(ctx context.Context, params SaveDraftParams) (
 	if source == "" {
 		source = "manual"
 	}
-	// SaveDraft always auto-generates a title from the draft content.
-	generatedTitle := p.generateTitle(ctx, params.Content)
+	var generatedTitle string
+	if params.Title != nil {
+		generatedTitle = *params.Title
+	} else {
+		generatedTitle = p.generateTitle(ctx, params.Content)
+	}
 
 	createParams := store.CreatePostParams{
 		AccountID:     params.AccountID,
@@ -616,21 +651,25 @@ func (p *PostProcessor) RetryFailedPlatformPosts(ctx context.Context, accountID,
 		return ErrFailedRetryPost
 	}
 
-	if err := p.store.ResetPlatformPostsForRetry(ctx, postID); err != nil {
+	txCtx, tx, err := p.store.BeginTx(ctx)
+	if err != nil {
+		p.logger.Error(ctx, "failed to begin retry transaction", err)
+		return ErrFailedRetryPost
+	}
+	defer tx.Rollback()
+
+	if err := p.store.ResetPlatformPostsForRetry(txCtx, postID); err != nil {
 		p.logger.Error(ctx, "failed to reset platform posts for retry", err)
 		return ErrFailedRetryPost
 	}
 
-	if err := p.store.UpdatePostStatus(ctx, accountID, postID, store.PostStatusPublishing, nil); err != nil {
+	if err := p.store.UpdatePostStatus(txCtx, accountID, postID, store.PostStatusPublishing, nil); err != nil {
 		p.logger.Error(ctx, "failed to update post status to publishing for retry", err)
 		return ErrFailedRetryPost
 	}
 
-	// Publish event so the publish worker picks the reset rows up immediately.
-	// Without this, the post sits in 'publishing' until RetryWorker.recoverStuckPublishing
-	// times it out after ~5 min, which both delays the retry and allows the original
-	// in-flight Kafka event (if any) to redeliver and double-publish.
-	platformPosts, err := p.store.GetPlatformPostsByPostID(ctx, postID)
+	// The event makes the publish worker pick the reset rows up at once, not after the stuck-post recovery.
+	platformPosts, err := p.store.GetPlatformPostsByPostID(txCtx, postID)
 	if err != nil {
 		p.logger.Error(ctx, "failed to load platform posts for retry event", err)
 		return ErrFailedRetryPost
@@ -639,14 +678,15 @@ func (p *PostProcessor) RetryFailedPlatformPosts(ctx context.Context, accountID,
 	for _, pp := range platformPosts {
 		platforms = append(platforms, pp.Platform)
 	}
-	event := map[string]interface{}{
-		"post_id":    postID.String(),
-		"account_id": accountID.String(),
-		"platforms":  platforms,
+
+	if err := p.writer.Insert(txCtx, newPostPublishEvent(accountID, postID, platforms)); err != nil {
+		p.logger.Error(ctx, "failed to write post.publish retry event to outbox", err)
+		return ErrFailedRetryPost
 	}
-	if err := p.publisher.Publish(ctx, "post.publish", postID.String(), event); err != nil {
-		p.logger.Error(ctx, "failed to publish post.publish event for retry", err)
-		// Don't fail the request — RetryWorker fallback will eventually pick it up.
+
+	if err := tx.Commit(); err != nil {
+		p.logger.Error(ctx, "failed to commit retry transaction", err)
+		return ErrFailedRetryPost
 	}
 
 	return nil

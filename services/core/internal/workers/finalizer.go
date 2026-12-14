@@ -6,20 +6,20 @@ import (
 	"fmt"
 	"time"
 
+	"meerkat/platform/kafka"
 	"meerkat/platform/observability"
-	"meerkat/services/core/internal/infra/clients/kafka"
 	"meerkat/services/core/internal/infra/store"
 	"meerkat/services/core/internal/platform/adapters"
+	"meerkat/services/core/internal/workers/consume"
 
 	"github.com/google/uuid"
 )
 
-// FinalizerWorker consumes platform.publish.ready and runs the
+// FinalizerWorker processes platform.publish.ready events and runs the
 // adapter's Finalize phase — the actual post/tweet creation. The
 // media handle has already been marked ready by either the
 // MediaUploader (when readyNow was true) or the ReadyReconciler.
 type FinalizerWorker struct {
-	consumer       *kafka.Consumer
 	store          AsyncPublishStore
 	registry       *adapters.AdapterRegistry
 	tokenRefresher TokenRefresher
@@ -28,34 +28,39 @@ type FinalizerWorker struct {
 }
 
 func NewFinalizerWorker(
-	brokers, groupID string,
 	publishStore AsyncPublishStore,
 	registry *adapters.AdapterRegistry,
 	tokenRefresher TokenRefresher,
 	logger *observability.Logger,
 ) *FinalizerWorker {
-	w := &FinalizerWorker{
+	return &FinalizerWorker{
 		store:          publishStore,
 		registry:       registry,
 		tokenRefresher: tokenRefresher,
 		logger:         logger,
 	}
-	w.consumer = kafka.NewConsumer(brokers, groupID, TopicPlatformPublishReady, w.handle, logger)
-	return w
 }
 
 func (w *FinalizerWorker) SetURLSigner(signer URLSigner) { w.urlSigner = signer }
 
-func (w *FinalizerWorker) handle(ctx context.Context, key, value []byte) error {
-	var event asyncEvent
-	if err := json.Unmarshal(value, &event); err != nil {
-		return fmt.Errorf("unmarshal finalize event: %w", err)
+// Process handles one platform.publish.ready envelope.
+func (w *FinalizerWorker) Process(ctx context.Context, msg kafka.EventMessage) error {
+	event, err := consume.DecodeData[asyncEvent](msg)
+	if err != nil {
+		return err
 	}
 	ctx = observability.WithFields(ctx,
+		observability.Field{Key: "event_type", Value: "platform.publish.ready"},
 		observability.Field{Key: "platform_post_id", Value: event.PlatformPostID.String()},
 		observability.Field{Key: "post_id", Value: event.PostID.String()},
+		observability.Field{Key: "account_id", Value: event.AccountID.String()},
 		observability.Field{Key: "worker", Value: "finalizer"},
 	)
+
+	event, err = ownerFromRow(ctx, w.store, event)
+	if err != nil {
+		return err
+	}
 
 	// Claim before any platform call. A redelivery after the finalize
 	// already ran finds the row in another state and stops here.
@@ -105,10 +110,9 @@ func (w *FinalizerWorker) handle(ctx context.Context, key, value []byte) error {
 
 	attempt := pp.AttemptCount + 1
 
-	handle := pp.MediaHandle
 	var rawHandle json.RawMessage
-	if handle != nil {
-		rawHandle = *handle
+	if pp.MediaHandle != nil {
+		rawHandle = *pp.MediaHandle
 	}
 	result, err := async.Finalize(ctx, spec, rawHandle, conn)
 	if err != nil {
@@ -143,8 +147,5 @@ func (w *FinalizerWorker) markFailed(ctx context.Context, pp store.PlatformPost,
 		NextRetryAt:  nextRetry,
 	}, accountID, pp.PostID, w.logger)
 }
-
-// Start runs the consumer loop.
-func (w *FinalizerWorker) Start(ctx context.Context) error { return w.consumer.Start(ctx) }
 
 func (w *FinalizerWorker) Name() string { return "finalizer-worker" }

@@ -40,7 +40,7 @@ func (p *GitHubProcessor) GetCommit(ctx context.Context, userID, commitID uuid.U
 }
 
 // RetryCapture resets a commit's capture state and re-enqueues it on the
-// github.capture.requests topic. Scoped to the requesting user so one user
+// meerkat.github-capture-requests topic. Scoped to the requesting user so one user
 // can't retry another user's commit. The classifier is bypassed — the user
 // explicitly asked for this commit to be captured, overriding any prior
 // "not worthwhile" verdict.
@@ -86,10 +86,6 @@ func (p *GitHubProcessor) RetryCapture(ctx context.Context, userID, commitID uui
 		return nil
 	}
 
-	if p.publisher == nil {
-		p.logger.Warn(ctx, "publisher is nil; retry cannot enqueue capture request")
-		return nil
-	}
 	p.enqueueCaptureRequests(context.WithoutCancel(ctx), repo, []store.GitHubCommit{commit}, true)
 	return nil
 }

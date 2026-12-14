@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"meerkat/platform/observability"
-	"meerkat/services/core/internal/infra/clients/kafka"
 	"meerkat/services/core/internal/infra/store"
 	"meerkat/services/core/internal/platform/adapters"
 
@@ -38,9 +37,8 @@ type PublishStore interface {
 	GetMediaByIDs(ctx context.Context, ids []uuid.UUID) ([]store.Media, error)
 }
 
-// PublishWorker consumes post.publish events and dispatches to platform adapters
+// PublishWorker dispatches post.publish events to platform adapters
 type PublishWorker struct {
-	consumer       *kafka.Consumer
 	store          PublishStore
 	registry       *adapters.AdapterRegistry
 	tokenRefresher TokenRefresher
@@ -49,16 +47,13 @@ type PublishWorker struct {
 }
 
 // NewPublishWorker creates a new publish worker
-func NewPublishWorker(brokers, groupID string, publishStore PublishStore, registry *adapters.AdapterRegistry, tokenRefresher TokenRefresher, logger *observability.Logger) *PublishWorker {
-	w := &PublishWorker{
+func NewPublishWorker(publishStore PublishStore, registry *adapters.AdapterRegistry, tokenRefresher TokenRefresher, logger *observability.Logger) *PublishWorker {
+	return &PublishWorker{
 		store:          publishStore,
 		registry:       registry,
 		tokenRefresher: tokenRefresher,
 		logger:         logger,
 	}
-
-	w.consumer = kafka.NewConsumer(brokers, groupID, "post.publish", w.handle, logger)
-	return w
 }
 
 // SetURLSigner wires the presigner used to turn s3:// media URLs into
@@ -308,10 +303,6 @@ func resolvePostStatus(results map[uuid.UUID]platformResult) string {
 		return store.PostStatusPartiallyPublished
 	}
 	return store.PostStatusFailed
-}
-
-func (w *PublishWorker) Start(ctx context.Context) error {
-	return w.consumer.Start(ctx)
 }
 
 func (w *PublishWorker) Name() string {

@@ -1285,3 +1285,49 @@ func TestGetStuckUploadingPlatformPosts(t *testing.T) {
 		})
 	}
 }
+
+func TestStore_GetPlatformPostOwner(t *testing.T) {
+	t.Parallel()
+	if testing.Short() {
+		t.Skip("skipping store test in short mode")
+	}
+
+	tests := []struct {
+		name         string
+		deleteParent bool
+		unknownRowID bool
+		wantErr      error
+	}{
+		{name: "returns the account, post and platform of a live post"},
+		{name: "returns ErrNotFound when the parent post is deleted", deleteParent: true, wantErr: ErrNotFound},
+		{name: "returns ErrNotFound when the platform post does not exist", unknownRowID: true, wantErr: ErrNotFound},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			s := SetupTestStore(t)
+			ctx := context.Background()
+			accountID, postID := createTestPost(t, s)
+			platformPost, err := s.CreatePlatformPost(ctx, CreatePlatformPostParams{PostID: postID, Platform: PlatformX})
+			require.NoError(t, err)
+			if tt.deleteParent {
+				require.NoError(t, s.DeletePost(ctx, accountID, postID))
+			}
+			lookupID := platformPost.ID
+			if tt.unknownRowID {
+				lookupID = uuid.New()
+			}
+
+			owner, err := s.GetPlatformPostOwner(ctx, lookupID)
+
+			if tt.wantErr != nil {
+				require.ErrorIs(t, err, tt.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, PlatformPostOwner{AccountID: accountID, PostID: postID, Platform: PlatformX}, owner)
+		})
+	}
+}

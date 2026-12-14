@@ -15,6 +15,8 @@ import (
 	"go.uber.org/mock/gomock"
 )
 
+var errStorybookUnreachable = errors.New("storybook unreachable")
+
 // makeStorybookRepo builds a store.GitHubRepo with Storybook fields set, for
 // resolveStoryIDs / matchesComponentGlob / changedFilePaths tests. Distinct
 // from makeRepo (processor_test.go), which deliberately leaves these unset.
@@ -140,7 +142,7 @@ func TestGitHubProcessor_ResolveStoryIDs(t *testing.T) {
 		setup          func(sc *MockStorybookClient)
 		wantStoryIDs   []string
 		wantComponents map[string]string
-		wantErr        bool
+		wantErr        error
 	}{
 		{
 			name:  "StorybookURL unset returns nil, FetchIndex never called",
@@ -245,9 +247,9 @@ func TestGitHubProcessor_ResolveStoryIDs(t *testing.T) {
 			diff: buttonDiff,
 			setup: func(sc *MockStorybookClient) {
 				sc.EXPECT().FetchIndex(gomock.Any(), storybookURL).
-					Return(storybookclient.Index{}, errors.New("storybook unreachable"))
+					Return(storybookclient.Index{}, errStorybookUnreachable)
 			},
-			wantErr: true,
+			wantErr: errStorybookUnreachable,
 		},
 	}
 
@@ -257,7 +259,7 @@ func TestGitHubProcessor_ResolveStoryIDs(t *testing.T) {
 
 			ctrl := gomock.NewController(t)
 			mockStore := NewMockGitHubStore(ctrl)
-			proc := New(mockStore, testWebhookSecret, logger)
+			proc := New(mockStore, nil, testWebhookSecret, logger)
 
 			mockStorybook := NewMockStorybookClient(ctrl)
 			tt.setup(mockStorybook)
@@ -265,8 +267,8 @@ func TestGitHubProcessor_ResolveStoryIDs(t *testing.T) {
 
 			storyIDs, storyComponents, err := proc.resolveStoryIDs(context.Background(), tt.repo, tt.diff)
 
-			if tt.wantErr {
-				require.Error(t, err)
+			if tt.wantErr != nil {
+				require.ErrorIs(t, err, tt.wantErr)
 				assert.Nil(t, storyIDs)
 				assert.Nil(t, storyComponents)
 				return
@@ -288,7 +290,7 @@ func TestGitHubProcessor_ResolveStoryIDs_ClientNeverWired(t *testing.T) {
 	mockStore := NewMockGitHubStore(gomock.NewController(t))
 	// Fresh processor: SetStorybookClient is deliberately never called, to
 	// exercise the "processor without a storybook client wired" branch.
-	proc := New(mockStore, testWebhookSecret, logger)
+	proc := New(mockStore, nil, testWebhookSecret, logger)
 
 	repo := makeStorybookRepo("https://sb.example.com", "webapp/src/proto-design-system/components/**/*.tsx")
 	diff := "diff --git a/webapp/src/proto-design-system/components/primitives/Button/Button.tsx " +

@@ -1,8 +1,8 @@
 // Always-on HTTP + Kafka service for the capture agent.
 //
 // Kafka (primary):
-//   Consumes github.capture.requests, runs Playwright, uploads to S3,
-//   publishes result on github.capture.results. See kafka.ts.
+//   Consumes meerkat.github-capture-requests, runs Playwright, uploads to S3,
+//   publishes result on meerkat.github-capture-results. See kafka.ts.
 //
 // HTTP (dev / manual):
 //   GET  /health   -> 200 "ok" (used by the ECS task healthcheck)
@@ -24,6 +24,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { isS3Enabled, runCapture, s3BucketName } from "./capture.ts";
 import { startKafkaBridge } from "./kafka.ts";
+import { shouldExitOnFatal } from "./kafka-logic.ts";
 import type { ExplorationPlan } from "./types.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -155,6 +156,40 @@ server.listen(port, () => {
 // Fire up the Kafka bridge alongside the HTTP server. If KAFKA_BROKERS is
 // empty (local dev without Kafka) it just logs and exits; the HTTP endpoint
 // still works.
-void startKafkaBridge().catch((err: unknown) => {
-	console.error("[kafka] bridge failed to start:", err);
-});
+let stopping = false;
+
+// Exit so that ECS replaces the task: /health stays 200 while no capture
+// request is consumed.
+function onFatal(err: unknown, willRestart: boolean): void {
+	if (!willRestart) console.error("[kafka] fatal error:", err);
+	if (!shouldExitOnFatal({ stopping, willRestart })) return;
+	process.exit(1);
+}
+
+const bridgeReady = startKafkaBridge(() => stopping, onFatal).catch(
+	(err: unknown) => {
+		onFatal(err, false);
+		return null;
+	},
+);
+
+async function shutdown(signal: string): Promise<void> {
+	if (stopping) return;
+	stopping = true;
+	console.log(`[server] ${signal} received, stopping`);
+	const bridge = await bridgeReady;
+	if (bridge) {
+		const timeout = new Promise<void>((resolve) => setTimeout(resolve, 25_000));
+		await Promise.race([
+			bridge.stop().catch((err: unknown) => {
+				console.error("[kafka] bridge stop failed:", err);
+			}),
+			timeout,
+		]);
+	}
+	console.log("[server] stopped");
+	process.exit(0);
+}
+
+process.on("SIGTERM", () => void shutdown("SIGTERM"));
+process.on("SIGINT", () => void shutdown("SIGINT"));

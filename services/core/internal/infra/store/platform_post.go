@@ -100,6 +100,34 @@ func (s *Store) GetPlatformPostByID(ctx context.Context, id uuid.UUID) (Platform
 	return pp, nil
 }
 
+// PlatformPostOwner is the account, the post and the platform of one platform post row.
+type PlatformPostOwner struct {
+	AccountID uuid.UUID `db:"account_id"`
+	PostID    uuid.UUID `db:"post_id"`
+	Platform  string    `db:"platform"`
+}
+
+// GetPlatformPostOwner returns the owner of a platform post. It returns ErrNotFound
+// when the row is missing or its post is deleted.
+func (s *Store) GetPlatformPostOwner(ctx context.Context, platformPostID uuid.UUID) (PlatformPostOwner, error) {
+	var owner PlatformPostOwner
+	err := s.q(ctx).GetContext(ctx, &owner, sqlGetPlatformPostOwner, platformPostID)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return PlatformPostOwner{}, ErrNotFound
+		}
+		return PlatformPostOwner{}, fmt.Errorf("failed to get platform post owner: %w", err)
+	}
+	return owner, nil
+}
+
+const sqlGetPlatformPostOwner = `
+SELECT p.account_id, pp.post_id, pp.platform
+FROM platform_posts pp
+JOIN posts p ON p.id = pp.post_id AND p.deleted_at IS NULL
+WHERE pp.id = $1
+`
+
 const sqlUpdatePlatformPostStatus = `
 UPDATE platform_posts
 SET status = $2,

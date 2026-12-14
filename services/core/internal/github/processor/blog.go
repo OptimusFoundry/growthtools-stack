@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"strings"
 
+	platformdb "meerkat/platform/db"
 	"meerkat/platform/observability"
 	aiblog "meerkat/services/core/internal/ai/blog"
 	"meerkat/services/core/internal/infra/clients/aiclient"
@@ -69,7 +70,8 @@ type blogJSONResponse struct {
 // BlogDraftStore is the slice of the store the blog generator needs.
 type BlogDraftStore interface {
 	GetGitHubCommitForBlog(ctx context.Context, commitID uuid.UUID) (store.GitHubCommitForBlog, error)
-	UpdateGitHubCommitBlogPostID(ctx context.Context, commitID, blogPostID uuid.UUID) error
+	BeginTx(ctx context.Context) (context.Context, *platformdb.Tx, error)
+	UpdateGitHubCommitBlogPostID(ctx context.Context, commitID, blogPostID uuid.UUID) (linked bool, err error)
 	CreateBlogPost(ctx context.Context, params store.CreateBlogPostParams) (store.BlogPost, error)
 	GetBlogPostBySlug(ctx context.Context, accountID uuid.UUID, slug string) (store.BlogPost, error)
 }
@@ -121,7 +123,7 @@ func (g *BlogDraftGenerator) GenerateBlogFromCommit(ctx context.Context, commitI
 	commit, err := g.store.GetGitHubCommitForBlog(ctx, commitID)
 	if err != nil {
 		g.logger.Error(ctx, "failed to load commit for blog generation", err)
-		return ErrBlogGenerationFailed
+		return markTransient(ErrBlogGenerationFailed, err)
 	}
 
 	if commit.BlogPostID != nil {
@@ -192,7 +194,14 @@ func (g *BlogDraftGenerator) GenerateBlogFromCommit(ctx context.Context, commitI
 		return ErrBlogGenerationFailed
 	}
 
-	slug, err := g.resolveUniqueSlug(ctx, commit.AccountID, slugify(blogResp.Title))
+	txCtx, tx, err := g.store.BeginTx(ctx)
+	if err != nil {
+		g.logger.Error(ctx, "failed to begin blog transaction", err)
+		return ErrBlogGenerationFailed
+	}
+	defer tx.Rollback()
+
+	slug, err := g.resolveUniqueSlug(txCtx, commit.AccountID, slugify(blogResp.Title))
 	if err != nil {
 		g.logger.Error(ctx, "failed to resolve unique slug", err)
 		return ErrBlogGenerationFailed
@@ -229,16 +238,28 @@ func (g *BlogDraftGenerator) GenerateBlogFromCommit(ctx context.Context, commitI
 		params.OGDescription = &blogResp.OGDescription
 	}
 
-	bp, err := g.store.CreateBlogPost(ctx, params)
+	bp, err := g.store.CreateBlogPost(txCtx, params)
 	if err != nil {
 		g.logger.Error(ctx, "failed to persist blog post", err)
 		return ErrBlogGenerationFailed
 	}
 
-	if err := g.store.UpdateGitHubCommitBlogPostID(ctx, commit.ID, bp.ID); err != nil {
-		// Blog post is already persisted — log but don't surface: the user
-		// can still see the draft on the Blog page.
+	linked, err := g.store.UpdateGitHubCommitBlogPostID(txCtx, commit.ID, bp.ID)
+	if err != nil {
 		g.logger.Error(ctx, "failed to link commit to blog post", err)
+		return ErrBlogGenerationFailed
+	}
+	if !linked {
+		if rbErr := tx.Rollback(); rbErr != nil {
+			g.logger.Error(ctx, "failed to roll back blog transaction", rbErr)
+		}
+		g.logger.Info(ctx, "commit already linked to a blog post; rolled back second draft")
+		return ErrBlogGuardTripped
+	}
+
+	if err := tx.Commit(); err != nil {
+		g.logger.Error(ctx, "failed to commit blog transaction", err)
+		return ErrBlogGenerationFailed
 	}
 	return nil
 }

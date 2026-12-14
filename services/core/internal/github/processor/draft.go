@@ -6,9 +6,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"path"
 
+	platformdb "meerkat/platform/db"
 	"meerkat/platform/observability"
 	"meerkat/services/core/internal/ai/commitclassifier"
 	"meerkat/services/core/internal/ai/mediadescriber"
@@ -36,6 +38,10 @@ const (
 var (
 	ErrDraftGuardTripped     = errors.New("draft generation guard tripped")
 	ErrDraftGenerationFailed = errors.New("failed to generate draft from commit")
+
+	// ErrGenerationTransient marks a store failure before the first AI call. A failure that carries
+	// it also matches its generation sentinel, so the wrapper can retry it.
+	ErrGenerationTransient = errors.New("generation failed with a transient error")
 )
 
 // DraftStore is the slice of the store the draft generator needs. It's
@@ -45,14 +51,15 @@ type DraftStore interface {
 	GetGitHubCommitForDraft(ctx context.Context, commitID uuid.UUID) (store.GitHubCommitForDraft, error)
 	ListPlatformConnectionsByAccount(ctx context.Context, accountID uuid.UUID) ([]store.PlatformConnection, error)
 	CreateMedia(ctx context.Context, params store.CreateMediaParams) (store.Media, error)
-	UpdateGitHubCommitPostID(ctx context.Context, commitID, postID uuid.UUID) error
+	BeginTx(ctx context.Context) (context.Context, *platformdb.Tx, error)
+	UpdateGitHubCommitPostID(ctx context.Context, commitID, postID uuid.UUID) (linked bool, err error)
 	SetPostCaptureMediaIDs(ctx context.Context, postID uuid.UUID, ids store.UUIDArray) error
 	GetPostByID(ctx context.Context, accountID, id uuid.UUID) (store.Post, error)
 	GetGitHubCommitForDraftByPostID(ctx context.Context, accountID, postID uuid.UUID) (store.GitHubCommitForDraft, error)
 	GetMediaByIDs(ctx context.Context, ids []uuid.UUID) ([]store.Media, error)
 	GetPlatformPostsByPostID(ctx context.Context, postID uuid.UUID) ([]store.PlatformPost, error)
 	GetShowcaseJobForDraft(ctx context.Context, jobID uuid.UUID) (store.ShowcaseJobForDraft, error)
-	UpdateShowcaseJobPostID(ctx context.Context, jobID, postID uuid.UUID) error
+	UpdateShowcaseJobPostID(ctx context.Context, jobID, postID uuid.UUID) (linked bool, err error)
 	UpdateShowcaseJobFailed(ctx context.Context, jobID uuid.UUID, errMsg string) error
 }
 
@@ -61,6 +68,7 @@ type DraftStore interface {
 type PostsDrafter interface {
 	SaveDraft(ctx context.Context, params postsProc.SaveDraftParams) (store.Post, error)
 	UpdateDraft(ctx context.Context, params postsProc.UpdateDraftParams) (store.Post, error)
+	GenerateTitle(ctx context.Context, content string) string
 }
 
 // S3HeadClient returns size + content-type for an S3 key so we can store
@@ -148,7 +156,7 @@ func (g *DraftGenerator) GenerateDraftFromCommit(ctx context.Context, commitID u
 	commit, err := g.store.GetGitHubCommitForDraft(ctx, commitID)
 	if err != nil {
 		g.logger.Error(ctx, "failed to load commit for draft generation", err)
-		return ErrDraftGenerationFailed
+		return markTransient(ErrDraftGenerationFailed, err)
 	}
 
 	if commit.PostID != nil {
@@ -173,7 +181,7 @@ func (g *DraftGenerator) GenerateDraftFromCommit(ctx context.Context, commitID u
 	connections, err := g.store.ListPlatformConnectionsByAccount(ctx, commit.AccountID)
 	if err != nil {
 		g.logger.Error(ctx, "failed to list platform connections", err)
-		return ErrDraftGenerationFailed
+		return markTransient(ErrDraftGenerationFailed, err)
 	}
 	targets := filterTargetPlatforms(connections)
 	if len(targets) == 0 {
@@ -326,8 +334,19 @@ func (g *DraftGenerator) GenerateDraftFromCommit(ctx context.Context, commitID u
 	}
 
 	platforms := assemblePlatformDrafts(result.Platforms, targets, mediaIDs)
-	post, err := g.posts.SaveDraft(ctx, postsProc.SaveDraftParams{
+	// The title is an AI call, so it runs before the transaction opens.
+	title := g.posts.GenerateTitle(ctx, result.BaseContent)
+
+	txCtx, tx, err := g.store.BeginTx(ctx)
+	if err != nil {
+		g.logger.Error(ctx, "failed to begin draft transaction", err)
+		return ErrDraftGenerationFailed
+	}
+	defer tx.Rollback()
+
+	post, err := g.posts.SaveDraft(txCtx, postsProc.SaveDraftParams{
 		AccountID:   commit.AccountID,
+		Title:       &title,
 		Content:     result.BaseContent,
 		ContentType: contentType,
 		MediaIDs:    store.UUIDArray(mediaIDs),
@@ -341,19 +360,40 @@ func (g *DraftGenerator) GenerateDraftFromCommit(ctx context.Context, commitID u
 		return ErrDraftGenerationFailed
 	}
 
+	linked, err := g.store.UpdateGitHubCommitPostID(txCtx, commit.ID, post.ID)
+	if err != nil {
+		g.logger.Error(ctx, "failed to link commit to drafted post", err)
+		return ErrDraftGenerationFailed
+	}
+	if !linked {
+		if rbErr := tx.Rollback(); rbErr != nil {
+			g.logger.Error(ctx, "failed to roll back draft transaction", rbErr)
+		}
+		g.logger.Info(ctx, "commit already linked to a post; rolled back second draft")
+		return ErrDraftGuardTripped
+	}
+
+	if err := tx.Commit(); err != nil {
+		g.logger.Error(ctx, "failed to commit draft transaction", err)
+		return ErrDraftGenerationFailed
+	}
+
+	// Outside the transaction: a failed statement inside a Postgres transaction aborts it.
 	if err := g.store.SetPostCaptureMediaIDs(ctx, post.ID, store.UUIDArray(captureMediaIDs)); err != nil {
 		// Non-fatal: the draft is usable, the editor just won't offer the
 		// unselected captures.
 		g.logger.Error(ctx, "failed to record capture media pool on draft", err)
 	}
 
-	if err := g.store.UpdateGitHubCommitPostID(ctx, commit.ID, post.ID); err != nil {
-		// Draft is already persisted — log but don't surface as a hard
-		// failure, the post is visible to the user either way.
-		g.logger.Error(ctx, "failed to link commit to drafted post", err)
-	}
-
 	return nil
+}
+
+// markTransient makes err match both sentinel and ErrGenerationTransient.
+func markTransient(sentinel, err error) error {
+	if errors.Is(err, store.ErrNotFound) {
+		return sentinel
+	}
+	return fmt.Errorf("%w: %w", sentinel, ErrGenerationTransient)
 }
 
 // filterTargetPlatforms returns the intersection of a user's active

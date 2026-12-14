@@ -18,4 +18,6 @@ ENV PORT=8090
 EXPOSE 8090
 
 # Using tsx so we don't ship a separate build step for this thin service.
-CMD ["npx", "tsx", "server.ts"]
+# Run node directly: npx as process 1 does not pass SIGTERM to the server, so
+# the clean stop in server.ts never runs.
+CMD ["node", "--import", "tsx", "server.ts"]

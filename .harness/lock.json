@@ -174,7 +174,7 @@
     },
     ".agents/rules/capture-worker.md": {
       "class": "generated",
-      "sha256": "86326c251d407ad73c2c865aa41a73d91d06d9107a06ad3803a1eb5a48b49548"
+      "sha256": "6ea2519bf2b4a92586dcd13690371304836918e8ef1f3caa72fc43da626866ab"
     },
     ".agents/rules/claude-harness.md": {
       "class": "generated",
@@ -446,7 +446,7 @@
     },
     ".claude/rules/capture-worker.md": {
       "class": "overlay",
-      "sha256": "32af35518b9b04e249ab0a2694ffdf3805fe3652d3a7efc4ac8b12d793374088"
+      "sha256": "49978a3411a62141bbb5a51786260ff88a05f0b0ea77d8ac14075320570d33bb"
     },
     ".claude/rules/webapp-skills.md": {
       "class": "overlay",
@@ -1093,6 +1093,6 @@
     "evals",
     "*-workspace"
   ],
-  "inputs_sha256": "87bd1d3355d0e33cfda3e94a22517480e14166ab281334d83e0d19cd1fe790f1",
+  "inputs_sha256": "fe3de66eaa9d7fb140a653284fbeacc2ae639a2dd1708041739121ac06b52df3",
   "source_version": "v6.1.0"
 }

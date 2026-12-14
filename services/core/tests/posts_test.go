@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"meerkat/services/core/internal/infra/store"
+	"meerkat/services/core/internal/infra/topics"
+	"meerkat/services/core/tests/testenv"
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
@@ -728,7 +730,8 @@ func TestPostsAPI_UpdateDraft(t *testing.T) {
 }
 
 // TestPostsAPI_PublishPost tests POST /api/protected/posts/:id/publish.
-// No synchronous upstream call — publishes to Kafka (best-effort).
+// No synchronous upstream call. The call stores one outbox row and succeeds
+// while no publisher runs, because this package starts none.
 func TestPostsAPI_PublishPost(t *testing.T) {
 	t.Parallel()
 	c := testClient(t)
@@ -753,6 +756,14 @@ func TestPostsAPI_PublishPost(t *testing.T) {
 				got, err := c.Store.GetPostByID(context.Background(), accountID, postID)
 				require.NoError(t, err)
 				assert.Equal(t, "publishing", got.Status)
+
+				rows := testenv.GlobalEnv.OutboxRowsByKey(t, postID.String())
+				require.Len(t, rows, 1)
+				assert.Equal(t, topics.PostPublish, rows[0].Topic)
+				assert.Equal(t, "post.publish", rows[0].Type)
+				assert.Equal(t, accountID, rows[0].AccountID)
+				assert.Equal(t, postID.String(), rows[0].Payload["post_id"])
+				assert.Equal(t, accountID.String(), rows[0].Payload["account_id"])
 			},
 		},
 		{
@@ -832,15 +843,17 @@ func TestPostsAPI_PublishPost(t *testing.T) {
 }
 
 // TestPostsAPI_RetryPost tests POST /api/protected/posts/:id/retry.
-// No synchronous upstream call.
+// No synchronous upstream call. The call stores one outbox row and succeeds
+// while no publisher runs, because this package starts none.
 func TestPostsAPI_RetryPost(t *testing.T) {
 	t.Parallel()
 	c := testClient(t)
 
 	tests := []struct {
-		name       string
-		setup      func(t *testing.T) (token, postID string)
-		wantStatus int
+		name        string
+		setup       func(t *testing.T) (token, postID string)
+		wantStatus  int
+		afterAssert func(t *testing.T, accountID, postID uuid.UUID)
 	}{
 		{
 			name: "200 resets platform posts for retry",
@@ -859,6 +872,17 @@ func TestPostsAPI_RetryPost(t *testing.T) {
 				return u.Token, p.ID.String()
 			},
 			wantStatus: http.StatusOK,
+			afterAssert: func(t *testing.T, accountID, postID uuid.UUID) {
+				got, err := c.Store.GetPostByID(context.Background(), accountID, postID)
+				require.NoError(t, err)
+				assert.Equal(t, "publishing", got.Status)
+
+				rows := testenv.GlobalEnv.OutboxRowsByKey(t, postID.String())
+				require.Len(t, rows, 1)
+				assert.Equal(t, topics.PostPublish, rows[0].Topic)
+				assert.Equal(t, "post.publish", rows[0].Type)
+				assert.Equal(t, postID.String(), rows[0].Payload["post_id"])
+			},
 		},
 		{
 			name: "400 when post ID is not a UUID",
@@ -901,6 +925,14 @@ func TestPostsAPI_RetryPost(t *testing.T) {
 			token, postIDStr := tt.setup(t)
 			resp, _ := c.Request(t, http.MethodPost, "/api/protected/posts/"+postIDStr+"/retry", nil, token)
 			assert.Equal(t, tt.wantStatus, resp.StatusCode)
+			if tt.afterAssert != nil && resp.StatusCode == http.StatusOK {
+				postID, err := uuid.Parse(postIDStr)
+				require.NoError(t, err)
+				var accountID uuid.UUID
+				require.NoError(t, c.Store.GetDB().GetContext(context.Background(), &accountID,
+					`SELECT account_id FROM posts WHERE id = $1`, postID))
+				tt.afterAssert(t, accountID, postID)
+			}
 		})
 	}
 }

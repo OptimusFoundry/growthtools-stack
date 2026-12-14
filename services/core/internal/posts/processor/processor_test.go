@@ -28,8 +28,8 @@ func TestPostProcessor_CreatePost(t *testing.T) {
 		mockStore.EXPECT().CreatePost(gomock.Any(), gomock.Any()).Return(
 			store.Post{ID: postID, AccountID: accountID, Content: "test content", Status: "draft"}, nil,
 		)
-		mockPublisher := NewMockEventPublisher(ctrl)
-		proc := New(mockStore, mockPublisher, logger)
+		mockWriter := NewMockOutboxWriter(ctrl)
+		proc := New(mockStore, mockWriter, logger)
 
 		result, err := proc.CreatePost(context.Background(), store.CreatePostParams{
 			AccountID:   accountID,
@@ -51,8 +51,8 @@ func TestPostProcessor_CreatePost(t *testing.T) {
 		mockStore.EXPECT().CreatePost(gomock.Any(), gomock.Any()).Return(
 			store.Post{}, errors.New("db error"),
 		)
-		mockPublisher := NewMockEventPublisher(ctrl)
-		proc := New(mockStore, mockPublisher, logger)
+		mockWriter := NewMockOutboxWriter(ctrl)
+		proc := New(mockStore, mockWriter, logger)
 
 		_, err := proc.CreatePost(context.Background(), store.CreatePostParams{
 			AccountID: accountID,
@@ -68,7 +68,7 @@ func TestPostProcessor_CreatePost(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		mockStore := NewMockPostStore(ctrl)
 		mockTitler := NewMockTitleGenerator(ctrl)
-		mockPublisher := NewMockEventPublisher(ctrl)
+		mockWriter := NewMockOutboxWriter(ctrl)
 
 		mockTitler.EXPECT().GenerateTitle(gomock.Any(), "test content").
 			Return("Test Title", nil)
@@ -79,7 +79,7 @@ func TestPostProcessor_CreatePost(t *testing.T) {
 				return store.Post{ID: postID, AccountID: accountID, Title: params.Title}, nil
 			})
 
-		proc := New(mockStore, mockPublisher, logger)
+		proc := New(mockStore, mockWriter, logger)
 		proc.SetTitler(mockTitler)
 
 		result, err := proc.CreatePost(context.Background(), store.CreatePostParams{
@@ -99,7 +99,7 @@ func TestPostProcessor_CreatePost(t *testing.T) {
 		t.Parallel()
 		ctrl := gomock.NewController(t)
 		mockStore := NewMockPostStore(ctrl)
-		mockPublisher := NewMockEventPublisher(ctrl)
+		mockWriter := NewMockOutboxWriter(ctrl)
 
 		myTitle := "My Title"
 		mockStore.EXPECT().CreatePost(gomock.Any(), gomock.Any()).
@@ -109,7 +109,7 @@ func TestPostProcessor_CreatePost(t *testing.T) {
 				return store.Post{ID: postID, AccountID: accountID, Title: params.Title}, nil
 			})
 
-		proc := New(mockStore, mockPublisher, logger)
+		proc := New(mockStore, mockWriter, logger)
 
 		result, err := proc.CreatePost(context.Background(), store.CreatePostParams{
 			AccountID:   accountID,
@@ -130,7 +130,7 @@ func TestPostProcessor_CreatePost(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		mockStore := NewMockPostStore(ctrl)
 		mockTitler := NewMockTitleGenerator(ctrl)
-		mockPublisher := NewMockEventPublisher(ctrl)
+		mockWriter := NewMockOutboxWriter(ctrl)
 
 		content := "Short content line one\nLine two"
 		mockTitler.EXPECT().GenerateTitle(gomock.Any(), content).
@@ -142,7 +142,7 @@ func TestPostProcessor_CreatePost(t *testing.T) {
 				return store.Post{ID: postID, AccountID: accountID, Title: params.Title}, nil
 			})
 
-		proc := New(mockStore, mockPublisher, logger)
+		proc := New(mockStore, mockWriter, logger)
 		proc.SetTitler(mockTitler)
 
 		result, err := proc.CreatePost(context.Background(), store.CreatePostParams{
@@ -162,7 +162,7 @@ func TestPostProcessor_CreatePost(t *testing.T) {
 		t.Parallel()
 		ctrl := gomock.NewController(t)
 		mockStore := NewMockPostStore(ctrl)
-		mockPublisher := NewMockEventPublisher(ctrl)
+		mockWriter := NewMockOutboxWriter(ctrl)
 
 		mockStore.EXPECT().CreatePost(gomock.Any(), gomock.Any()).
 			DoAndReturn(func(ctx context.Context, params store.CreatePostParams) (store.Post, error) {
@@ -170,7 +170,7 @@ func TestPostProcessor_CreatePost(t *testing.T) {
 				return store.Post{ID: postID, AccountID: accountID}, nil
 			})
 
-		proc := New(mockStore, mockPublisher, logger)
+		proc := New(mockStore, mockWriter, logger)
 
 		result, err := proc.CreatePost(context.Background(), store.CreatePostParams{
 			AccountID:   accountID,
@@ -198,8 +198,8 @@ func TestPostProcessor_GetPost(t *testing.T) {
 		mockStore.EXPECT().GetPostByID(gomock.Any(), accountID, postID).Return(
 			store.Post{ID: postID, AccountID: accountID, Content: "found"}, nil,
 		)
-		mockPublisher := NewMockEventPublisher(ctrl)
-		proc := New(mockStore, mockPublisher, logger)
+		mockWriter := NewMockOutboxWriter(ctrl)
+		proc := New(mockStore, mockWriter, logger)
 
 		result, err := proc.GetPost(context.Background(), accountID, postID)
 
@@ -215,8 +215,8 @@ func TestPostProcessor_GetPost(t *testing.T) {
 		mockStore.EXPECT().GetPostByID(gomock.Any(), accountID, postID).Return(
 			store.Post{}, store.ErrNotFound,
 		)
-		mockPublisher := NewMockEventPublisher(ctrl)
-		proc := New(mockStore, mockPublisher, logger)
+		mockWriter := NewMockOutboxWriter(ctrl)
+		proc := New(mockStore, mockWriter, logger)
 
 		_, err := proc.GetPost(context.Background(), accountID, postID)
 
@@ -231,8 +231,8 @@ func TestPostProcessor_GetPost(t *testing.T) {
 		mockStore.EXPECT().GetPostByID(gomock.Any(), accountID, postID).Return(
 			store.Post{}, errors.New("db error"),
 		)
-		mockPublisher := NewMockEventPublisher(ctrl)
-		proc := New(mockStore, mockPublisher, logger)
+		mockWriter := NewMockOutboxWriter(ctrl)
+		proc := New(mockStore, mockWriter, logger)
 
 		_, err := proc.GetPost(context.Background(), accountID, postID)
 
@@ -253,8 +253,8 @@ func TestPostProcessor_ListPosts(t *testing.T) {
 		mockStore.EXPECT().ListPosts(gomock.Any(), gomock.Any()).Return(
 			[]store.PostListItem{{ID: uuid.New()}, {ID: uuid.New()}}, nil,
 		)
-		mockPublisher := NewMockEventPublisher(ctrl)
-		proc := New(mockStore, mockPublisher, logger)
+		mockWriter := NewMockOutboxWriter(ctrl)
+		proc := New(mockStore, mockWriter, logger)
 
 		result, err := proc.ListPosts(context.Background(), store.ListPostsParams{AccountID: accountID, Limit: 10})
 
@@ -269,8 +269,8 @@ func TestPostProcessor_ListPosts(t *testing.T) {
 		mockStore.EXPECT().ListPosts(gomock.Any(), gomock.Any()).Return(
 			nil, errors.New("db error"),
 		)
-		mockPublisher := NewMockEventPublisher(ctrl)
-		proc := New(mockStore, mockPublisher, logger)
+		mockWriter := NewMockOutboxWriter(ctrl)
+		proc := New(mockStore, mockWriter, logger)
 
 		_, err := proc.ListPosts(context.Background(), store.ListPostsParams{AccountID: accountID})
 
@@ -292,8 +292,8 @@ func TestPostProcessor_UpdatePost(t *testing.T) {
 		mockStore.EXPECT().UpdatePost(gomock.Any(), accountID, postID, gomock.Any()).Return(
 			store.Post{ID: postID, AccountID: accountID, Content: newContent}, nil,
 		)
-		mockPublisher := NewMockEventPublisher(ctrl)
-		proc := New(mockStore, mockPublisher, logger)
+		mockWriter := NewMockOutboxWriter(ctrl)
+		proc := New(mockStore, mockWriter, logger)
 
 		result, err := proc.UpdatePost(context.Background(), accountID, postID, store.UpdatePostParams{Content: &newContent})
 
@@ -308,8 +308,8 @@ func TestPostProcessor_UpdatePost(t *testing.T) {
 		mockStore.EXPECT().UpdatePost(gomock.Any(), accountID, postID, gomock.Any()).Return(
 			store.Post{}, store.ErrNotFound,
 		)
-		mockPublisher := NewMockEventPublisher(ctrl)
-		proc := New(mockStore, mockPublisher, logger)
+		mockWriter := NewMockOutboxWriter(ctrl)
+		proc := New(mockStore, mockWriter, logger)
 
 		_, err := proc.UpdatePost(context.Background(), accountID, postID, store.UpdatePostParams{})
 
@@ -324,8 +324,8 @@ func TestPostProcessor_UpdatePost(t *testing.T) {
 		mockStore.EXPECT().UpdatePost(gomock.Any(), accountID, postID, gomock.Any()).Return(
 			store.Post{}, errors.New("db error"),
 		)
-		mockPublisher := NewMockEventPublisher(ctrl)
-		proc := New(mockStore, mockPublisher, logger)
+		mockWriter := NewMockOutboxWriter(ctrl)
+		proc := New(mockStore, mockWriter, logger)
 
 		_, err := proc.UpdatePost(context.Background(), accountID, postID, store.UpdatePostParams{})
 
@@ -345,8 +345,8 @@ func TestPostProcessor_DeletePost(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		mockStore := NewMockPostStore(ctrl)
 		mockStore.EXPECT().DeletePost(gomock.Any(), accountID, postID).Return(nil)
-		mockPublisher := NewMockEventPublisher(ctrl)
-		proc := New(mockStore, mockPublisher, logger)
+		mockWriter := NewMockOutboxWriter(ctrl)
+		proc := New(mockStore, mockWriter, logger)
 
 		err := proc.DeletePost(context.Background(), accountID, postID)
 
@@ -358,8 +358,8 @@ func TestPostProcessor_DeletePost(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		mockStore := NewMockPostStore(ctrl)
 		mockStore.EXPECT().DeletePost(gomock.Any(), accountID, postID).Return(store.ErrNotFound)
-		mockPublisher := NewMockEventPublisher(ctrl)
-		proc := New(mockStore, mockPublisher, logger)
+		mockWriter := NewMockOutboxWriter(ctrl)
+		proc := New(mockStore, mockWriter, logger)
 
 		err := proc.DeletePost(context.Background(), accountID, postID)
 
@@ -372,106 +372,13 @@ func TestPostProcessor_DeletePost(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		mockStore := NewMockPostStore(ctrl)
 		mockStore.EXPECT().DeletePost(gomock.Any(), accountID, postID).Return(errors.New("db error"))
-		mockPublisher := NewMockEventPublisher(ctrl)
-		proc := New(mockStore, mockPublisher, logger)
+		mockWriter := NewMockOutboxWriter(ctrl)
+		proc := New(mockStore, mockWriter, logger)
 
 		err := proc.DeletePost(context.Background(), accountID, postID)
 
 		require.Error(t, err)
 		assert.ErrorIs(t, err, ErrFailedDeletePost)
-	})
-}
-
-func TestPostProcessor_PublishPost(t *testing.T) {
-	t.Parallel()
-	logger := observability.NewLogger()
-	accountID := uuid.New()
-	postID := uuid.New()
-
-	t.Run("happy path", func(t *testing.T) {
-		t.Parallel()
-		ctrl := gomock.NewController(t)
-		mockStore := NewMockPostStore(ctrl)
-		mockStore.EXPECT().GetPostByID(gomock.Any(), accountID, postID).Return(
-			store.Post{ID: postID, AccountID: accountID}, nil,
-		)
-		mockStore.EXPECT().GetPlatformPostsByPostID(gomock.Any(), postID).Return(
-			[]store.PlatformPost{}, nil,
-		)
-		mockStore.EXPECT().CreatePlatformPost(gomock.Any(), gomock.Any()).Return(
-			store.PlatformPost{ID: uuid.New()}, nil,
-		).Times(2)
-		mockStore.EXPECT().UpdatePostStatus(gomock.Any(), accountID, postID, "publishing", (*time.Time)(nil)).Return(nil)
-		mockPublisher := NewMockEventPublisher(ctrl)
-		mockPublisher.EXPECT().Publish(gomock.Any(), "post.publish", postID.String(), gomock.Any()).Return(nil)
-		proc := New(mockStore, mockPublisher, logger)
-
-		err := proc.PublishPost(context.Background(), accountID, postID, []string{"x", "linkedin"})
-
-		require.NoError(t, err)
-	})
-
-	t.Run("post not found", func(t *testing.T) {
-		t.Parallel()
-		ctrl := gomock.NewController(t)
-		mockStore := NewMockPostStore(ctrl)
-		mockStore.EXPECT().GetPostByID(gomock.Any(), accountID, postID).Return(
-			store.Post{}, store.ErrNotFound,
-		)
-		mockPublisher := NewMockEventPublisher(ctrl)
-		proc := New(mockStore, mockPublisher, logger)
-
-		err := proc.PublishPost(context.Background(), accountID, postID, []string{"x"})
-
-		require.Error(t, err)
-		assert.ErrorIs(t, err, ErrPostNotFound)
-	})
-
-	t.Run("create platform post error", func(t *testing.T) {
-		t.Parallel()
-		ctrl := gomock.NewController(t)
-		mockStore := NewMockPostStore(ctrl)
-		mockStore.EXPECT().GetPostByID(gomock.Any(), accountID, postID).Return(
-			store.Post{ID: postID}, nil,
-		)
-		mockStore.EXPECT().GetPlatformPostsByPostID(gomock.Any(), postID).Return(
-			[]store.PlatformPost{}, nil,
-		)
-		mockStore.EXPECT().CreatePlatformPost(gomock.Any(), gomock.Any()).Return(
-			store.PlatformPost{}, errors.New("db error"),
-		)
-		mockPublisher := NewMockEventPublisher(ctrl)
-		proc := New(mockStore, mockPublisher, logger)
-
-		err := proc.PublishPost(context.Background(), accountID, postID, []string{"x"})
-
-		require.Error(t, err)
-		assert.ErrorIs(t, err, ErrFailedUpdatePost)
-	})
-
-	t.Run("update status error", func(t *testing.T) {
-		t.Parallel()
-		ctrl := gomock.NewController(t)
-		mockStore := NewMockPostStore(ctrl)
-		mockStore.EXPECT().GetPostByID(gomock.Any(), accountID, postID).Return(
-			store.Post{ID: postID}, nil,
-		)
-		mockStore.EXPECT().GetPlatformPostsByPostID(gomock.Any(), postID).Return(
-			[]store.PlatformPost{}, nil,
-		)
-		mockStore.EXPECT().CreatePlatformPost(gomock.Any(), gomock.Any()).Return(
-			store.PlatformPost{}, nil,
-		)
-		mockStore.EXPECT().UpdatePostStatus(gomock.Any(), accountID, postID, "publishing", (*time.Time)(nil)).Return(
-			errors.New("db error"),
-		)
-		mockPublisher := NewMockEventPublisher(ctrl)
-		proc := New(mockStore, mockPublisher, logger)
-
-		err := proc.PublishPost(context.Background(), accountID, postID, []string{"x"})
-
-		require.Error(t, err)
-		assert.ErrorIs(t, err, ErrFailedUpdatePost)
 	})
 }
 
@@ -492,8 +399,8 @@ func TestPostProcessor_SchedulePost(t *testing.T) {
 		mockStore.EXPECT().UpdatePost(gomock.Any(), accountID, postID, gomock.Any()).Return(
 			store.Post{ID: postID, Status: "scheduled"}, nil,
 		)
-		mockPublisher := NewMockEventPublisher(ctrl)
-		proc := New(mockStore, mockPublisher, logger)
+		mockWriter := NewMockOutboxWriter(ctrl)
+		proc := New(mockStore, mockWriter, logger)
 
 		result, err := proc.SchedulePost(context.Background(), accountID, postID, scheduledAt)
 
@@ -508,8 +415,8 @@ func TestPostProcessor_SchedulePost(t *testing.T) {
 		mockStore.EXPECT().GetPostByID(gomock.Any(), accountID, postID).Return(
 			store.Post{}, store.ErrNotFound,
 		)
-		mockPublisher := NewMockEventPublisher(ctrl)
-		proc := New(mockStore, mockPublisher, logger)
+		mockWriter := NewMockOutboxWriter(ctrl)
+		proc := New(mockStore, mockWriter, logger)
 
 		_, err := proc.SchedulePost(context.Background(), accountID, postID, scheduledAt)
 
@@ -527,8 +434,8 @@ func TestPostProcessor_SchedulePost(t *testing.T) {
 		mockStore.EXPECT().UpdatePost(gomock.Any(), accountID, postID, gomock.Any()).Return(
 			store.Post{}, errors.New("db error"),
 		)
-		mockPublisher := NewMockEventPublisher(ctrl)
-		proc := New(mockStore, mockPublisher, logger)
+		mockWriter := NewMockOutboxWriter(ctrl)
+		proc := New(mockStore, mockWriter, logger)
 
 		_, err := proc.SchedulePost(context.Background(), accountID, postID, scheduledAt)
 
@@ -549,7 +456,7 @@ func TestPostProcessor_UpdateDraft_PreservesMediaIDs(t *testing.T) {
 		t.Parallel()
 		ctrl := gomock.NewController(t)
 		mockStore := NewMockPostStore(ctrl)
-		mockPublisher := NewMockEventPublisher(ctrl)
+		mockWriter := NewMockOutboxWriter(ctrl)
 
 		expectedMediaIDs := store.UUIDArray{mediaID1, mediaID2}
 		contentType := "text"
@@ -569,7 +476,7 @@ func TestPostProcessor_UpdateDraft_PreservesMediaIDs(t *testing.T) {
 		mockStore.EXPECT().DeletePlatformPostsByPostID(gomock.Any(), postID).Return(nil)
 		mockStore.EXPECT().CreatePlatformPost(gomock.Any(), gomock.Any()).Return(store.PlatformPost{}, nil)
 
-		proc := New(mockStore, mockPublisher, logger)
+		proc := New(mockStore, mockWriter, logger)
 		result, err := proc.UpdateDraft(context.Background(), UpdateDraftParams{
 			AccountID:   accountID,
 			PostID:      postID,
@@ -589,7 +496,7 @@ func TestPostProcessor_UpdateDraft_PreservesMediaIDs(t *testing.T) {
 		t.Parallel()
 		ctrl := gomock.NewController(t)
 		mockStore := NewMockPostStore(ctrl)
-		mockPublisher := NewMockEventPublisher(ctrl)
+		mockWriter := NewMockOutboxWriter(ctrl)
 
 		mockStore.EXPECT().UpdatePost(
 			gomock.Any(),
@@ -603,7 +510,7 @@ func TestPostProcessor_UpdateDraft_PreservesMediaIDs(t *testing.T) {
 		mockStore.EXPECT().DeletePlatformPostsByPostID(gomock.Any(), postID).Return(nil)
 		// no platforms → no CreatePlatformPost calls
 
-		proc := New(mockStore, mockPublisher, logger)
+		proc := New(mockStore, mockWriter, logger)
 		_, err := proc.UpdateDraft(context.Background(), UpdateDraftParams{
 			AccountID:   accountID,
 			PostID:      postID,
@@ -632,8 +539,8 @@ func TestPostProcessor_GetPostWithPlatformPosts(t *testing.T) {
 		mockStore.EXPECT().GetPlatformPostsByPostID(gomock.Any(), postID).Return(
 			[]store.PlatformPost{{ID: uuid.New(), Platform: "x"}}, nil,
 		)
-		mockPublisher := NewMockEventPublisher(ctrl)
-		proc := New(mockStore, mockPublisher, logger)
+		mockWriter := NewMockOutboxWriter(ctrl)
+		proc := New(mockStore, mockWriter, logger)
 
 		result, err := proc.GetPostWithPlatformPosts(context.Background(), accountID, postID)
 
@@ -666,7 +573,7 @@ func TestPostProcessor_GetPostWithPlatformPosts(t *testing.T) {
 				}
 				mockStore.EXPECT().GetPostByID(gomock.Any(), accountID, postID).Return(store.Post{ID: postID}, nil)
 				mockStore.EXPECT().GetPlatformPostsByPostID(gomock.Any(), postID).Return(rows, nil)
-				proc := New(mockStore, NewMockEventPublisher(ctrl), logger)
+				proc := New(mockStore, NewMockOutboxWriter(ctrl), logger)
 
 				result, err := proc.GetPostWithPlatformPosts(context.Background(), accountID, postID)
 
@@ -693,7 +600,7 @@ func TestPostProcessor_GetPostWithPlatformPosts(t *testing.T) {
 		mockStore.EXPECT().GetMediaByIDs(gomock.Any(), []uuid.UUID{first, second}).Return(
 			[]store.Media{{ID: second}, {ID: first}}, nil,
 		)
-		proc := New(mockStore, NewMockEventPublisher(ctrl), logger)
+		proc := New(mockStore, NewMockOutboxWriter(ctrl), logger)
 
 		result, err := proc.GetPostWithPlatformPosts(context.Background(), accountID, postID)
 
@@ -711,8 +618,8 @@ func TestPostProcessor_GetPostWithPlatformPosts(t *testing.T) {
 		mockStore.EXPECT().GetPostByID(gomock.Any(), accountID, postID).Return(
 			store.Post{}, store.ErrNotFound,
 		)
-		mockPublisher := NewMockEventPublisher(ctrl)
-		proc := New(mockStore, mockPublisher, logger)
+		mockWriter := NewMockOutboxWriter(ctrl)
+		proc := New(mockStore, mockWriter, logger)
 
 		_, err := proc.GetPostWithPlatformPosts(context.Background(), accountID, postID)
 
@@ -730,8 +637,8 @@ func TestPostProcessor_GetPostWithPlatformPosts(t *testing.T) {
 		mockStore.EXPECT().GetPlatformPostsByPostID(gomock.Any(), postID).Return(
 			nil, errors.New("db error"),
 		)
-		mockPublisher := NewMockEventPublisher(ctrl)
-		proc := New(mockStore, mockPublisher, logger)
+		mockWriter := NewMockOutboxWriter(ctrl)
+		proc := New(mockStore, mockWriter, logger)
 
 		_, err := proc.GetPostWithPlatformPosts(context.Background(), accountID, postID)
 
@@ -756,8 +663,8 @@ func TestPostProcessor_SaveDraft(t *testing.T) {
 		mockStore.EXPECT().CreatePlatformPost(gomock.Any(), gomock.Any()).Return(
 			store.PlatformPost{ID: uuid.New(), PostID: postID, Platform: "x"}, nil,
 		)
-		mockPublisher := NewMockEventPublisher(ctrl)
-		proc := New(mockStore, mockPublisher, logger)
+		mockWriter := NewMockOutboxWriter(ctrl)
+		proc := New(mockStore, mockWriter, logger)
 
 		result, err := proc.SaveDraft(context.Background(), SaveDraftParams{
 			AccountID:   accountID,
@@ -779,7 +686,7 @@ func TestPostProcessor_SaveDraft(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		mockStore := NewMockPostStore(ctrl)
 		mockTitler := NewMockTitleGenerator(ctrl)
-		mockPublisher := NewMockEventPublisher(ctrl)
+		mockWriter := NewMockOutboxWriter(ctrl)
 
 		mockTitler.EXPECT().GenerateTitle(gomock.Any(), "Some draft content").
 			Return("Draft Title", nil)
@@ -794,7 +701,7 @@ func TestPostProcessor_SaveDraft(t *testing.T) {
 			store.PlatformPost{ID: uuid.New(), PostID: postID, Platform: "x"}, nil,
 		)
 
-		proc := New(mockStore, mockPublisher, logger)
+		proc := New(mockStore, mockWriter, logger)
 		proc.SetTitler(mockTitler)
 
 		result, err := proc.SaveDraft(context.Background(), SaveDraftParams{
@@ -811,6 +718,58 @@ func TestPostProcessor_SaveDraft(t *testing.T) {
 		assert.Equal(t, "Draft Title", *result.Title)
 	})
 
+	t.Run("title from the caller", func(t *testing.T) {
+		t.Parallel()
+		readyTitle := "Ready Title"
+		emptyTitle := ""
+		tests := []struct {
+			name       string
+			title      *string
+			wantTitler int
+			wantTitle  *string
+		}{
+			{name: "ready title is used and the titler does not run", title: &readyTitle, wantTitler: 0, wantTitle: &readyTitle},
+			{name: "empty title gives a post with no title and no titler call", title: &emptyTitle, wantTitler: 0, wantTitle: nil},
+			{name: "nil title calls the titler once", title: nil, wantTitler: 1, wantTitle: func() *string { s := "Generated Title"; return &s }()},
+		}
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				t.Parallel()
+				ctrl := gomock.NewController(t)
+				mockStore := NewMockPostStore(ctrl)
+				mockTitler := NewMockTitleGenerator(ctrl)
+				mockWriter := NewMockOutboxWriter(ctrl)
+				if tt.wantTitler > 0 {
+					mockTitler.EXPECT().GenerateTitle(gomock.Any(), "Some draft content").
+						Return("Generated Title", nil).Times(tt.wantTitler)
+				}
+				var gotTitle *string
+				mockStore.EXPECT().CreatePost(gomock.Any(), gomock.Any()).
+					DoAndReturn(func(ctx context.Context, params store.CreatePostParams) (store.Post, error) {
+						gotTitle = params.Title
+						return store.Post{ID: postID, AccountID: accountID, Title: params.Title, Status: "draft"}, nil
+					})
+				proc := New(mockStore, mockWriter, logger)
+				proc.SetTitler(mockTitler)
+
+				_, err := proc.SaveDraft(context.Background(), SaveDraftParams{
+					AccountID:   accountID,
+					Content:     "Some draft content",
+					ContentType: "text",
+					Title:       tt.title,
+				})
+
+				require.NoError(t, err)
+				if tt.wantTitle == nil {
+					assert.Nil(t, gotTitle)
+					return
+				}
+				require.NotNil(t, gotTitle)
+				assert.Equal(t, *tt.wantTitle, *gotTitle)
+			})
+		}
+	})
+
 	t.Run("create post error returns ErrFailedSaveDraft", func(t *testing.T) {
 		t.Parallel()
 		ctrl := gomock.NewController(t)
@@ -818,8 +777,8 @@ func TestPostProcessor_SaveDraft(t *testing.T) {
 		mockStore.EXPECT().CreatePost(gomock.Any(), gomock.Any()).Return(
 			store.Post{}, errors.New("db error"),
 		)
-		mockPublisher := NewMockEventPublisher(ctrl)
-		proc := New(mockStore, mockPublisher, logger)
+		mockWriter := NewMockOutboxWriter(ctrl)
+		proc := New(mockStore, mockWriter, logger)
 
 		_, err := proc.SaveDraft(context.Background(), SaveDraftParams{
 			AccountID: accountID,
@@ -840,8 +799,8 @@ func TestPostProcessor_SaveDraft(t *testing.T) {
 		mockStore.EXPECT().CreatePlatformPost(gomock.Any(), gomock.Any()).Return(
 			store.PlatformPost{}, errors.New("db error"),
 		)
-		mockPublisher := NewMockEventPublisher(ctrl)
-		proc := New(mockStore, mockPublisher, logger)
+		mockWriter := NewMockOutboxWriter(ctrl)
+		proc := New(mockStore, mockWriter, logger)
 
 		xContent := "x text"
 		_, err := proc.SaveDraft(context.Background(), SaveDraftParams{
@@ -857,103 +816,6 @@ func TestPostProcessor_SaveDraft(t *testing.T) {
 	})
 }
 
-func TestPostProcessor_RetryFailedPlatformPosts(t *testing.T) {
-	t.Parallel()
-	logger := observability.NewLogger()
-	accountID := uuid.New()
-	postID := uuid.New()
-
-	t.Run("happy path", func(t *testing.T) {
-		t.Parallel()
-		ctrl := gomock.NewController(t)
-		mockStore := NewMockPostStore(ctrl)
-		mockStore.EXPECT().GetPostByID(gomock.Any(), accountID, postID).Return(
-			store.Post{ID: postID, AccountID: accountID}, nil,
-		)
-		mockStore.EXPECT().ResetPlatformPostsForRetry(gomock.Any(), postID).Return(nil)
-		mockStore.EXPECT().UpdatePostStatus(gomock.Any(), accountID, postID, store.PostStatusPublishing, (*time.Time)(nil)).Return(nil)
-		mockStore.EXPECT().GetPlatformPostsByPostID(gomock.Any(), postID).Return(
-			[]store.PlatformPost{{Platform: "x"}, {Platform: "linkedin"}}, nil,
-		)
-		mockPublisher := NewMockEventPublisher(ctrl)
-		mockPublisher.EXPECT().Publish(gomock.Any(), "post.publish", postID.String(), gomock.Any()).Return(nil)
-		proc := New(mockStore, mockPublisher, logger)
-
-		err := proc.RetryFailedPlatformPosts(context.Background(), accountID, postID)
-
-		require.NoError(t, err)
-	})
-
-	t.Run("post not found returns ErrPostNotFound", func(t *testing.T) {
-		t.Parallel()
-		ctrl := gomock.NewController(t)
-		mockStore := NewMockPostStore(ctrl)
-		mockStore.EXPECT().GetPostByID(gomock.Any(), accountID, postID).Return(
-			store.Post{}, store.ErrNotFound,
-		)
-		mockPublisher := NewMockEventPublisher(ctrl)
-		proc := New(mockStore, mockPublisher, logger)
-
-		err := proc.RetryFailedPlatformPosts(context.Background(), accountID, postID)
-
-		require.Error(t, err)
-		assert.ErrorIs(t, err, ErrPostNotFound)
-	})
-
-	t.Run("get post db error returns ErrFailedRetryPost", func(t *testing.T) {
-		t.Parallel()
-		ctrl := gomock.NewController(t)
-		mockStore := NewMockPostStore(ctrl)
-		mockStore.EXPECT().GetPostByID(gomock.Any(), accountID, postID).Return(
-			store.Post{}, errors.New("db error"),
-		)
-		mockPublisher := NewMockEventPublisher(ctrl)
-		proc := New(mockStore, mockPublisher, logger)
-
-		err := proc.RetryFailedPlatformPosts(context.Background(), accountID, postID)
-
-		require.Error(t, err)
-		assert.ErrorIs(t, err, ErrFailedRetryPost)
-	})
-
-	t.Run("reset platform posts error returns ErrFailedRetryPost", func(t *testing.T) {
-		t.Parallel()
-		ctrl := gomock.NewController(t)
-		mockStore := NewMockPostStore(ctrl)
-		mockStore.EXPECT().GetPostByID(gomock.Any(), accountID, postID).Return(
-			store.Post{ID: postID, AccountID: accountID}, nil,
-		)
-		mockStore.EXPECT().ResetPlatformPostsForRetry(gomock.Any(), postID).Return(errors.New("db error"))
-		mockPublisher := NewMockEventPublisher(ctrl)
-		proc := New(mockStore, mockPublisher, logger)
-
-		err := proc.RetryFailedPlatformPosts(context.Background(), accountID, postID)
-
-		require.Error(t, err)
-		assert.ErrorIs(t, err, ErrFailedRetryPost)
-	})
-
-	t.Run("update post status error returns ErrFailedRetryPost", func(t *testing.T) {
-		t.Parallel()
-		ctrl := gomock.NewController(t)
-		mockStore := NewMockPostStore(ctrl)
-		mockStore.EXPECT().GetPostByID(gomock.Any(), accountID, postID).Return(
-			store.Post{ID: postID, AccountID: accountID}, nil,
-		)
-		mockStore.EXPECT().ResetPlatformPostsForRetry(gomock.Any(), postID).Return(nil)
-		mockStore.EXPECT().UpdatePostStatus(gomock.Any(), accountID, postID, store.PostStatusPublishing, (*time.Time)(nil)).Return(
-			errors.New("db error"),
-		)
-		mockPublisher := NewMockEventPublisher(ctrl)
-		proc := New(mockStore, mockPublisher, logger)
-
-		err := proc.RetryFailedPlatformPosts(context.Background(), accountID, postID)
-
-		require.Error(t, err)
-		assert.ErrorIs(t, err, ErrFailedRetryPost)
-	})
-}
-
 func TestPostProcessor_UnlinkMedia(t *testing.T) {
 	t.Parallel()
 	logger := observability.NewLogger()
@@ -966,7 +828,7 @@ func TestPostProcessor_UnlinkMedia(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		mockStore := NewMockPostStore(ctrl)
 		mockStore.EXPECT().UnlinkMediaFromPost(gomock.Any(), accountID, postID, mediaID).Return(nil)
-		proc := New(mockStore, NewMockEventPublisher(ctrl), logger)
+		proc := New(mockStore, NewMockOutboxWriter(ctrl), logger)
 
 		err := proc.UnlinkMedia(context.Background(), accountID, postID, mediaID)
 		require.NoError(t, err)
@@ -978,7 +840,7 @@ func TestPostProcessor_UnlinkMedia(t *testing.T) {
 		mockStore := NewMockPostStore(ctrl)
 		mockStore.EXPECT().UnlinkMediaFromPost(gomock.Any(), accountID, postID, mediaID).Return(store.ErrNotFound)
 		mockStore.EXPECT().GetPostByID(gomock.Any(), accountID, postID).Return(store.Post{}, store.ErrNotFound)
-		proc := New(mockStore, NewMockEventPublisher(ctrl), logger)
+		proc := New(mockStore, NewMockOutboxWriter(ctrl), logger)
 
 		err := proc.UnlinkMedia(context.Background(), accountID, postID, mediaID)
 		require.ErrorIs(t, err, ErrPostNotFound)
@@ -990,7 +852,7 @@ func TestPostProcessor_UnlinkMedia(t *testing.T) {
 		mockStore := NewMockPostStore(ctrl)
 		mockStore.EXPECT().UnlinkMediaFromPost(gomock.Any(), accountID, postID, mediaID).Return(store.ErrNotFound)
 		mockStore.EXPECT().GetPostByID(gomock.Any(), accountID, postID).Return(store.Post{ID: postID}, nil)
-		proc := New(mockStore, NewMockEventPublisher(ctrl), logger)
+		proc := New(mockStore, NewMockOutboxWriter(ctrl), logger)
 
 		err := proc.UnlinkMedia(context.Background(), accountID, postID, mediaID)
 		require.ErrorIs(t, err, ErrMediaNotAttached)
@@ -1001,7 +863,7 @@ func TestPostProcessor_UnlinkMedia(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		mockStore := NewMockPostStore(ctrl)
 		mockStore.EXPECT().UnlinkMediaFromPost(gomock.Any(), accountID, postID, mediaID).Return(errors.New("db exploded"))
-		proc := New(mockStore, NewMockEventPublisher(ctrl), logger)
+		proc := New(mockStore, NewMockOutboxWriter(ctrl), logger)
 
 		err := proc.UnlinkMedia(context.Background(), accountID, postID, mediaID)
 		require.ErrorIs(t, err, ErrFailedUnlinkMedia)

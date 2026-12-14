@@ -3,16 +3,24 @@ package workers
 import (
 	"context"
 	"encoding/json"
+	"sync/atomic"
+	"testing"
 	"time"
 
+	platformdb "meerkat/platform/db"
+	"meerkat/platform/kafka"
+	"meerkat/platform/observability"
 	"meerkat/services/core/internal/infra/store"
+	"meerkat/services/core/internal/outbox"
 	"meerkat/services/core/internal/platform/adapters"
 
 	"github.com/google/uuid"
+	"github.com/stretchr/testify/require"
 )
 
 // mockPublishStore implements PublishStore for testing
 type mockPublishStore struct {
+	beginTx                          func(ctx context.Context) (context.Context, *platformdb.Tx, error)
 	getPostByID                      func(ctx context.Context, accountID, id uuid.UUID) (store.Post, error)
 	getPlatformPostsByPostID         func(ctx context.Context, postID uuid.UUID) ([]store.PlatformPost, error)
 	getPlatformConnectionByAcctPlat  func(ctx context.Context, accountID uuid.UUID, platform, platformUserID string) (store.PlatformConnection, error)
@@ -22,11 +30,16 @@ type mockPublishStore struct {
 	getMediaByIDs                    func(ctx context.Context, ids []uuid.UUID) ([]store.Media, error)
 	claimPlatformPostForPublishing   func(ctx context.Context, id uuid.UUID) (bool, error)
 	failPlatformPost                 func(ctx context.Context, params store.FailPlatformPostParams) (bool, error)
+	getPlatformPostOwner             func(ctx context.Context, platformPostID uuid.UUID) (store.PlatformPostOwner, error)
 
 	// Track calls for assertions
 	updatePlatformPostStatusCalls []updatePlatformPostStatusCall
 	updatePostStatusCalls         []updatePostStatusCall
 	failPlatformPostCalls         []store.FailPlatformPostParams
+}
+
+func (m *mockPublishStore) BeginTx(ctx context.Context) (context.Context, *platformdb.Tx, error) {
+	return beginTxOrDefault(ctx, m.beginTx)
 }
 
 // FailPlatformPost records the call. The default result is a write that applied.
@@ -36,6 +49,21 @@ func (m *mockPublishStore) FailPlatformPost(ctx context.Context, params store.Fa
 		return m.failPlatformPost(ctx, params)
 	}
 	return true, nil
+}
+
+// ownerReadOf builds a platform post owner read that returns one fixed row.
+func ownerReadOf(accountID, postID uuid.UUID, platform string) func(context.Context, uuid.UUID) (store.PlatformPostOwner, error) {
+	return func(context.Context, uuid.UUID) (store.PlatformPostOwner, error) {
+		return store.PlatformPostOwner{AccountID: accountID, PostID: postID, Platform: platform}, nil
+	}
+}
+
+// GetPlatformPostOwner returns store.ErrNotFound unless a case sets getPlatformPostOwner.
+func (m *mockPublishStore) GetPlatformPostOwner(ctx context.Context, platformPostID uuid.UUID) (store.PlatformPostOwner, error) {
+	if m.getPlatformPostOwner != nil {
+		return m.getPlatformPostOwner(ctx, platformPostID)
+	}
+	return store.PlatformPostOwner{}, store.ErrNotFound
 }
 
 func (m *mockPublishStore) ClaimPlatformPostForPublishing(ctx context.Context, id uuid.UUID) (bool, error) {
@@ -250,6 +278,7 @@ func (m *mockAsyncStore) UpdateAwaitingMediaHandle(ctx context.Context, id uuid.
 
 // mockSchedulerStore implements SchedulerStore for testing.
 type mockSchedulerStore struct {
+	beginTx               func(ctx context.Context) (context.Context, *platformdb.Tx, error)
 	getDueScheduledPosts  func(ctx context.Context, now time.Time) ([]store.Post, error)
 	claimDueScheduledPost func(ctx context.Context, accountID, id uuid.UUID, now time.Time) (string, bool, error)
 
@@ -261,6 +290,10 @@ type claimDueCall struct {
 	AccountID uuid.UUID
 	ID        uuid.UUID
 	Now       time.Time
+}
+
+func (m *mockSchedulerStore) BeginTx(ctx context.Context) (context.Context, *platformdb.Tx, error) {
+	return beginTxOrDefault(ctx, m.beginTx)
 }
 
 func (m *mockSchedulerStore) GetDueScheduledPosts(ctx context.Context, now time.Time) ([]store.Post, error) {
@@ -282,6 +315,7 @@ func (m *mockSchedulerStore) ClaimDueScheduledPost(ctx context.Context, accountI
 
 // mockRecoveryStore implements RecoveryStore for testing.
 type mockRecoveryStore struct {
+	beginTx                func(ctx context.Context) (context.Context, *platformdb.Tx, error)
 	takeStalePendingPosts  func(ctx context.Context, staleBefore time.Time, limit int) ([]store.StalePost, error)
 	takeStalePlatformPosts func(ctx context.Context, status string, staleBefore time.Time, limit int) ([]store.StalePlatformPost, error)
 
@@ -294,6 +328,10 @@ type takeCall struct {
 	Status      string
 	StaleBefore time.Time
 	Limit       int
+}
+
+func (m *mockRecoveryStore) BeginTx(ctx context.Context) (context.Context, *platformdb.Tx, error) {
+	return beginTxOrDefault(ctx, m.beginTx)
 }
 
 // TakeStalePendingPosts records the call. The default result is an empty slice.
@@ -338,24 +376,90 @@ func (m *mockAsyncStore) ListPlatformPostsAwaitingMedia(ctx context.Context, lim
 	return nil, nil
 }
 
-// mockEventPublisher records Publish calls for assertions.
-type mockEventPublisher struct {
-	publishFn    func(ctx context.Context, topic, key string, payload any) error
-	publishCalls []eventPublisherCall
+// mockOutboxWriter records the events of each successful Insert. Like the real store, it
+// refuses a context that holds no trace ID, so each test also proves the span of its caller.
+type mockOutboxWriter struct {
+	insertFn func(ctx context.Context, events ...outbox.Event) error
+
+	events      []outbox.Event
+	insertCalls int
 }
 
-type eventPublisherCall struct {
-	Topic   string
-	Key     string
-	Payload any
-}
-
-func (m *mockEventPublisher) Publish(ctx context.Context, topic, key string, payload any) error {
-	m.publishCalls = append(m.publishCalls, eventPublisherCall{Topic: topic, Key: key, Payload: payload})
-	if m.publishFn != nil {
-		return m.publishFn(ctx, topic, key, payload)
+func (m *mockOutboxWriter) Insert(ctx context.Context, events ...outbox.Event) error {
+	m.insertCalls++
+	if observability.TraceIDFromContext(ctx) == "" {
+		return store.ErrMissingTraceID
 	}
+	if m.insertFn != nil {
+		if err := m.insertFn(ctx, events...); err != nil {
+			return err
+		}
+	}
+	m.events = append(m.events, events...)
 	return nil
+}
+
+// payloadOf returns the JSON object of the payload of an event, so a test compares data
+// fields whatever Go type the worker used.
+func payloadOf(t *testing.T, event outbox.Event) map[string]any {
+	t.Helper()
+	raw, err := json.Marshal(event.Payload)
+	require.NoError(t, err)
+	var data map[string]any
+	require.NoError(t, json.Unmarshal(raw, &data))
+	return data
+}
+
+// fakeTx counts the commits and the rollbacks of the handles that it gives out.
+type fakeTx struct {
+	commits   atomic.Int32
+	rollbacks atomic.Int32
+	beginErr  error
+}
+
+func (f *fakeTx) begin(ctx context.Context) (context.Context, *platformdb.Tx, error) {
+	if f.beginErr != nil {
+		return ctx, nil, f.beginErr
+	}
+	return ctx, platformdb.NewTx(
+		func() error { f.commits.Add(1); return nil },
+		func() error { f.rollbacks.Add(1); return nil },
+	), nil
+}
+
+// envelopeOf builds the envelope that platform/workers gives to Process. The data goes through
+// JSON, as it does on the wire.
+func envelopeOf(t *testing.T, eventType string, accountID uuid.UUID, data any) kafka.EventMessage {
+	t.Helper()
+	raw, err := json.Marshal(data)
+	require.NoError(t, err)
+	var fields map[string]any
+	require.NoError(t, json.Unmarshal(raw, &fields))
+	return kafka.EventMessage{
+		ID:        uuid.NewString(),
+		Type:      eventType,
+		AccountID: accountID.String(),
+		Data:      fields,
+		Timestamp: time.Now().UTC().Format(time.RFC3339),
+	}
+}
+
+// tracedContext returns a context that holds a trace ID, as the consumer span of
+// platform/workers gives to Process.
+func tracedContext(t *testing.T) context.Context {
+	t.Helper()
+	ctx, err := observability.ContextWithTraceID(context.Background(), "0123456789abcdef0123456789abcdef")
+	require.NoError(t, err)
+	return ctx
+}
+
+// beginTxOrDefault is the shared BeginTx of the store mocks. Without a test function it gives a
+// handle that does nothing.
+func beginTxOrDefault(ctx context.Context, fn func(context.Context) (context.Context, *platformdb.Tx, error)) (context.Context, *platformdb.Tx, error) {
+	if fn != nil {
+		return fn(ctx)
+	}
+	return ctx, platformdb.NewTx(func() error { return nil }, func() error { return nil }), nil
 }
 
 // mockAsyncAdapter implements AsyncPlatformAdapter on top of mockAdapter.

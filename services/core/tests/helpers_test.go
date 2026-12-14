@@ -6,7 +6,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -15,11 +14,11 @@ import (
 
 	"meerkat/services/core/internal/infra/store"
 	"meerkat/services/core/tests/testenv"
+	"meerkat/services/core/tests/testkit"
 
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
-	"golang.org/x/crypto/bcrypt"
 )
 
 // Client is a thin HTTP client bound to the already-running API server
@@ -107,52 +106,8 @@ type seedUserResult struct {
 // signed JWT that the running server will accept.
 func seedUserWithAccount(t *testing.T, s *store.Store) seedUserResult {
 	t.Helper()
-	ctx := context.Background()
-
-	userID := uuid.New()
-	_, err := s.GetDB().ExecContext(ctx,
-		`INSERT INTO users (id, first_name, last_name, stripe_customer_id) VALUES ($1, $2, $3, $4)`,
-		userID, "Test", "User-"+userID.String()[:8], "")
-	require.NoError(t, err)
-
-	// user_auth row required by the email login path (and the JWT validator
-	// cross-references it via GetUserByAuthID).
-	authID := uuid.New()
-	_, err = s.GetDB().ExecContext(ctx,
-		`INSERT INTO user_auth (id, user_id, auth_type) VALUES ($1, $2, $3)`,
-		authID, userID, "email")
-	require.NoError(t, err)
-
-	hashed, err := bcrypt.GenerateFromPassword([]byte("TestPass1!"), bcrypt.MinCost)
-	require.NoError(t, err)
-	email := fmt.Sprintf("user-%s@test.example.com", userID.String()[:8])
-	_, err = s.GetDB().ExecContext(ctx,
-		`INSERT INTO email_auth (auth_id, email, hashed_password) VALUES ($1, $2, $3)`,
-		authID, email, string(hashed))
-	require.NoError(t, err)
-
-	account, err := s.CreateAccount(ctx, store.CreateAccountParams{
-		Name:        "Test Account " + userID.String()[:8],
-		Slug:        "test-" + userID.String()[:8],
-		OwnerUserID: userID,
-		Plan:        "free",
-	})
-	require.NoError(t, err)
-
-	t.Cleanup(func() {
-		bg := context.Background()
-		// Delete in reverse FK order.
-		_, _ = s.GetDB().ExecContext(bg, `DELETE FROM accounts WHERE id = $1`, account.ID)
-		_, _ = s.GetDB().ExecContext(bg, `DELETE FROM email_auth WHERE auth_id = $1`, authID)
-		_, _ = s.GetDB().ExecContext(bg, `DELETE FROM user_auth WHERE id = $1`, authID)
-		_, _ = s.GetDB().ExecContext(bg, `DELETE FROM users WHERE id = $1`, userID)
-	})
-
-	return seedUserResult{
-		UserID:    userID,
-		AccountID: account.ID,
-		Token:     newJWT(t, userID, account.ID),
-	}
+	user := testkit.SeedUserWithAccount(t, s, envOrDefault("AUTH_JWT_SECRET", "base_secret"))
+	return seedUserResult{UserID: user.UserID, AccountID: user.AccountID, Token: user.Token}
 }
 
 type seedPostOpts struct {
@@ -164,35 +119,7 @@ type seedPostOpts struct {
 
 func seedPost(t *testing.T, s *store.Store, accountID uuid.UUID, opts seedPostOpts) store.Post {
 	t.Helper()
-	if opts.Content == "" {
-		opts.Content = "test content"
-	}
-	if opts.ContentType == "" {
-		opts.ContentType = "text"
-	}
-	if opts.Status == "" {
-		opts.Status = "draft"
-	}
-	if opts.Source == "" {
-		opts.Source = "manual"
-	}
-
-	post, err := s.CreatePost(context.Background(), store.CreatePostParams{
-		AccountID:   accountID,
-		Content:     opts.Content,
-		ContentType: opts.ContentType,
-		Status:      opts.Status,
-		Source:      opts.Source,
-		Tags:        store.StringArray{},
-		MediaIDs:    store.UUIDArray{},
-	})
-	require.NoError(t, err)
-
-	t.Cleanup(func() {
-		_, _ = s.GetDB().ExecContext(context.Background(),
-			`DELETE FROM posts WHERE id = $1`, post.ID)
-	})
-	return post
+	return testkit.SeedPost(t, s, accountID, testkit.PostOpts(opts))
 }
 
 type seedBlogOpts struct {
@@ -273,20 +200,7 @@ func seedVoiceProfile(t *testing.T, s *store.Store, accountID uuid.UUID) store.V
 
 func seedPlatformConnection(t *testing.T, s *store.Store, accountID uuid.UUID, platform string) store.PlatformConnection {
 	t.Helper()
-	conn, err := s.CreatePlatformConnection(context.Background(), store.CreatePlatformConnectionParams{
-		AccountID:      accountID,
-		Platform:       platform,
-		PlatformUserID: "test-user-" + uuid.New().String()[:8],
-		AccessToken:    "fake-access-token",
-		Scopes:         store.StringArray{},
-	})
-	require.NoError(t, err)
-
-	t.Cleanup(func() {
-		_, _ = s.GetDB().ExecContext(context.Background(),
-			`DELETE FROM platform_connections WHERE id = $1`, conn.ID)
-	})
-	return conn
+	return testkit.SeedPlatformConnection(t, s, accountID, platform, "fake-access-token")
 }
 
 // seedGoogleOAuthUser inserts a user + Google OAuth auth row for integration tests.

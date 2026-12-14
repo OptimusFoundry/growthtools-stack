@@ -43,7 +43,7 @@ test: test-up
 	set -e; set -a; . ./env.test; eval "$$(../../scripts/test-stack-env --export)"; set +a; \
 	go test -race -short ./... && \
 	go test -race ./internal/infra/store/... && \
-	go test -v -race -tags=integration ./tests/...
+	go test -v -race -p 1 -tags=integration ./tests/...
 	$(MAKE) test-down
 
 # =============================================================================

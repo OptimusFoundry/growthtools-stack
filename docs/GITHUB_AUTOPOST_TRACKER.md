@@ -12,7 +12,7 @@ Legend: `[ ]` not started · `[~]` in progress · `[x]` done · `[-]` skipped
 - [x] HMAC signature validation
 - [x] Duplicate event deduplication
 - [x] `github_events` table with basic schema
-- [x] GitHub worker consuming `github.event` Kafka topic (stub)
+- [x] GitHub worker deleted. Capture and draft events use the outbox and the `meerkat.` Kafka topics
 
 ## Phase 1 — Data model & repo management
 

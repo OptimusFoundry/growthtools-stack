@@ -14,16 +14,13 @@ import (
 
 	"meerkat/platform/observability"
 	"meerkat/services/core/internal/infra/store"
+	"meerkat/services/core/internal/infra/topics"
+	"meerkat/services/core/internal/outbox"
 
 	"github.com/google/uuid"
 )
 
-// TopicCaptureRequests is the Kafka topic base-server publishes to when a
-// commit should be handed off to the capture-worker. The capture-worker
-// consumes this and publishes outcomes to TopicCaptureResults.
-const TopicCaptureRequests = "github.capture.requests"
-
-// CaptureRequest is the github.capture.requests message body.
+// CaptureRequest is the meerkat.github-capture-requests message body.
 type CaptureRequest struct {
 	CommitID uuid.UUID `json:"commit_id"`
 	SHA      string    `json:"sha"`
@@ -284,9 +281,6 @@ func (p *GitHubProcessor) handleWorkflowRun(ctx context.Context, repo store.GitH
 		return nil
 	}
 
-	if p.publisher == nil {
-		return nil
-	}
 	p.enqueueCaptureRequests(context.WithoutCancel(ctx), repo, []store.GitHubCommit{commit}, false)
 	return nil
 }
@@ -370,7 +364,7 @@ func diffTouchesFrontend(diff string) bool {
 	return false
 }
 
-// enqueueCaptureRequests publishes one github.capture.requests message per
+// enqueueCaptureRequests writes one capture request to the outbox for each
 // newly-inserted commit. The app URL (when derivable) comes from the repo
 // README, and the unified diff comes from GitHub's API — both are fetched
 // server-side using the user's stored OAuth token so the capture-worker
@@ -382,6 +376,7 @@ func (p *GitHubProcessor) enqueueCaptureRequests(ctx context.Context, repo store
 	conn, err := p.store.GetGitHubConnectionByID(ctx, repo.ConnectionID)
 	if err != nil {
 		p.logger.Error(ctx, "failed to load github connection for capture enqueue", err)
+		p.markAllCaptureFailed(ctx, commits, "could not load the GitHub connection for this repo; start the capture again")
 		return
 	}
 
@@ -391,11 +386,13 @@ func (p *GitHubProcessor) enqueueCaptureRequests(ctx context.Context, repo store
 	readme, readmeErr := p.githubClient.GetRepoReadme(ctx, conn.AccessToken, repo.Owner, repo.Name)
 	if readmeErr != nil {
 		p.logger.Error(ctx, fmt.Sprintf("failed to fetch README for %s/%s; skipping capture enqueue", repo.Owner, repo.Name), readmeErr)
+		p.markAllCaptureFailed(ctx, commits, "could not read the README of this repo from GitHub; start the capture again")
 		return
 	}
 	appURL, appURLErr := appURLFromReadme(readme)
 	if appURLErr != nil {
 		p.logger.Error(ctx, fmt.Sprintf("no app URL found in README for %s/%s; skipping capture enqueue", repo.Owner, repo.Name), appURLErr)
+		p.markAllCaptureFailed(ctx, commits, "the README of this repo has no line with an App URL; add one and start the capture again")
 		return
 	}
 	repo = withStorybookDefaults(repo, readme)
@@ -473,8 +470,41 @@ func (p *GitHubProcessor) enqueueCaptureRequests(ctx context.Context, repo store
 			}
 			req.StoryComponents = storyComponents
 		}
-		if err := p.publisher.Publish(ctx, TopicCaptureRequests, commit.ID.String(), req); err != nil {
-			p.logger.Error(ctx, fmt.Sprintf("failed to enqueue capture request for %s", commit.SHA), err)
+		insertErr := p.outbox.Insert(ctx, outbox.Event{
+			AccountID: repo.AccountID,
+			Topic:     topics.GitHubCaptureRequests,
+			Type:      "github.capture.requested",
+			Key:       commit.ID.String(),
+			Payload:   req,
+		})
+		if insertErr != nil {
+			p.logger.Error(ctx, fmt.Sprintf("failed to enqueue capture request for %s", commit.SHA), insertErr)
+			reason := "capture request could not be queued; start the capture again"
+			var tooLarge *outbox.EventTooLargeError
+			if errors.As(insertErr, &tooLarge) {
+				reason = fmt.Sprintf("capture request is too large to queue (%d bytes, limit %d bytes)", tooLarge.Size, tooLarge.Limit)
+			}
+			p.markCaptureFailed(ctx, commit.ID, reason)
 		}
+	}
+}
+
+func (p *GitHubProcessor) markAllCaptureFailed(ctx context.Context, commits []store.GitHubCommit, reason string) {
+	for _, commit := range commits {
+		p.markCaptureFailed(ctx, commit.ID, reason)
+	}
+}
+
+// markCaptureFailed writes "failed" and the reason to the commit. It never returns an error.
+func (p *GitHubProcessor) markCaptureFailed(ctx context.Context, commitID uuid.UUID, reason string) {
+	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	payload, err := json.Marshal(map[string]string{"error": reason})
+	if err != nil {
+		p.logger.Error(ctx, fmt.Sprintf("failed to encode capture failure for commit %s: %s", commitID, reason), err)
+		return
+	}
+	if err := p.store.UpdateGitHubCommitCapture(writeCtx, commitID, payload); err != nil {
+		p.logger.Error(ctx, fmt.Sprintf("failed to mark commit %s capture failed: %s", commitID, reason), err)
 	}
 }

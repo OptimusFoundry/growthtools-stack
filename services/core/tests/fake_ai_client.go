@@ -5,6 +5,8 @@ package tests
 import (
 	"context"
 	"strings"
+	"sync"
+	"time"
 
 	"meerkat/services/core/internal/infra/clients/aiclient"
 )
@@ -18,9 +20,56 @@ type fakeAIClient struct {
 	CreateJSONMessageFn func(ctx context.Context, systemPrompt string, messages []aiclient.Message, maxTokens int) (string, error)
 	StreamMessageFn     func(ctx context.Context, systemPrompt string, messages []aiclient.Message, maxTokens int, onChunk func(string)) error
 	StreamJSONMessageFn func(ctx context.Context, systemPrompt string, messages []aiclient.Message, maxTokens int, onChunk func(string)) error
+
+	// barrier, when set, makes each AI method wait for the other parties
+	// before it answers, so that concurrent deliveries reach the save step together.
+	barrier *aiBarrier
+}
+
+// aiBarrier opens when parties calls have arrived, or when timeout ends, and
+// stays open after that.
+type aiBarrier struct {
+	parties int
+	timeout time.Duration
+
+	mu      sync.Mutex
+	arrived int
+	open    chan struct{}
+}
+
+// newAIBarrier makes a barrier for parties calls that opens after timeout at the latest.
+func newAIBarrier(parties int, timeout time.Duration) *aiBarrier {
+	return &aiBarrier{parties: parties, timeout: timeout, open: make(chan struct{})}
+}
+
+// Arrive waits until the barrier opens.
+func (b *aiBarrier) Arrive() {
+	b.mu.Lock()
+	b.arrived++
+	if b.arrived == b.parties {
+		close(b.open)
+	}
+	b.mu.Unlock()
+
+	timer := time.NewTimer(b.timeout)
+	defer timer.Stop()
+	select {
+	case <-b.open:
+	case <-timer.C:
+	}
+}
+
+// Arrivals returns how many calls have arrived at the barrier.
+func (b *aiBarrier) Arrivals() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.arrived
 }
 
 func (f *fakeAIClient) CreateMessage(ctx context.Context, sys string, msgs []aiclient.Message, max int) (string, error) {
+	if f.barrier != nil {
+		f.barrier.Arrive()
+	}
 	if f.CreateMessageFn != nil {
 		return f.CreateMessageFn(ctx, sys, msgs, max)
 	}
@@ -28,6 +77,9 @@ func (f *fakeAIClient) CreateMessage(ctx context.Context, sys string, msgs []aic
 }
 
 func (f *fakeAIClient) CreateJSONMessage(ctx context.Context, sys string, msgs []aiclient.Message, max int) (string, error) {
+	if f.barrier != nil {
+		f.barrier.Arrive()
+	}
 	if f.CreateJSONMessageFn != nil {
 		return f.CreateJSONMessageFn(ctx, sys, msgs, max)
 	}
@@ -35,6 +87,9 @@ func (f *fakeAIClient) CreateJSONMessage(ctx context.Context, sys string, msgs [
 }
 
 func (f *fakeAIClient) StreamMessage(ctx context.Context, sys string, msgs []aiclient.Message, max int, onChunk func(string)) error {
+	if f.barrier != nil {
+		f.barrier.Arrive()
+	}
 	if f.StreamMessageFn != nil {
 		return f.StreamMessageFn(ctx, sys, msgs, max, onChunk)
 	}
@@ -42,6 +97,9 @@ func (f *fakeAIClient) StreamMessage(ctx context.Context, sys string, msgs []aic
 }
 
 func (f *fakeAIClient) StreamJSONMessage(ctx context.Context, sys string, msgs []aiclient.Message, max int, onChunk func(string)) error {
+	if f.barrier != nil {
+		f.barrier.Arrive()
+	}
 	if f.StreamJSONMessageFn != nil {
 		return f.StreamJSONMessageFn(ctx, sys, msgs, max, onChunk)
 	}

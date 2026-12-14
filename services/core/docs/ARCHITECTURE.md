@@ -8,7 +8,7 @@ services/core/
 │   ├── infra/             # Infrastructure & plumbing (no business logic)
 │   │   ├── api/           # API setup and route registration
 │   │   ├── bootstrap/     # Application bootstrap and initialization
-│   │   ├── clients/       # External clients (anthropic, googleoauth, kafka, mail, s3)
+│   │   ├── clients/       # External clients (anthropic, googleoauth, mail, s3). Kafka events go through the outbox in internal/outbox
 │   │   ├── config/        # Configuration management
 │   │   ├── email/         # Email service abstraction
 │   │   ├── reqctx/        # Request ID, user ID and impersonation values in the context

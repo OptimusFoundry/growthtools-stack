@@ -19,7 +19,7 @@ env:
 
 jobs:
   typecheck:
-    name: Typecheck
+    name: Typecheck and test
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -33,6 +33,7 @@ jobs:
           cache-dependency-path: capture-worker/package-lock.json
       - run: npm ci
       - run: npm run typecheck
+      - run: npm test
 
   prepare-ecr:
     name: Prepare ECR Repository

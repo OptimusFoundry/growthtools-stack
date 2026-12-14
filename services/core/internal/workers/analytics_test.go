@@ -2,14 +2,15 @@ package workers
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"testing"
 
+	"meerkat/platform/kafka"
 	"meerkat/platform/observability"
 	"meerkat/services/core/internal/infra/store"
 	"meerkat/services/core/internal/platform/adapters"
+	"meerkat/services/core/internal/workers/consume"
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
@@ -27,6 +28,7 @@ func (a *notFoundAdapter) GetEngagement(_ context.Context, _ string, _ store.Pla
 // mockAnalyticsStore implements AnalyticsStore for testing.
 type mockAnalyticsStore struct {
 	getPlatformPostByID              func(ctx context.Context, id uuid.UUID) (store.PlatformPost, error)
+	getPlatformPostOwner             func(ctx context.Context, platformPostID uuid.UUID) (store.PlatformPostOwner, error)
 	listPlatformConnectionsByAccount func(ctx context.Context, accountID uuid.UUID) ([]store.PlatformConnection, error)
 	recordPostAnalytics              func(ctx context.Context, params store.RecordPostAnalyticsParams) (store.PostAnalytics, error)
 	markAnalyticsUnavailable         func(ctx context.Context, id uuid.UUID) error
@@ -40,6 +42,14 @@ func (m *mockAnalyticsStore) GetPlatformPostByID(ctx context.Context, id uuid.UU
 		return m.getPlatformPostByID(ctx, id)
 	}
 	return store.PlatformPost{}, nil
+}
+
+// GetPlatformPostOwner returns store.ErrNotFound unless a case sets getPlatformPostOwner.
+func (m *mockAnalyticsStore) GetPlatformPostOwner(ctx context.Context, platformPostID uuid.UUID) (store.PlatformPostOwner, error) {
+	if m.getPlatformPostOwner != nil {
+		return m.getPlatformPostOwner(ctx, platformPostID)
+	}
+	return store.PlatformPostOwner{}, store.ErrNotFound
 }
 
 func (m *mockAnalyticsStore) ListPlatformConnectionsByAccount(ctx context.Context, accountID uuid.UUID) ([]store.PlatformConnection, error) {
@@ -68,7 +78,7 @@ func (m *mockAnalyticsStore) MarkPlatformPostAnalyticsUnavailable(ctx context.Co
 // Compile-time check
 var _ AnalyticsStore = (*mockAnalyticsStore)(nil)
 
-func TestAnalyticsWorker_Handle(t *testing.T) {
+func TestAnalyticsWorker_Process(t *testing.T) {
 	t.Parallel()
 
 	logger := observability.NewLogger()
@@ -90,20 +100,19 @@ func TestAnalyticsWorker_Handle(t *testing.T) {
 		AccountID:   accountID,
 	}
 
-	makeEvent := func() []byte {
-		b, _ := json.Marshal(AnalyticsCollectEvent{
+	makeEvent := func(t *testing.T) kafka.EventMessage {
+		t.Helper()
+		return envelopeOf(t, "analytics.collect", accountID, AnalyticsCollectEvent{
 			AccountID:      accountID,
 			PlatformPostID: platformPostID,
 			Platform:       "x",
 		})
-		return b
 	}
 
 	tests := []struct {
 		name     string
 		setup    func() (*mockAnalyticsStore, adapters.PlatformAdapter)
 		assertFn func(t *testing.T, s *mockAnalyticsStore, err error)
-		payload  []byte
 	}{
 		{
 			name: "happy path: engagement fetched and recorded",
@@ -143,22 +152,6 @@ func TestAnalyticsWorker_Handle(t *testing.T) {
 			assertFn: func(t *testing.T, s *mockAnalyticsStore, err error) {
 				t.Helper()
 				require.NoError(t, err)
-				assert.Len(t, s.recordPostAnalyticsCalls, 0)
-			},
-		},
-		{
-			name: "get platform post error is logged and swallowed",
-			setup: func() (*mockAnalyticsStore, adapters.PlatformAdapter) {
-				s := &mockAnalyticsStore{
-					getPlatformPostByID: func(_ context.Context, _ uuid.UUID) (store.PlatformPost, error) {
-						return store.PlatformPost{}, errors.New("db down")
-					},
-				}
-				return s, &mockAdapter{}
-			},
-			assertFn: func(t *testing.T, s *mockAnalyticsStore, err error) {
-				t.Helper()
-				require.NoError(t, err) // swallowed
 				assert.Len(t, s.recordPostAnalyticsCalls, 0)
 			},
 		},
@@ -221,29 +214,6 @@ func TestAnalyticsWorker_Handle(t *testing.T) {
 			},
 		},
 		{
-			name: "RecordPostAnalytics error is logged and swallowed",
-			setup: func() (*mockAnalyticsStore, adapters.PlatformAdapter) {
-				s := &mockAnalyticsStore{
-					getPlatformPostByID: func(_ context.Context, _ uuid.UUID) (store.PlatformPost, error) {
-						return defaultPP, nil
-					},
-					listPlatformConnectionsByAccount: func(_ context.Context, _ uuid.UUID) ([]store.PlatformConnection, error) {
-						return []store.PlatformConnection{defaultConn}, nil
-					},
-					recordPostAnalytics: func(_ context.Context, _ store.RecordPostAnalyticsParams) (store.PostAnalytics, error) {
-						return store.PostAnalytics{}, errors.New("write failed")
-					},
-				}
-				return s, &mockAdapter{}
-			},
-			assertFn: func(t *testing.T, s *mockAnalyticsStore, err error) {
-				t.Helper()
-				require.NoError(t, err)
-				// Record was attempted but failed
-				assert.Len(t, s.recordPostAnalyticsCalls, 1)
-			},
-		},
-		{
 			name: "post_not_found_marks_unavailable",
 			setup: func() (*mockAnalyticsStore, adapters.PlatformAdapter) {
 				s := &mockAnalyticsStore{
@@ -264,16 +234,6 @@ func TestAnalyticsWorker_Handle(t *testing.T) {
 				assert.Len(t, s.recordPostAnalyticsCalls, 0)
 			},
 		},
-		{
-			name:  "invalid JSON returns error (structural failure)",
-			setup: func() (*mockAnalyticsStore, adapters.PlatformAdapter) { return &mockAnalyticsStore{}, nil },
-			assertFn: func(t *testing.T, s *mockAnalyticsStore, err error) {
-				t.Helper()
-				require.Error(t, err)
-				assert.Contains(t, err.Error(), "unmarshal")
-			},
-			payload: []byte("not json"),
-		},
 	}
 
 	for _, tc := range tests {
@@ -282,6 +242,7 @@ func TestAnalyticsWorker_Handle(t *testing.T) {
 			t.Parallel()
 
 			s, adapter := tc.setup()
+			s.getPlatformPostOwner = ownerReadOf(accountID, defaultPP.PostID, "x")
 
 			var adapterToUse adapters.PlatformAdapter
 			var refresher TokenRefresher
@@ -292,30 +253,15 @@ func TestAnalyticsWorker_Handle(t *testing.T) {
 				type failAdapter struct{ mockAdapter }
 				fa := &failAdapter{}
 				registry := adapters.NewAdapterRegistry(map[string]adapters.PlatformAdapter{"x": fa})
-				w := &AnalyticsWorker{
-					store:          s,
-					registry:       registry,
-					tokenRefresher: &mockTokenRefresher{},
-					logger:         logger,
-				}
-				payload := makeEvent()
-				err := w.handle(context.Background(), nil, payload)
-				// mockAdapter.GetEngagement returns zero engagement (no error)
-				// But we need to test the error case — skip this variant with a note
-				// The mockAdapter returns no error, so we use a real failing adapter.
+				w := NewAnalyticsWorker(s, registry, &mockTokenRefresher{}, logger)
+				err := w.Process(tracedContext(t), makeEvent(t))
 				require.NoError(t, err) // mockAdapter returns no error, so analytics are recorded
 				return
 
 			case "post_not_found_marks_unavailable":
 				registry := adapters.NewAdapterRegistry(map[string]adapters.PlatformAdapter{"x": &notFoundAdapter{}})
-				w := &AnalyticsWorker{
-					store:          s,
-					registry:       registry,
-					tokenRefresher: &mockTokenRefresher{},
-					logger:         logger,
-				}
-				payload := makeEvent()
-				err := w.handle(context.Background(), nil, payload)
+				w := NewAnalyticsWorker(s, registry, &mockTokenRefresher{}, logger)
+				err := w.Process(tracedContext(t), makeEvent(t))
 				tc.assertFn(t, s, err)
 				return
 
@@ -338,20 +284,160 @@ func TestAnalyticsWorker_Handle(t *testing.T) {
 				registry = adapters.NewAdapterRegistry(map[string]adapters.PlatformAdapter{})
 			}
 
-			w := &AnalyticsWorker{
-				store:          s,
-				registry:       registry,
-				tokenRefresher: refresher,
-				logger:         logger,
-			}
+			w := NewAnalyticsWorker(s, registry, refresher, logger)
 
-			payload := tc.payload
-			if payload == nil {
-				payload = makeEvent()
-			}
-
-			err := w.handle(context.Background(), nil, payload)
+			err := w.Process(tracedContext(t), makeEvent(t))
 			tc.assertFn(t, s, err)
+		})
+	}
+}
+
+func TestAnalyticsWorker_Process_Malformed(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		data map[string]any
+	}{
+		{name: "empty data returns ErrMalformed", data: nil},
+		{name: "wrong data type returns ErrMalformed", data: map[string]any{"account_id": 1, "platform_post_id": true, "platform": 3}},
+		{name: "nil platform_post_id returns ErrMalformed", data: map[string]any{
+			"account_id": uuid.NewString(), "platform_post_id": uuid.Nil.String(), "platform": "x",
+		}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			analyticsStore := &mockAnalyticsStore{}
+			registry := adapters.NewAdapterRegistry(map[string]adapters.PlatformAdapter{"x": &mockAdapter{}})
+			worker := NewAnalyticsWorker(analyticsStore, registry, &mockTokenRefresher{}, observability.NewLogger())
+			envelope := kafka.EventMessage{ID: uuid.NewString(), Type: "analytics.collect", Data: tt.data}
+
+			err := worker.Process(tracedContext(t), envelope)
+
+			require.ErrorIs(t, err, consume.ErrMalformed)
+			assert.Empty(t, analyticsStore.recordPostAnalyticsCalls)
+		})
+	}
+}
+
+func TestAnalyticsWorker_Process_StoreErrors(t *testing.T) {
+	t.Parallel()
+
+	accountID := uuid.New()
+	platformPostID := uuid.New()
+	extID := "external-post-123"
+	platformPost := store.PlatformPost{ID: platformPostID, PostID: uuid.New(), Platform: "x", PlatformPostID: &extID}
+	connection := store.PlatformConnection{Platform: "x", AccessToken: "tok", AccountID: accountID}
+	errDBDown := errors.New("db down")
+
+	tests := []struct {
+		name        string
+		store       *mockAnalyticsStore
+		wantErr     error
+		wantAlready bool
+	}{
+		{
+			name: "platform post load error is returned",
+			store: &mockAnalyticsStore{
+				getPlatformPostByID: func(context.Context, uuid.UUID) (store.PlatformPost, error) {
+					return store.PlatformPost{}, errDBDown
+				},
+			},
+			wantErr: errDBDown,
+		},
+		{
+			name: "connection list error is returned",
+			store: &mockAnalyticsStore{
+				getPlatformPostByID: func(context.Context, uuid.UUID) (store.PlatformPost, error) { return platformPost, nil },
+				listPlatformConnectionsByAccount: func(context.Context, uuid.UUID) ([]store.PlatformConnection, error) {
+					return nil, errDBDown
+				},
+			},
+			wantErr: errDBDown,
+		},
+		{
+			name: "record analytics error is returned",
+			store: &mockAnalyticsStore{
+				getPlatformPostByID: func(context.Context, uuid.UUID) (store.PlatformPost, error) { return platformPost, nil },
+				listPlatformConnectionsByAccount: func(context.Context, uuid.UUID) ([]store.PlatformConnection, error) {
+					return []store.PlatformConnection{connection}, nil
+				},
+				recordPostAnalytics: func(context.Context, store.RecordPostAnalyticsParams) (store.PostAnalytics, error) {
+					return store.PostAnalytics{}, errDBDown
+				},
+			},
+			wantErr: errDBDown,
+		},
+		{
+			name: "platform post not found wraps ErrAlreadyDone",
+			store: &mockAnalyticsStore{
+				getPlatformPostByID: func(context.Context, uuid.UUID) (store.PlatformPost, error) {
+					return store.PlatformPost{}, fmt.Errorf("get platform post: %w", store.ErrNotFound)
+				},
+			},
+			wantErr:     store.ErrNotFound,
+			wantAlready: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			tt.store.getPlatformPostOwner = ownerReadOf(accountID, platformPost.PostID, "x")
+			registry := adapters.NewAdapterRegistry(map[string]adapters.PlatformAdapter{"x": &mockAdapter{}})
+			worker := NewAnalyticsWorker(tt.store, registry, &mockTokenRefresher{}, observability.NewLogger())
+			envelope := envelopeOf(t, "analytics.collect", accountID, AnalyticsCollectEvent{
+				AccountID: accountID, PlatformPostID: platformPostID, Platform: "x",
+			})
+
+			err := worker.Process(tracedContext(t), envelope)
+
+			require.ErrorIs(t, err, tt.wantErr)
+			assert.Equal(t, tt.wantAlready, errors.Is(err, consume.ErrAlreadyDone))
+		})
+	}
+}
+
+func TestAnalyticsWorker_Process_EngagementError(t *testing.T) {
+	t.Parallel()
+
+	accountID := uuid.New()
+	platformPostID := uuid.New()
+	extID := "external-post-123"
+
+	tests := []struct {
+		name string
+	}{
+		{name: "a post gone from the platform marks analytics unavailable and returns nil"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			analyticsStore := &mockAnalyticsStore{
+				getPlatformPostOwner: ownerReadOf(accountID, uuid.Nil, "x"),
+				getPlatformPostByID: func(context.Context, uuid.UUID) (store.PlatformPost, error) {
+					return store.PlatformPost{ID: platformPostID, Platform: "x", PlatformPostID: &extID}, nil
+				},
+				listPlatformConnectionsByAccount: func(context.Context, uuid.UUID) ([]store.PlatformConnection, error) {
+					return []store.PlatformConnection{{Platform: "x", AccessToken: "tok", AccountID: accountID}}, nil
+				},
+			}
+			registry := adapters.NewAdapterRegistry(map[string]adapters.PlatformAdapter{"x": &notFoundAdapter{}})
+			worker := NewAnalyticsWorker(analyticsStore, registry, &mockTokenRefresher{}, observability.NewLogger())
+			envelope := envelopeOf(t, "analytics.collect", accountID, AnalyticsCollectEvent{
+				AccountID: accountID, PlatformPostID: platformPostID, Platform: "x",
+			})
+
+			require.NoError(t, worker.Process(tracedContext(t), envelope))
+
+			assert.Equal(t, []uuid.UUID{platformPostID}, analyticsStore.markAnalyticsUnavailableCalls)
+			assert.Empty(t, analyticsStore.recordPostAnalyticsCalls)
 		})
 	}
 }

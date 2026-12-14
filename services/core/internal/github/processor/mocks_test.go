@@ -16,6 +16,7 @@ import (
 	github "meerkat/services/core/internal/infra/clients/github"
 	storybook "meerkat/services/core/internal/infra/clients/storybook"
 	store "meerkat/services/core/internal/infra/store"
+	outbox "meerkat/services/core/internal/outbox"
 	reflect "reflect"
 	time "time"
 
@@ -448,11 +449,12 @@ func (mr *MockGitHubStoreMockRecorder) UpdateGitHubCommitCapture(ctx, commitID, 
 }
 
 // UpdateGitHubCommitPostID mocks base method.
-func (m *MockGitHubStore) UpdateGitHubCommitPostID(ctx context.Context, commitID, postID uuid.UUID) error {
+func (m *MockGitHubStore) UpdateGitHubCommitPostID(ctx context.Context, commitID, postID uuid.UUID) (bool, error) {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "UpdateGitHubCommitPostID", ctx, commitID, postID)
-	ret0, _ := ret[0].(error)
-	return ret0
+	ret0, _ := ret[0].(bool)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
 }
 
 // UpdateGitHubCommitPostID indicates an expected call of UpdateGitHubCommitPostID.
@@ -767,42 +769,47 @@ func (mr *MockStorybookClientMockRecorder) FetchIndex(ctx, baseURL any) *gomock.
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "FetchIndex", reflect.TypeOf((*MockStorybookClient)(nil).FetchIndex), ctx, baseURL)
 }
 
-// MockEventPublisher is a mock of EventPublisher interface.
-type MockEventPublisher struct {
+// MockOutboxWriter is a mock of OutboxWriter interface.
+type MockOutboxWriter struct {
 	ctrl     *gomock.Controller
-	recorder *MockEventPublisherMockRecorder
+	recorder *MockOutboxWriterMockRecorder
 	isgomock struct{}
 }
 
-// MockEventPublisherMockRecorder is the mock recorder for MockEventPublisher.
-type MockEventPublisherMockRecorder struct {
-	mock *MockEventPublisher
+// MockOutboxWriterMockRecorder is the mock recorder for MockOutboxWriter.
+type MockOutboxWriterMockRecorder struct {
+	mock *MockOutboxWriter
 }
 
-// NewMockEventPublisher creates a new mock instance.
-func NewMockEventPublisher(ctrl *gomock.Controller) *MockEventPublisher {
-	mock := &MockEventPublisher{ctrl: ctrl}
-	mock.recorder = &MockEventPublisherMockRecorder{mock}
+// NewMockOutboxWriter creates a new mock instance.
+func NewMockOutboxWriter(ctrl *gomock.Controller) *MockOutboxWriter {
+	mock := &MockOutboxWriter{ctrl: ctrl}
+	mock.recorder = &MockOutboxWriterMockRecorder{mock}
 	return mock
 }
 
 // EXPECT returns an object that allows the caller to indicate expected use.
-func (m *MockEventPublisher) EXPECT() *MockEventPublisherMockRecorder {
+func (m *MockOutboxWriter) EXPECT() *MockOutboxWriterMockRecorder {
 	return m.recorder
 }
 
-// Publish mocks base method.
-func (m *MockEventPublisher) Publish(ctx context.Context, topic, key string, payload any) error {
+// Insert mocks base method.
+func (m *MockOutboxWriter) Insert(ctx context.Context, events ...outbox.Event) error {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "Publish", ctx, topic, key, payload)
+	varargs := []any{ctx}
+	for _, a := range events {
+		varargs = append(varargs, a)
+	}
+	ret := m.ctrl.Call(m, "Insert", varargs...)
 	ret0, _ := ret[0].(error)
 	return ret0
 }
 
-// Publish indicates an expected call of Publish.
-func (mr *MockEventPublisherMockRecorder) Publish(ctx, topic, key, payload any) *gomock.Call {
+// Insert indicates an expected call of Insert.
+func (mr *MockOutboxWriterMockRecorder) Insert(ctx any, events ...any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Publish", reflect.TypeOf((*MockEventPublisher)(nil).Publish), ctx, topic, key, payload)
+	varargs := append([]any{ctx}, events...)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Insert", reflect.TypeOf((*MockOutboxWriter)(nil).Insert), varargs...)
 }
 
 // MockURLSigner is a mock of URLSigner interface.

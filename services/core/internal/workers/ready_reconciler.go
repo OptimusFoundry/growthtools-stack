@@ -2,12 +2,15 @@ package workers
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
 
 	"meerkat/platform/observability"
 	"meerkat/services/core/internal/infra/store"
+	"meerkat/services/core/internal/infra/topics"
+	"meerkat/services/core/internal/outbox"
 	"meerkat/services/core/internal/platform/adapters"
 )
 
@@ -22,7 +25,7 @@ import (
 // later by sharding on `platform` if one becomes hot.
 type ReadyReconciler struct {
 	store          AsyncPublishStore
-	publisher      EventPublisher
+	writer         OutboxWriter
 	registry       *adapters.AdapterRegistry
 	tokenRefresher TokenRefresher
 	logger         *observability.Logger
@@ -36,14 +39,14 @@ type ReadyReconciler struct {
 
 func NewReadyReconciler(
 	publishStore AsyncPublishStore,
-	publisher EventPublisher,
+	writer OutboxWriter,
 	registry *adapters.AdapterRegistry,
 	tokenRefresher TokenRefresher,
 	logger *observability.Logger,
 ) *ReadyReconciler {
 	return &ReadyReconciler{
 		store:          publishStore,
-		publisher:      publisher,
+		writer:         writer,
 		registry:       registry,
 		tokenRefresher: tokenRefresher,
 		logger:         logger,
@@ -85,6 +88,8 @@ func (w *ReadyReconciler) advance(ctx context.Context, row store.RetryablePlatfo
 		observability.Field{Key: "platform", Value: row.Platform},
 		observability.Field{Key: "worker", Value: "ready-reconciler"},
 	)
+	ctx, endSpan := startWorkSpan(ctx, "ready-reconciler.advance")
+	defer endSpan()
 
 	// Overall deadline — if a row has been in awaiting_media longer
 	// than stuckAfter, stop polling and fail it so the parent can
@@ -138,24 +143,46 @@ func (w *ReadyReconciler) advance(ctx context.Context, row store.RetryablePlatfo
 		return
 	}
 
-	_, claimed, err := w.store.TransitionPlatformPost(ctx, store.TransitionPlatformPostParams{
+	if err := w.markReady(ctx, row, updated); err != nil {
+		w.logger.Error(ctx, "failed to advance platform post to media_ready", err)
+	}
+}
+
+// markReady moves the row to media_ready and writes platform.publish.ready in one transaction.
+func (w *ReadyReconciler) markReady(ctx context.Context, row store.RetryablePlatformPost, handle json.RawMessage) error {
+	txCtx, tx, err := w.store.BeginTx(ctx)
+	if err != nil {
+		return fmt.Errorf("begin tx: %w", err)
+	}
+	defer tx.Rollback()
+
+	_, claimed, err := w.store.TransitionPlatformPost(txCtx, store.TransitionPlatformPostParams{
 		ID:          row.ID,
 		From:        store.PlatformPostStatusAwaitingMedia,
 		To:          store.PlatformPostStatusMediaReady,
-		MediaHandle: updated,
+		MediaHandle: handle,
 	})
 	if err != nil {
-		w.logger.Error(ctx, "failed to mark media_ready", err)
-		return
+		return fmt.Errorf("transition to media_ready: %w", err)
 	}
 	if !claimed {
-		w.logger.Info(ctx, "platform post moved on, media_ready not applied")
-		return
+		w.logger.Info(ctx, "platform post moved on, media_ready transition not applied")
+		return nil
 	}
-	msg := asyncEvent{PlatformPostID: row.ID, PostID: row.PostID, AccountID: row.AccountID}
-	if err := w.publisher.Publish(ctx, TopicPlatformPublishReady, row.ID.String(), msg); err != nil {
-		w.logger.Error(ctx, "failed to emit platform.publish.ready", err)
+	err = w.writer.Insert(txCtx, outbox.Event{
+		AccountID: row.AccountID,
+		Topic:     topics.PlatformPublishReady,
+		Type:      "platform.publish.ready",
+		Key:       row.ID.String(),
+		Payload:   asyncEvent{PlatformPostID: row.ID, PostID: row.PostID, AccountID: row.AccountID},
+	})
+	if err != nil {
+		return fmt.Errorf("insert platform.publish.ready event: %w", err)
 	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit media_ready: %w", err)
+	}
+	return nil
 }
 
 func (w *ReadyReconciler) fail(ctx context.Context, row store.RetryablePlatformPost, cause error) {

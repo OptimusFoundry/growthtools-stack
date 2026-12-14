@@ -7,6 +7,8 @@ import (
 
 	"meerkat/platform/observability"
 	"meerkat/services/core/internal/infra/store"
+	"meerkat/services/core/internal/infra/topics"
+	"meerkat/services/core/internal/outbox"
 )
 
 // AnalyticsProducerStore defines the store operations needed by the analytics producer worker.
@@ -14,26 +16,20 @@ type AnalyticsProducerStore interface {
 	GetPublishedPlatformPostsForAnalytics(ctx context.Context, cutoff time.Time) ([]store.RetryablePlatformPost, error)
 }
 
-// analyticsEventPublisher is the minimal Kafka interface used by this worker.
-// Satisfied by *kafka.Producer.
-type analyticsEventPublisher interface {
-	Publish(ctx context.Context, topic, key string, payload any) error
-}
-
-// AnalyticsProducerWorker periodically finds published platform posts and emits
-// analytics.collect Kafka events for the AnalyticsWorker to consume.
+// AnalyticsProducerWorker periodically finds published platform posts and writes an
+// analytics.collect event for each one to the outbox, for the AnalyticsWorker to consume.
 type AnalyticsProducerWorker struct {
 	store    AnalyticsProducerStore
-	producer analyticsEventPublisher
+	writer   OutboxWriter
 	logger   *observability.Logger
 	interval time.Duration
 }
 
 // NewAnalyticsProducerWorker creates a new analytics producer worker.
-func NewAnalyticsProducerWorker(s AnalyticsProducerStore, producer analyticsEventPublisher, logger *observability.Logger) *AnalyticsProducerWorker {
+func NewAnalyticsProducerWorker(s AnalyticsProducerStore, writer OutboxWriter, logger *observability.Logger) *AnalyticsProducerWorker {
 	return &AnalyticsProducerWorker{
 		store:    s,
-		producer: producer,
+		writer:   writer,
 		logger:   logger,
 		interval: 1 * time.Hour,
 	}
@@ -56,6 +52,9 @@ func (w *AnalyticsProducerWorker) Start(ctx context.Context) error {
 }
 
 func (w *AnalyticsProducerWorker) processAnalytics(ctx context.Context) error {
+	ctx, endSpan := startWorkSpan(ctx, "analytics-producer.collect")
+	defer endSpan()
+
 	cutoff := time.Now().UTC().Add(-7 * 24 * time.Hour)
 
 	posts, err := w.store.GetPublishedPlatformPostsForAnalytics(ctx, cutoff)
@@ -63,23 +62,34 @@ func (w *AnalyticsProducerWorker) processAnalytics(ctx context.Context) error {
 		return fmt.Errorf("failed to get published platform posts for analytics: %w", err)
 	}
 
+	queued := 0
 	for _, pp := range posts {
-		event := AnalyticsCollectEvent{
-			AccountID:      pp.AccountID,
-			PlatformPostID: pp.ID,
-			Platform:       pp.Platform,
-		}
-
-		if err := w.producer.Publish(ctx, "analytics.collect", pp.ID.String(), event); err != nil {
-			w.logger.Error(ctx, fmt.Sprintf("failed to publish analytics.collect for platform post %s", pp.ID), err)
+		postCtx := observability.WithFields(ctx,
+			observability.Field{Key: "event_type", Value: "analytics.collect"},
+			observability.Field{Key: "platform_post_id", Value: pp.ID.String()},
+			observability.Field{Key: "account_id", Value: pp.AccountID.String()},
+		)
+		err := w.writer.Insert(postCtx, outbox.Event{
+			AccountID: pp.AccountID,
+			Topic:     topics.AnalyticsCollect,
+			Type:      "analytics.collect",
+			Key:       pp.ID.String(),
+			Payload: AnalyticsCollectEvent{
+				AccountID:      pp.AccountID,
+				PlatformPostID: pp.ID,
+				Platform:       pp.Platform,
+			},
+		})
+		if err != nil {
+			w.logger.Error(postCtx, fmt.Sprintf("failed to write analytics.collect for platform post %s", pp.ID), err)
 			continue
 		}
+		queued++
 	}
 
-	if len(posts) > 0 {
-		w.logger.Info(ctx, fmt.Sprintf("queued %d platform posts for analytics collection", len(posts)))
+	if queued > 0 {
+		w.logger.Info(ctx, fmt.Sprintf("queued %d platform posts for analytics collection", queued))
 	}
-
 	return nil
 }
 

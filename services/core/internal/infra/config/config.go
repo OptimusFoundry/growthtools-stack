@@ -79,8 +79,18 @@ type GitHubConfig struct {
 
 // KafkaConfig holds Kafka configuration
 type KafkaConfig struct {
-	Brokers       string
-	ConsumerGroup string
+	Brokers string
+}
+
+// BrokerList splits Brokers on commas, trims each item and drops empty ones.
+func (k KafkaConfig) BrokerList() []string {
+	brokers := make([]string, 0)
+	for _, item := range strings.Split(k.Brokers, ",") {
+		if item = strings.TrimSpace(item); item != "" {
+			brokers = append(brokers, item)
+		}
+	}
+	return brokers
 }
 
 // PlatformsConfig holds social media platform API credentials
@@ -218,7 +228,6 @@ func Load() (*Config, error) {
 
 	// Kafka configuration
 	cfg.Kafka.Brokers = platformconfig.GetEnvWithDefault("EVENTS_BROKERS", "localhost:9092")
-	cfg.Kafka.ConsumerGroup = platformconfig.GetEnvWithDefault("EVENTS_CONSUMER_GROUP", "growth-tools-consumers")
 
 	// Platform API credentials (all optional — empty means platform not configured)
 	cfg.Platforms.XAPIKey = platformconfig.GetEnvWithDefault("SOCIAL_X_API_KEY", "")

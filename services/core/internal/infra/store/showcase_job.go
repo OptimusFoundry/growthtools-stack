@@ -86,6 +86,7 @@ func (s *Store) GetShowcaseJobForDraft(ctx context.Context, jobID uuid.UUID) (Sh
 	return row, nil
 }
 
+// pattern-lint:ignore S-2 job id is globally unique and set by the worker, not a request
 const sqlUpdateShowcaseJobStatus = `
 UPDATE showcase_jobs
 SET status = $2, updated_at = CURRENT_TIMESTAMP
@@ -108,6 +109,7 @@ func (s *Store) UpdateShowcaseJobStatus(ctx context.Context, jobID uuid.UUID, st
 	return nil
 }
 
+// pattern-lint:ignore S-2 job id is globally unique and set by the worker, not a request
 const sqlUpdateShowcaseJobCapture = `
 UPDATE showcase_jobs
 SET capture_output = $2, status = 'drafting', updated_at = CURRENT_TIMESTAMP
@@ -130,29 +132,29 @@ func (s *Store) UpdateShowcaseJobCapture(ctx context.Context, jobID uuid.UUID, c
 	return nil
 }
 
+// pattern-lint:ignore S-2 job id is globally unique and set by the worker, not a request
 const sqlUpdateShowcaseJobPostID = `
 UPDATE showcase_jobs
 SET post_id = $2, status = 'done', updated_at = CURRENT_TIMESTAMP
-WHERE id = $1 AND deleted_at IS NULL
+WHERE id = $1 AND post_id IS NULL AND deleted_at IS NULL
 `
 
 // UpdateShowcaseJobPostID links a showcase job to its generated post and
-// transitions the job to "done".
-func (s *Store) UpdateShowcaseJobPostID(ctx context.Context, jobID, postID uuid.UUID) error {
+// transitions the job to "done". It reports linked = false when the job is
+// missing, deleted or already linked.
+func (s *Store) UpdateShowcaseJobPostID(ctx context.Context, jobID, postID uuid.UUID) (linked bool, err error) {
 	res, err := s.q(ctx).ExecContext(ctx, sqlUpdateShowcaseJobPostID, jobID, postID)
 	if err != nil {
-		return fmt.Errorf("failed to update showcase job post_id: %w", err)
+		return false, fmt.Errorf("failed to update showcase job post id: %w", err)
 	}
 	rows, err := res.RowsAffected()
 	if err != nil {
-		return fmt.Errorf("failed to get rows affected: %w", err)
+		return false, fmt.Errorf("failed to get rows affected: %w", err)
 	}
-	if rows == 0 {
-		return ErrNotFound
-	}
-	return nil
+	return rows > 0, nil
 }
 
+// pattern-lint:ignore S-2 job id is globally unique and set by the worker, not a request
 const sqlUpdateShowcaseJobFailed = `
 UPDATE showcase_jobs
 SET status = 'failed', error = $2, updated_at = CURRENT_TIMESTAMP

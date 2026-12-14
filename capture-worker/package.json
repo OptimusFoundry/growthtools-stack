@@ -9,7 +9,7 @@
     "demo": "tsx agent.ts",
     "serve": "tsx server.ts",
     "typecheck": "tsc --noEmit",
-    "test": "tsx --test storybook.test.ts"
+    "test": "tsx --test storybook.test.ts kafka-logic.test.ts"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.1095.0",

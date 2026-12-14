@@ -21,6 +21,7 @@ import (
 	billingProcessor "meerkat/services/core/internal/money/billing/processor"
 	"meerkat/services/core/internal/money/products"
 	"meerkat/services/core/internal/money/subscriptions"
+	"meerkat/services/core/internal/outbox"
 
 	analyticsProcessor "meerkat/services/core/internal/analytics/processor"
 	blogProcessor "meerkat/services/core/internal/blog/processor"
@@ -125,7 +126,8 @@ func buildProcessors(cfg *config.Config, logger *observability.Logger, s *store.
 	// Capture-sourced media rows carry `s3://bucket/key` URLs; the posts
 	// processor presigns them on read so the draft preview can render the
 	// attached video and screenshots directly in the browser.
-	p.posts = postsProcessor.New(s, cl.kafka, logger)
+	outboxWriter := outbox.NewWriter(s, logger)
+	p.posts = postsProcessor.New(s, outboxWriter, logger)
 	if cl.urlSigner != nil {
 		p.posts.SetURLSigner(cl.urlSigner)
 	}
@@ -141,14 +143,14 @@ func buildProcessors(cfg *config.Config, logger *observability.Logger, s *store.
 		p.media.SetURLSigner(cl.urlSigner)
 	}
 
-	// GitHub integration — the capture pipeline is fully async over Kafka:
-	// webhook writes commits, publishes github.capture.requests, returns 200;
-	// capture-worker consumes and publishes github.capture.results; a worker
+	// GitHub integration — the capture pipeline is fully async over the outbox:
+	// webhook writes commits, inserts a capture request event, returns 200;
+	// capture-worker consumes it and publishes a capture result; a worker
 	// below reads results and updates commit rows.
 	p.github = githubProcessor.NewWithOAuth(
 		s,
 		cl.ghClient,
-		cl.kafka,
+		outboxWriter,
 		cfg.GitHub.WebhookSecret,
 		cfg.GitHub.OAuthClientID,
 		cfg.Services.WebAppURI,
@@ -204,7 +206,7 @@ func buildProcessors(cfg *config.Config, logger *observability.Logger, s *store.
 
 	// Showcase — resolves a natural-language brief to a single Storybook
 	// component and enqueues a capture request for it.
-	p.showcase = showcaseProcessor.New(s, cl.storybookClient, componentmatcher.New(cl.gemini, logger), cl.kafka, logger)
+	p.showcase = showcaseProcessor.New(s, cl.storybookClient, componentmatcher.New(cl.gemini, logger), outboxWriter, logger)
 
 	return p, nil
 }

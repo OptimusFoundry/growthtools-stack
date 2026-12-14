@@ -156,7 +156,7 @@ func TestPostProcessor_GetPost(t *testing.T) {
             ctrl := gomock.NewController(t)
             m := NewMockPostStore(ctrl)
             tt.mock(m)
-            proc := New(m, NewMockEventPublisher(ctrl), logger)
+            proc := New(m, NewMockOutboxWriter(ctrl), logger)
 
             _, err := proc.GetPost(context.Background(), accountID, postID)
             if tt.wantErr != nil {
@@ -173,18 +173,20 @@ Handler tests follow the same table pattern but fire an HTTP request through the
 
 ## Level 3: Integration Tests (in-process server)
 
+Topic names are constants in every environment, so integration packages run in series with `-p 1`, and each test uses new IDs. Run only one test process at a time on a test stack. Two processes join the same consumer groups, so each one takes events of the other.
+
 **The entire server boots in-process inside the test binary** — no Docker server image, no OS port binding. The test talks to an `httptest.Server` wrapping the real Gin router, backed by the real Postgres from the test stack. Build tag `//go:build integration`.
 
 What `testenv.Start` does (see `tests/testenv/env.go`):
 
 1. Stands up one `httptest.Server` per upstream HTTP client (Google OAuth, GitHub, X, LinkedIn, Bluesky, Facebook, Instagram, Threads, TikTok, Pinterest).
 2. Sets env vars (`GOOGLE_OAUTH_TOKEN_URL`, `X_API_BASE`, etc.) so the real client constructors point at those mocks instead of the internet.
-3. Loads `env.test` for DB creds, `JWT_SECRET`, Stripe test keys, platform tokens. Already-set env vars (the mock URLs just set above) take precedence.
+3. Loads `env.test` for DB creds, `AUTH_JWT_SECRET`, Stripe test keys, platform tokens. Already-set env vars (the mock URLs just set above) take precedence.
 4. Sets `GO_ENV=test` and calls `config.Load()`.
 5. Calls `bootstrap.Initialize()` and `server.New(...).Setup()` to build the real router.
 6. Wraps the router in `httptest.NewServer` and opens a direct `*store.Store` handle for fixture seeding and post-mutation assertions.
 
-Background workers are **not** started — `server.Start()` is never called. Only HTTP-in/HTTP-out code paths run.
+`testenv.Start` does not start background workers, and no test calls `server.Start()`. Two packages start the consumers and the outbox publisher themselves: `tests/workers` with `testenv.StartWorkers`, and `tests/outage` with `testenv.StartOutage`, which can close the path to the broker.
 
 Rules:
 
@@ -260,12 +262,12 @@ make test-up
 set -a; . ./env.test; set +a
 go test -race -short ./...                       # unit
 go test -race ./internal/infra/store/...         # store
-go test -v -race -tags=integration ./tests/...   # integration
+go test -v -race -p 1 -tags=integration ./tests/...   # integration
 make test-down
 
 # Single test
 set -a; . ./env.test; set +a
-go test -run TestPostsAPI_GetPost -tags=integration ./tests/...
+go test -p 1 -run TestPostsAPI_GetPost -tags=integration ./tests/...
 ```
 
 CI invokes `go test` and `docker compose` directly (not via `make`) but uses the same `env.test` sourcing pattern — see `.github/workflows/*-server.yml`.
