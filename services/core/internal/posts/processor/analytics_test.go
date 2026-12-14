@@ -74,6 +74,23 @@ func TestPostProcessor_GetPostAnalytics(t *testing.T) {
 			},
 		},
 		{
+			name: "shows uploading as queued",
+			mock: func(m *MockPostStore) {
+				uploadingPost := xPost
+				uploadingPost.Status = store.PlatformPostStatusUploading
+				m.EXPECT().GetPostByID(gomock.Any(), accountID, postID).
+					Return(store.Post{ID: postID, AccountID: accountID}, nil)
+				m.EXPECT().GetLatestAnalyticsByPost(gomock.Any(), postID).
+					Return([]store.PlatformPostLatest{uploadingPost}, nil)
+				m.EXPECT().GetAnalyticsByPlatformPost(gomock.Any(), ppID).
+					Return(analyticsHistory, nil)
+			},
+			assert: func(t *testing.T, got GetPostAnalyticsResult) {
+				require.Len(t, got.PlatformPosts, 1)
+				assert.Equal(t, store.PlatformPostStatusQueued, got.PlatformPosts[0].Status)
+			},
+		},
+		{
 			name: "post not owned by account → ErrPostNotFound",
 			mock: func(m *MockPostStore) {
 				m.EXPECT().GetPostByID(gomock.Any(), accountID, postID).

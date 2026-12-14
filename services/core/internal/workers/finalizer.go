@@ -57,18 +57,24 @@ func (w *FinalizerWorker) handle(ctx context.Context, key, value []byte) error {
 		observability.Field{Key: "worker", Value: "finalizer"},
 	)
 
-	pp, err := w.store.GetPlatformPostByID(ctx, event.PlatformPostID)
+	// Claim before any platform call. A redelivery after the finalize
+	// already ran finds the row in another state and stops here.
+	pp, claimed, err := w.store.TransitionPlatformPost(ctx, store.TransitionPlatformPostParams{
+		ID:   event.PlatformPostID,
+		From: store.PlatformPostStatusMediaReady,
+		To:   store.PlatformPostStatusPublishing,
+	})
 	if err != nil {
-		return fmt.Errorf("load platform post: %w", err)
+		return fmt.Errorf("claim platform post: %w", err)
 	}
-	if pp.Status != store.PlatformPostStatusMediaReady {
-		// Redelivery after the finalize already ran. Ignore.
-		w.logger.Info(ctx, fmt.Sprintf("finalizer skip, row in state %s", pp.Status))
+	if !claimed {
+		w.logger.Info(ctx, "finalizer skip, platform post is not media_ready")
 		return nil
 	}
 	post, err := w.store.GetPostByID(ctx, event.AccountID, event.PostID)
 	if err != nil {
-		return fmt.Errorf("load parent post: %w", err)
+		w.markFailed(ctx, pp, event.AccountID, fmt.Errorf("load parent post: %w", err))
+		return nil
 	}
 	conn, err := lookupConnection(ctx, w.store, event.AccountID, pp.Platform)
 	if err != nil {
@@ -97,13 +103,7 @@ func (w *FinalizerWorker) handle(ctx context.Context, key, value []byte) error {
 		return nil
 	}
 
-	// Flip status so retries + UI see it's in-flight while the
-	// adapter's Finalize call is running.
-	now := time.Now()
 	attempt := pp.AttemptCount + 1
-	if err := w.store.UpdatePlatformPostStatus(ctx, pp.ID, store.PlatformPostStatusPublishing, nil, nil, nil, &attempt, nil, &now); err != nil {
-		w.logger.Error(ctx, "failed to mark publishing", err)
-	}
 
 	handle := pp.MediaHandle
 	var rawHandle json.RawMessage
@@ -129,16 +129,19 @@ func (w *FinalizerWorker) handle(ctx context.Context, key, value []byte) error {
 
 func (w *FinalizerWorker) markFailed(ctx context.Context, pp store.PlatformPost, accountID uuid.UUID, cause error) {
 	w.logger.Error(ctx, "finalize phase failed", cause)
-	errMsg := cause.Error()
-	now := time.Now()
 	attempt := pp.AttemptCount + 1
 	var nextRetry *time.Time
 	if attempt < pp.MaxAttempts {
 		t := computeNextRetryAt(attempt)
 		nextRetry = &t
 	}
-	_ = w.store.UpdatePlatformPostStatus(ctx, pp.ID, store.PlatformPostStatusFailed, nil, nil, &errMsg, &attempt, nextRetry, &now)
-	reconcileParentStatus(ctx, w.store, accountID, pp.PostID, w.logger)
+	failPlatformPost(ctx, w.store, store.FailPlatformPostParams{
+		ID:           pp.ID,
+		From:         store.PlatformPostStatusPublishing,
+		AttemptCount: pp.AttemptCount,
+		ErrorMessage: cause.Error(),
+		NextRetryAt:  nextRetry,
+	}, accountID, pp.PostID, w.logger)
 }
 
 // Start runs the consumer loop.

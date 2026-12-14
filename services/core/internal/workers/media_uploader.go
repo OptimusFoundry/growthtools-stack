@@ -66,19 +66,24 @@ func (w *MediaUploadWorker) handle(ctx context.Context, key, value []byte) error
 		observability.Field{Key: "worker", Value: "media-uploader"},
 	)
 
-	pp, err := w.store.GetPlatformPostByID(ctx, event.PlatformPostID)
+	// Claim the row before any platform call, so a redelivery or a second
+	// consumer cannot upload the same row twice.
+	pp, claimed, err := w.store.TransitionPlatformPost(ctx, store.TransitionPlatformPostParams{
+		ID:   event.PlatformPostID,
+		From: store.PlatformPostStatusQueued,
+		To:   store.PlatformPostStatusUploading,
+	})
 	if err != nil {
-		return fmt.Errorf("load platform post: %w", err)
+		return fmt.Errorf("claim platform post: %w", err)
 	}
-	// Only pick up rows the dispatcher just queued — guard against
-	// redelivery after a successful upload.
-	if pp.Status != store.PlatformPostStatusQueued {
-		w.logger.Info(ctx, fmt.Sprintf("skipping upload, platform post in unexpected state %s", pp.Status))
+	if !claimed {
+		w.logger.Info(ctx, "skipping upload, platform post is not queued")
 		return nil
 	}
 	post, err := w.store.GetPostByID(ctx, event.AccountID, event.PostID)
 	if err != nil {
-		return fmt.Errorf("load parent post: %w", err)
+		w.markFailed(ctx, pp, event.AccountID, fmt.Errorf("load parent post: %w", err))
+		return nil
 	}
 	conn, err := lookupConnection(ctx, w.store, event.AccountID, pp.Platform)
 	if err != nil {
@@ -117,25 +122,33 @@ func (w *MediaUploadWorker) handle(ctx context.Context, key, value []byte) error
 		return nil
 	}
 
+	target := store.PlatformPostStatusAwaitingMedia
 	if readyNow {
 		// Short-circuit the reconciler — hand to the finalizer.
-		if err := w.store.SetPlatformPostMediaReady(ctx, pp.ID, handle); err != nil {
-			w.markFailed(ctx, pp, event.AccountID, fmt.Errorf("mark media_ready: %w", err))
-			return nil
-		}
-		msg := asyncEvent{PlatformPostID: pp.ID, PostID: pp.PostID, AccountID: event.AccountID}
-		if err := w.publisher.Publish(ctx, TopicPlatformPublishReady, pp.ID.String(), msg); err != nil {
-			w.logger.Error(ctx, "failed to emit platform.publish.ready", err)
-		}
+		target = store.PlatformPostStatusMediaReady
+	}
+	_, moved, err := w.store.TransitionPlatformPost(ctx, store.TransitionPlatformPostParams{
+		ID:          pp.ID,
+		From:        store.PlatformPostStatusUploading,
+		To:          target,
+		MediaHandle: handle,
+	})
+	if err != nil {
+		w.markFailed(ctx, pp, event.AccountID, fmt.Errorf("mark %s: %w", target, err))
 		return nil
 	}
-
-	// Async: park the row for the reconciler.
-	if err := w.store.SetPlatformPostAwaitingMedia(ctx, pp.ID, handle); err != nil {
-		w.markFailed(ctx, pp, event.AccountID, fmt.Errorf("mark awaiting_media: %w", err))
+	if !moved {
+		w.logger.Info(ctx, "platform post moved during upload, no event sent")
 		return nil
 	}
-	w.logger.Info(ctx, fmt.Sprintf("platform post %s awaiting media", pp.ID))
+	if !readyNow {
+		w.logger.Info(ctx, fmt.Sprintf("platform post %s awaiting media", pp.ID))
+		return nil
+	}
+	msg := asyncEvent{PlatformPostID: pp.ID, PostID: pp.PostID, AccountID: event.AccountID}
+	if err := w.publisher.Publish(ctx, TopicPlatformPublishReady, pp.ID.String(), msg); err != nil {
+		w.logger.Error(ctx, "failed to emit platform.publish.ready", err)
+	}
 	return nil
 }
 
@@ -168,11 +181,14 @@ func (w *MediaUploadWorker) publishSynchronously(
 func (w *MediaUploadWorker) markFailed(ctx context.Context, pp store.PlatformPost, accountID uuid.UUID, cause error) {
 	w.logger.Error(ctx, "upload phase failed", cause)
 	errMsg := cause.Error()
-	now := time.Now()
-	attempt := pp.AttemptCount + 1
-	retry := now.Add(time.Minute)
-	_ = w.store.UpdatePlatformPostStatus(ctx, pp.ID, store.PlatformPostStatusFailed, nil, nil, &errMsg, &attempt, &retry, &now)
-	reconcileParentStatus(ctx, w.store, accountID, pp.PostID, w.logger)
+	retry := time.Now().Add(time.Minute)
+	failPlatformPost(ctx, w.store, store.FailPlatformPostParams{
+		ID:           pp.ID,
+		From:         store.PlatformPostStatusUploading,
+		AttemptCount: pp.AttemptCount,
+		ErrorMessage: errMsg,
+		NextRetryAt:  &retry,
+	}, accountID, pp.PostID, w.logger)
 }
 
 // Start runs the consumer loop.

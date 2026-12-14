@@ -16,6 +16,9 @@ import (
 type RetryStore interface {
 	GetRetryablePlatformPosts(ctx context.Context, now time.Time, limit int) ([]store.RetryablePlatformPost, error)
 	GetStuckPublishingPlatformPosts(ctx context.Context, stuckBefore time.Time, limit int) ([]store.RetryablePlatformPost, error)
+	GetStuckUploadingPlatformPosts(ctx context.Context, stuckBefore time.Time, limit int) ([]store.RetryablePlatformPost, error)
+	ClaimPlatformPostForRetry(ctx context.Context, id uuid.UUID, now time.Time) (store.PlatformPost, bool, error)
+	FailPlatformPost(ctx context.Context, params store.FailPlatformPostParams) (bool, error)
 	GetPostByID(ctx context.Context, accountID, id uuid.UUID) (store.Post, error)
 	GetPlatformPostsByPostID(ctx context.Context, postID uuid.UUID) ([]store.PlatformPost, error)
 	ListPlatformConnectionsByAccount(ctx context.Context, accountID uuid.UUID) ([]store.PlatformConnection, error)
@@ -26,24 +29,26 @@ type RetryStore interface {
 
 // RetryWorker polls for failed/stuck platform posts and retries publishing
 type RetryWorker struct {
-	store          RetryStore
-	registry       *adapters.AdapterRegistry
-	tokenRefresher TokenRefresher
-	urlSigner      URLSigner
-	logger         *observability.Logger
-	interval       time.Duration
-	stuckThreshold time.Duration
+	store                RetryStore
+	registry             *adapters.AdapterRegistry
+	tokenRefresher       TokenRefresher
+	urlSigner            URLSigner
+	logger               *observability.Logger
+	interval             time.Duration
+	stuckThreshold       time.Duration
+	uploadStuckThreshold time.Duration
 }
 
 // NewRetryWorker creates a new retry worker
 func NewRetryWorker(retryStore RetryStore, registry *adapters.AdapterRegistry, tokenRefresher TokenRefresher, logger *observability.Logger) *RetryWorker {
 	return &RetryWorker{
-		store:          retryStore,
-		registry:       registry,
-		tokenRefresher: tokenRefresher,
-		logger:         logger,
-		interval:       30 * time.Second,
-		stuckThreshold: 5 * time.Minute,
+		store:                retryStore,
+		registry:             registry,
+		tokenRefresher:       tokenRefresher,
+		logger:               logger,
+		interval:             30 * time.Second,
+		stuckThreshold:       5 * time.Minute,
+		uploadStuckThreshold: 15 * time.Minute,
 	}
 }
 
@@ -67,6 +72,9 @@ func (w *RetryWorker) Start(ctx context.Context) error {
 			}
 			if err := w.recoverStuckPublishing(ctx); err != nil {
 				w.logger.Error(ctx, "failed to recover stuck publishing", err)
+			}
+			if err := w.recoverStuckUploading(ctx); err != nil {
+				w.logger.Error(ctx, "failed to recover stuck uploading", err)
 			}
 		}
 	}
@@ -131,35 +139,49 @@ func (w *RetryWorker) processRetries(ctx context.Context) error {
 			}
 		}
 
+		wroteAny := false
 		for _, rp := range platformPosts {
-			w.retryPlatformPost(ctx, rp.PlatformPost, connByPlatform, post.Content, mediaURLs)
+			if w.retryPlatformPost(ctx, rp.PlatformPost, connByPlatform, post.Content, mediaURLs) {
+				wroteAny = true
+			}
 		}
 
-		// Recalculate parent post status
-		w.resolvePostStatus(ctx, accountID, postID)
+		// Recalculate parent post status only if a write of this tick applied
+		if wroteAny {
+			w.resolvePostStatus(ctx, accountID, postID)
+		}
 	}
 
 	return nil
 }
 
-func (w *RetryWorker) retryPlatformPost(ctx context.Context, pp store.PlatformPost, connByPlatform map[string]store.PlatformConnection, postContent string, mediaURLs []string) {
+// retryPlatformPost claims the row, then publishes it. It returns true only if its own
+// write to the claimed row applied, so the caller touches the parent only then.
+func (w *RetryWorker) retryPlatformPost(ctx context.Context, listed store.PlatformPost, connByPlatform map[string]store.PlatformConnection, postContent string, mediaURLs []string) bool {
+	pp, claimed, err := w.store.ClaimPlatformPostForRetry(ctx, listed.ID, time.Now())
+	if err != nil {
+		w.logger.Error(ctx, fmt.Sprintf("retry: failed to claim platform post %s", listed.ID), err)
+		return false
+	}
+	if !claimed {
+		w.logger.Info(ctx, fmt.Sprintf("retry: platform post %s not claimed, skipping", listed.ID))
+		return false
+	}
 	now := time.Now()
 	attemptCount := pp.AttemptCount + 1
 
 	conn, ok := connByPlatform[pp.Platform]
 	if !ok {
 		errMsg := "no platform connection found"
-		w.markFailed(ctx, pp.ID, attemptCount, pp.MaxAttempts, &errMsg, &now)
-		return
+		return w.markFailed(ctx, pp, &errMsg)
 	}
 
 	if w.tokenRefresher != nil {
 		refreshed, refreshErr := w.tokenRefresher.EnsureFreshConnection(ctx, conn)
 		if refreshErr != nil {
 			errMsg := fmt.Sprintf("token refresh failed: %v", refreshErr)
-			w.markFailed(ctx, pp.ID, attemptCount, pp.MaxAttempts, &errMsg, &now)
 			w.logger.Error(ctx, fmt.Sprintf("retry: failed to refresh token for %s", pp.Platform), refreshErr)
-			return
+			return w.markFailed(ctx, pp, &errMsg)
 		}
 		conn = refreshed
 	}
@@ -167,8 +189,7 @@ func (w *RetryWorker) retryPlatformPost(ctx context.Context, pp store.PlatformPo
 	adapter, err := w.registry.Get(pp.Platform)
 	if err != nil {
 		errMsg := fmt.Sprintf("adapter not found: %s", pp.Platform)
-		w.store.UpdatePlatformPostStatus(ctx, pp.ID, store.PlatformPostStatusFailed, nil, nil, &errMsg, &attemptCount, nil, &now)
-		return
+		return w.failHeld(ctx, pp, errMsg, nil)
 	}
 
 	// Check if this is a threaded post with segments
@@ -177,14 +198,12 @@ func (w *RetryWorker) retryPlatformPost(ctx context.Context, pp store.PlatformPo
 			result, err := adapter.PublishThread(ctx, segments, mediaURLs, conn)
 			if err != nil {
 				errMsg := err.Error()
-				w.markFailed(ctx, pp.ID, attemptCount, pp.MaxAttempts, &errMsg, &now)
 				w.logger.Error(ctx, fmt.Sprintf("retry: failed to publish thread to %s (attempt %d/%d)", pp.Platform, attemptCount, pp.MaxAttempts), err)
-				return
+				return w.markFailed(ctx, pp, &errMsg)
 			}
 
-			w.store.UpdatePlatformPostStatus(ctx, pp.ID, store.PlatformPostStatusPublished, &result.PlatformPostID, &now, nil, &attemptCount, nil, &now)
 			w.logger.Info(ctx, fmt.Sprintf("retry: published thread to %s on attempt %d: %s", pp.Platform, attemptCount, result.URL))
-			return
+			return w.markPublished(ctx, pp.ID, result.PlatformPostID, attemptCount, now)
 		}
 	}
 
@@ -196,52 +215,111 @@ func (w *RetryWorker) retryPlatformPost(ctx context.Context, pp store.PlatformPo
 	result, err := adapter.Publish(ctx, content, mediaURLs, conn)
 	if err != nil {
 		errMsg := err.Error()
-		w.markFailed(ctx, pp.ID, attemptCount, pp.MaxAttempts, &errMsg, &now)
 		w.logger.Error(ctx, fmt.Sprintf("retry: failed to publish to %s (attempt %d/%d)", pp.Platform, attemptCount, pp.MaxAttempts), err)
-		return
+		return w.markFailed(ctx, pp, &errMsg)
 	}
 
-	w.store.UpdatePlatformPostStatus(ctx, pp.ID, store.PlatformPostStatusPublished, &result.PlatformPostID, &now, nil, &attemptCount, nil, &now)
 	w.logger.Info(ctx, fmt.Sprintf("retry: published to %s on attempt %d: %s", pp.Platform, attemptCount, result.URL))
+	return w.markPublished(ctx, pp.ID, result.PlatformPostID, attemptCount, now)
 }
 
-func (w *RetryWorker) markFailed(ctx context.Context, id uuid.UUID, attemptCount, maxAttempts int, errMsg *string, now *time.Time) {
+// markPublished is the unconditional published write. It returns false if the write errored.
+func (w *RetryWorker) markPublished(ctx context.Context, id uuid.UUID, platformPostID string, attemptCount int, now time.Time) bool {
+	if err := w.store.UpdatePlatformPostStatus(ctx, id, store.PlatformPostStatusPublished, &platformPostID, &now, nil, &attemptCount, nil, &now); err != nil {
+		w.logger.Error(ctx, "retry: failed to mark platform post published", err)
+		return false
+	}
+	return true
+}
+
+// markFailed writes failed for a claimed row with the normal retry schedule.
+func (w *RetryWorker) markFailed(ctx context.Context, pp store.PlatformPost, errMsg *string) bool {
+	attemptCount := pp.AttemptCount + 1
 	var nextRetry *time.Time
-	if attemptCount < maxAttempts {
+	if attemptCount < pp.MaxAttempts {
 		t := computeNextRetryAt(attemptCount)
 		nextRetry = &t
 	}
-	w.store.UpdatePlatformPostStatus(ctx, id, store.PlatformPostStatusFailed, nil, nil, errMsg, &attemptCount, nextRetry, now)
+	return w.failHeld(ctx, pp, *errMsg, nextRetry)
 }
 
-func (w *RetryWorker) recoverStuckPublishing(ctx context.Context) error {
-	stuckBefore := time.Now().Add(-w.stuckThreshold)
-	stuck, err := w.store.GetStuckPublishingPlatformPosts(ctx, stuckBefore, 50)
+// failHeld writes failed for the publishing row that this worker claimed.
+// It returns true only if the write applied.
+func (w *RetryWorker) failHeld(ctx context.Context, pp store.PlatformPost, errMsg string, nextRetry *time.Time) bool {
+	applied, err := w.store.FailPlatformPost(ctx, store.FailPlatformPostParams{
+		ID:           pp.ID,
+		From:         store.PlatformPostStatusPublishing,
+		AttemptCount: pp.AttemptCount,
+		ErrorMessage: errMsg,
+		NextRetryAt:  nextRetry,
+	})
 	if err != nil {
-		return fmt.Errorf("failed to get stuck publishing posts: %w", err)
+		w.logger.Error(ctx, "retry: failed to mark platform post failed", err)
+		return false
+	}
+	if !applied {
+		w.logger.Info(ctx, fmt.Sprintf("retry: platform post %s moved on, failed write not applied", pp.ID))
+	}
+	return applied
+}
+
+const stuckBatchLimit = 50
+
+func (w *RetryWorker) recoverStuckPublishing(ctx context.Context) error {
+	return w.recoverStuck(ctx, store.PlatformPostStatusPublishing, w.stuckThreshold,
+		w.store.GetStuckPublishingPlatformPosts, "stuck in publishing state, reset for retry", "failed to get stuck publishing posts: %w")
+}
+
+// recoverStuckUploading fails the rows that a dead process left in uploading.
+func (w *RetryWorker) recoverStuckUploading(ctx context.Context) error {
+	return w.recoverStuck(ctx, store.PlatformPostStatusUploading, w.uploadStuckThreshold,
+		w.store.GetStuckUploadingPlatformPosts, "stuck in uploading state, reset for retry", "failed to get stuck uploading posts: %w")
+}
+
+func (w *RetryWorker) recoverStuck(
+	ctx context.Context,
+	state string,
+	threshold time.Duration,
+	list func(ctx context.Context, stuckBefore time.Time, limit int) ([]store.RetryablePlatformPost, error),
+	errMsg, listErrFormat string,
+) error {
+	stuckBefore := time.Now().Add(-threshold)
+	stuck, err := list(ctx, stuckBefore, stuckBatchLimit)
+	if err != nil {
+		return fmt.Errorf(listErrFormat, err)
 	}
 
 	if len(stuck) == 0 {
 		return nil
 	}
 
-	w.logger.Info(ctx, fmt.Sprintf("found %d stuck publishing platform posts", len(stuck)))
+	w.logger.Info(ctx, fmt.Sprintf("found %d stuck %s platform posts", len(stuck), state))
 
 	affectedPosts := make(map[uuid.UUID]uuid.UUID) // postID -> accountID
 
 	for _, rp := range stuck {
-		now := time.Now()
 		attemptCount := rp.AttemptCount + 1
-		errMsg := "stuck in publishing state, reset for retry"
-
 		var nextRetry *time.Time
 		if attemptCount < rp.MaxAttempts {
 			t := computeNextRetryAt(attemptCount)
 			nextRetry = &t
 		}
 
-		w.store.UpdatePlatformPostStatus(ctx, rp.ID, store.PlatformPostStatusFailed, nil, nil, &errMsg, &attemptCount, nextRetry, &now)
-		affectedPosts[rp.PostID] = rp.AccountID
+		applied, err := w.store.FailPlatformPost(ctx, store.FailPlatformPostParams{
+			ID:            rp.ID,
+			From:          state,
+			AttemptCount:  rp.AttemptCount,
+			ErrorMessage:  errMsg,
+			NextRetryAt:   nextRetry,
+			UpdatedBefore: &stuckBefore,
+		})
+		if err != nil {
+			w.logger.Error(ctx, fmt.Sprintf("failed to reset stuck %s platform post %s", state, rp.ID), err)
+			continue
+		}
+		if applied {
+			affectedPosts[rp.PostID] = rp.AccountID
+		}
 	}
 
 	// Recalculate parent post status for affected posts

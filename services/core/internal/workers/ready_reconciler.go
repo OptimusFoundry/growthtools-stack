@@ -128,14 +128,32 @@ func (w *ReadyReconciler) advance(ctx context.Context, row store.RetryablePlatfo
 	if !ready {
 		// Persist the updated handle (e.g. X's refreshed
 		// processing_info) so the next tick reads the latest state.
-		if err := w.store.SetPlatformPostAwaitingMedia(ctx, row.ID, updated); err != nil {
+		_, applied, err := w.store.TransitionPlatformPost(ctx, store.TransitionPlatformPostParams{
+			ID:          row.ID,
+			From:        store.PlatformPostStatusAwaitingMedia,
+			To:          store.PlatformPostStatusAwaitingMedia,
+			MediaHandle: updated,
+		})
+		if err != nil {
 			w.logger.Error(ctx, "failed to persist updated handle", err)
+		} else if !applied {
+			w.logger.Info(ctx, "platform post moved on, handle update not applied")
 		}
 		return
 	}
 
-	if err := w.store.SetPlatformPostMediaReady(ctx, row.ID, updated); err != nil {
+	_, claimed, err := w.store.TransitionPlatformPost(ctx, store.TransitionPlatformPostParams{
+		ID:          row.ID,
+		From:        store.PlatformPostStatusAwaitingMedia,
+		To:          store.PlatformPostStatusMediaReady,
+		MediaHandle: updated,
+	})
+	if err != nil {
 		w.logger.Error(ctx, "failed to mark media_ready", err)
+		return
+	}
+	if !claimed {
+		w.logger.Info(ctx, "platform post moved on, media_ready not applied")
 		return
 	}
 	msg := asyncEvent{PlatformPostID: row.ID, PostID: row.PostID, AccountID: row.AccountID}
@@ -146,16 +164,19 @@ func (w *ReadyReconciler) advance(ctx context.Context, row store.RetryablePlatfo
 
 func (w *ReadyReconciler) fail(ctx context.Context, row store.RetryablePlatformPost, cause error) {
 	w.logger.Error(ctx, "reconciler failing platform post", cause)
-	errMsg := cause.Error()
-	now := time.Now()
 	attempt := row.AttemptCount + 1
 	var nextRetry *time.Time
 	if attempt < row.MaxAttempts {
 		t := computeNextRetryAt(attempt)
 		nextRetry = &t
 	}
-	_ = w.store.UpdatePlatformPostStatus(ctx, row.ID, store.PlatformPostStatusFailed, nil, nil, &errMsg, &attempt, nextRetry, &now)
-	reconcileParentStatus(ctx, w.store, row.AccountID, row.PostID, w.logger)
+	failPlatformPost(ctx, w.store, store.FailPlatformPostParams{
+		ID:           row.ID,
+		From:         store.PlatformPostStatusAwaitingMedia,
+		AttemptCount: row.AttemptCount,
+		ErrorMessage: cause.Error(),
+		NextRetryAt:  nextRetry,
+	}, row.AccountID, row.PostID, w.logger)
 }
 
 func (w *ReadyReconciler) Name() string { return "ready-reconciler" }
