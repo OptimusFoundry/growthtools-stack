@@ -67,6 +67,8 @@
             "test",
             "-v",
             "-race",
+            "-p",
+            "1",
             "-tags=integration",
             "./tests/..."
           ],
@@ -130,6 +132,14 @@
             "npm",
             "run",
             "typecheck"
+          ],
+          "dir": "capture-worker"
+        },
+        {
+          "name": "test",
+          "run": [
+            "npm",
+            "test"
           ],
           "dir": "capture-worker"
         }

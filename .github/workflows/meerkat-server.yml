@@ -131,7 +131,7 @@ jobs:
       - name: Integration tests
         run: |
           set -a; . ./env.test; set +a
-          go test -v -race -tags=integration ./tests/...
+          go test -v -race -p 1 -tags=integration ./tests/...
 
       - name: Dump compose logs on failure
         if: failure()
