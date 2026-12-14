@@ -110,7 +110,7 @@ WHERE p.id = due.id
 RETURNING p.id, p.account_id
 ```
 
-`TakeStalePlatformPosts` serves `queued` and `media_ready`. The query joins the parent for `account_id`, because `platform_posts` has no such column.
+`TakeStalePlatformPosts` serves `queued` and `media_ready`. For any other status it returns `ErrInvalidStaleStatus`, because a take of `awaiting_media` resets the age that the 15-minute limit measures. The query joins the parent for `account_id`, because `platform_posts` has no such column. It does not take a row whose parent is a draft or is scheduled.
 
 ```sql
 WITH due AS (
@@ -120,6 +120,7 @@ WITH due AS (
     WHERE pp.status = $1::platform_post_status
       AND pp.updated_at < $2
       AND p.deleted_at IS NULL
+      AND p.status NOT IN ('draft', 'scheduled')
     ORDER BY pp.updated_at ASC
     LIMIT $3
     FOR UPDATE OF pp SKIP LOCKED
@@ -130,6 +131,12 @@ FROM due
 WHERE pp.id = due.id
   AND pp.status = $1::platform_post_status
   AND pp.updated_at < $2
+  AND EXISTS (
+      SELECT 1 FROM posts p2
+      WHERE p2.id = pp.post_id
+        AND p2.deleted_at IS NULL
+        AND p2.status NOT IN ('draft', 'scheduled')
+  )
 RETURNING pp.id, pp.post_id, due.account_id
 ```
 
@@ -175,7 +182,7 @@ No endpoint changes.
 
 ### Errors
 
-No new HTTP error and no new sentinel error. The store errors are these:
+No new HTTP error. There is one new sentinel error, `ErrInvalidStaleStatus`. The store errors are these:
 
 - `failed to claim due scheduled post: %w`
 - `failed to take stale pending posts: %w`
