@@ -8,11 +8,11 @@
 # =============================================================================
 
 dev-up:
-	docker compose -f ../docker-compose.yml up -d --wait db kafka
-	docker compose -f ../docker-compose.yml up flyway
+	docker compose -f ../../docker-compose.yml up -d --wait db kafka
+	docker compose -f ../../docker-compose.yml up flyway
 
 dev-down:
-	docker compose -f ../docker-compose.yml down -v
+	docker compose -f ../../docker-compose.yml down -v
 
 # Start base-server + Stripe webhook forwarder together via hivemind (Procfile).
 # Install once: brew install hivemind.

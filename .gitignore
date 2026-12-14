@@ -8,11 +8,11 @@ env.local
 coverage.out
 
 # =============================================================================
-# Go backend (base-server/)
+# Go backend (services/core/)
 # =============================================================================
-base-server/server
-base-server/media-uploads/
-base-server/coverage.out
+services/core/server
+services/core/media-uploads/
+services/core/coverage.out
 
 # =============================================================================
 # React frontend (webapp/)

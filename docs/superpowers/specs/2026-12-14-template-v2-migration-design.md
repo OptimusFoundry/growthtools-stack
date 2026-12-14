@@ -153,3 +153,16 @@ Deploy 1 must be live before deploy 2. If deploy 2 is reverted, the outbox keeps
 - The split of steps 3 to 5 into PRs and tickets.
 - The exact topic names, and the retention of sent outbox rows.
 - The batch sizes and the interval of the recovery sweep.
+
+## Clarifications after the review
+
+The design review asked these questions. The answers are the builder's calls, made after the approval.
+
+- **Topics:** every current topic moves to a `meerkat.` name. On the new capture topics, both directions use the envelope. In cutover deploy 1, `capture-worker` reads the old request topic and the new one, and keeps its consumer group `capture-worker`.
+- **Duplicate events:** the sweep can send an event that is only slow. The claims make the second event a no-op, so the sweep needs no extra column.
+- **Status changes:** `pending` to `queued` (dispatcher), `queued` to `uploading` (uploader), `uploading` to `awaiting_media`, `media_ready` or `published` (uploader), `awaiting_media` to `media_ready` (reconciler), `media_ready` to `publishing` (finalizer), `failed` to `publishing` (retry worker). Any working state can go to `failed`.
+- **Transactions:** use `BeginTx` and `Q` from the template's `platform/db`. The outbox is the only delivery guarantee for draft, blog, showcase and capture events. A row stays until Kafka accepts it.
+- **Two outbox publishers:** safe, because the template claims rows with `FOR UPDATE SKIP LOCKED`.
+- **Commands:** `catalog-sync` moves with core. The template's `opsctl` is out of scope.
+- **Host capacity:** if the host has no room for a second task, stop before the `infra` change and ask the user. Production then stays on `./bin/dev`.
+- **Deploy filters:** `meerkat-server.yml` runs on changes to `services/`, `database/` and, from step 3, `platform/` and `go.work`.
