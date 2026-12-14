@@ -1,0 +1,42 @@
+# The owning service of each table. Only the owner writes the table.
+# A migration that creates a table adds its row here in the same PR.
+services:
+  - core
+tables:
+  accounts: core
+  ai_conversations: core
+  ai_messages: core
+  blog_posts: core
+  conversations: core
+  email_auth: core
+  features: core
+  github_commits: core
+  github_connections: core
+  github_events: core
+  github_repos: core
+  limits: core
+  media: core
+  messages: core
+  oauth_auth: core
+  outbox: core
+  payment_method: core
+  plan_feature_limits: core
+  platform_connections: core
+  platform_posts: core
+  post_analytics: core
+  posts: core
+  prices: core
+  products: core
+  showcase_jobs: core
+  site_publish_targets: core
+  subscriptions: core
+  team_members: core
+  usage_logs: core
+  user_auth: core
+  users: core
+  voice_profiles: core
+packages:
+  services/core/internal/infra/store: core
+  services/core/cmd/catalog-sync: core
+column_writes:
+dynamic_writes:
