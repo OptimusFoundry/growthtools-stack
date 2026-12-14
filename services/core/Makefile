@@ -14,30 +14,33 @@ dev-up:
 dev-down:
 	docker compose -f ../../docker-compose.yml down -v
 
-# Start base-server + Stripe webhook forwarder together via hivemind (Procfile).
+# Start the server + Stripe webhook forwarder together via hivemind (Procfile).
 # Install once: brew install hivemind.
 dev-run:
 	hivemind
 
 # =============================================================================
 # TEST STACK — run all tests against a separate isolated stack.
-# DB on host port 5433, Kafka on 9192. Independent of the dev stack, so both
-# can run simultaneously.
+# Project name and host ports are per checkout (../../scripts/test-stack-env): the
+# main checkout keeps DB 5433 / Kafka 9192, a linked worktree gets its own.
+# docker-compose.test.local.yml swaps in kafka-native for local runs; CI uses cp-kafka.
 # =============================================================================
 
 test-up:
-	docker compose -f docker-compose.test.yml up -d --wait db kafka
-	docker compose -f docker-compose.test.yml up flyway
+	set -e; eval "$$(../../scripts/test-stack-env --export)"; \
+	docker compose -f docker-compose.test.yml -f docker-compose.test.local.yml up -d --wait db kafka; \
+	docker compose -f docker-compose.test.yml -f docker-compose.test.local.yml up flyway
 
 test-down:
-	docker compose -f docker-compose.test.yml down -v
+	set -e; eval "$$(../../scripts/test-stack-env --export)"; \
+	docker compose -f docker-compose.test.yml -f docker-compose.test.local.yml down -v
 
 # Run unit + store + integration tests against the isolated test stack.
 # Brings the stack up, sources env.test (single source of truth for DB
 # creds, JWT secret, etc.), runs everything, tears it down. On failure the
 # stack is left running so you can inspect it — clean up with `make test-down`.
 test: test-up
-	set -a; . ./env.test; set +a; \
+	set -e; set -a; . ./env.test; eval "$$(../../scripts/test-stack-env --export)"; set +a; \
 	go test -race -short ./... && \
 	go test -race ./internal/infra/store/... && \
 	go test -v -race -tags=integration ./tests/...

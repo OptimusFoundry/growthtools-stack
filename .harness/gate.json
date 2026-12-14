@@ -1,0 +1,170 @@
+{
+  "scopes": {
+    "backend": {
+      "workflow": ".github/workflows/meerkat-server.yml",
+      "paths": [
+        "services/",
+        "database/"
+      ],
+      "steps": [
+        {
+          "name": "test",
+          "run": [
+            "go",
+            "test",
+            "-race",
+            "-short",
+            "./..."
+          ],
+          "dir": "services/core"
+        }
+      ]
+    },
+    "backend-db": {
+      "workflow": ".github/workflows/meerkat-server.yml",
+      "full_of": "backend",
+      "stack": "test",
+      "steps": [
+        {
+          "name": "store",
+          "run": [
+            "go",
+            "test",
+            "-race",
+            "./internal/infra/store/..."
+          ],
+          "dir": "services/core"
+        },
+        {
+          "name": "integration",
+          "run": [
+            "go",
+            "test",
+            "-v",
+            "-race",
+            "-tags=integration",
+            "./tests/..."
+          ],
+          "dir": "services/core"
+        }
+      ]
+    },
+    "frontend": {
+      "workflow": ".github/workflows/meerkat-webapp.yml",
+      "paths": [
+        "webapp/"
+      ],
+      "steps": [
+        {
+          "name": "quiet:check",
+          "run": [
+            "npm",
+            "run",
+            "quiet:check"
+          ],
+          "dir": "webapp"
+        },
+        {
+          "name": "lint",
+          "run": [
+            "npm",
+            "run",
+            "lint"
+          ],
+          "dir": "webapp"
+        },
+        {
+          "name": "lint:scss",
+          "run": [
+            "npm",
+            "run",
+            "lint:scss"
+          ],
+          "dir": "webapp"
+        },
+        {
+          "name": "build",
+          "run": [
+            "npm",
+            "run",
+            "build"
+          ],
+          "dir": "webapp"
+        }
+      ]
+    },
+    "capture": {
+      "workflow": ".github/workflows/meerkat-capture-worker.yml",
+      "paths": [
+        "capture-worker/"
+      ],
+      "steps": [
+        {
+          "name": "typecheck",
+          "run": [
+            "npm",
+            "run",
+            "typecheck"
+          ],
+          "dir": "capture-worker"
+        }
+      ]
+    }
+  },
+  "stacks": {
+    "test": {
+      "dir": "services/core",
+      "compose": [
+        "docker",
+        "compose",
+        "-f",
+        "docker-compose.test.yml",
+        "-f",
+        "docker-compose.test.local.yml"
+      ],
+      "up": [
+        [
+          "up",
+          "-d",
+          "--wait",
+          "db",
+          "kafka"
+        ],
+        [
+          "up",
+          "flyway"
+        ]
+      ],
+      "down": [
+        "down",
+        "-v"
+      ],
+      "env_file": "env.test",
+      "env_script": "scripts/test-stack-env",
+      "project_var": "AGENTWORKS_TEST_PROJECT",
+      "show_vars": [
+        "AGENTWORKS_TEST_PROJECT",
+        "AGENTWORKS_TEST_DB_PORT",
+        "AGENTWORKS_TEST_KAFKA_PORT"
+      ],
+      "down_hint": "make test-down"
+    }
+  },
+  "preconditions": {
+    "webapp": {
+      "marker": "node_modules",
+      "fix": "npm install",
+      "why": "webapp dependencies not installed"
+    },
+    "capture-worker": {
+      "marker": "node_modules",
+      "fix": "npm ci",
+      "why": "capture-worker dependencies not installed"
+    }
+  },
+  "local_only": [],
+  "sync": {
+    "setup": "^(go mod download|npm (install|ci)\\b|docker\\b|set [-+]a\\b|\\.\\s)",
+    "checks": "^(go|npm)\\b"
+  }
+}
