@@ -3,34 +3,39 @@ package store
 import (
 	"errors"
 	"log"
-	"meerkat/services/core/internal/infra/observability"
+	platformdb "meerkat/platform/db"
+	"meerkat/platform/observability"
 	"time"
 
 	"github.com/google/uuid"
-	_ "github.com/jackc/pgx/v5/stdlib" // Import the pgx stdlib for sqlx
 	"github.com/jmoiron/sqlx"
 )
 
 var ErrNotFound = errors.New("not found")
 
+// Store keeps both handles to one pool: db for tests and raw access, pool for the
+// context-aware queries that join a transaction.
 type Store struct {
 	db     *sqlx.DB
+	pool   *platformdb.Pool
 	logger *observability.Logger
 }
 
+// HandlerPool is the pool limit of the HTTP handlers.
+var HandlerPool = platformdb.PoolConfig{MaxOpen: 25, MaxIdle: 5, MaxLifetime: 5 * time.Minute}
+
 func New(connectionString string, logger *observability.Logger) (Store, error) {
-	db, err := sqlx.Open("pgx", connectionString)
+	return NewWithPool(connectionString, HandlerPool, logger)
+}
+
+func NewWithPool(connectionString string, cfg platformdb.PoolConfig, logger *observability.Logger) (Store, error) {
+	pool, err := platformdb.Open(connectionString, cfg)
 	if err != nil {
 		log.Fatal(err)
 		return Store{}, err
 	}
 
-	// Configure connection pool to prevent exhaustion
-	db.SetMaxOpenConns(25)
-	db.SetMaxIdleConns(5)
-	db.SetConnMaxLifetime(5 * time.Minute)
-
-	return Store{db: db, logger: logger}, nil
+	return Store{db: pool.GetDB(), pool: pool, logger: logger}, nil
 }
 
 // GetDB returns the underlying database connection (useful for tests)

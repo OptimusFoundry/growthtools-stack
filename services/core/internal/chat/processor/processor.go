@@ -5,8 +5,8 @@ import (
 	"errors"
 	"strings"
 
+	"meerkat/platform/observability"
 	"meerkat/services/core/internal/infra/clients/aiclient"
-	"meerkat/services/core/internal/infra/observability"
 	"meerkat/services/core/internal/infra/store"
 
 	"github.com/google/uuid"

@@ -59,7 +59,7 @@ RETURNING id, account_id, platform, platform_user_id, display_name, access_token
 
 func (s *Store) CreatePlatformConnection(ctx context.Context, params CreatePlatformConnectionParams) (PlatformConnection, error) {
 	var pc PlatformConnection
-	err := s.db.GetContext(ctx, &pc, sqlCreatePlatformConnection,
+	err := s.q(ctx).GetContext(ctx, &pc, sqlCreatePlatformConnection,
 		params.AccountID, params.Platform, params.PlatformUserID, params.DisplayName,
 		params.AccessToken, params.RefreshToken, params.TokenExpiresAt, params.Scopes)
 	if err != nil {
@@ -76,7 +76,7 @@ WHERE id = $1 AND account_id = $2 AND deleted_at IS NULL
 
 func (s *Store) GetPlatformConnectionByID(ctx context.Context, accountID, id uuid.UUID) (PlatformConnection, error) {
 	var pc PlatformConnection
-	err := s.db.GetContext(ctx, &pc, sqlGetPlatformConnectionByID, id, accountID)
+	err := s.q(ctx).GetContext(ctx, &pc, sqlGetPlatformConnectionByID, id, accountID)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return PlatformConnection{}, ErrNotFound
@@ -94,7 +94,7 @@ WHERE account_id = $1 AND platform = $2 AND platform_user_id = $3 AND deleted_at
 
 func (s *Store) GetPlatformConnectionByAccountAndPlatform(ctx context.Context, accountID uuid.UUID, platform, platformUserID string) (PlatformConnection, error) {
 	var pc PlatformConnection
-	err := s.db.GetContext(ctx, &pc, sqlGetPlatformConnectionByAccountAndPlatform, accountID, platform, platformUserID)
+	err := s.q(ctx).GetContext(ctx, &pc, sqlGetPlatformConnectionByAccountAndPlatform, accountID, platform, platformUserID)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return PlatformConnection{}, ErrNotFound
@@ -113,7 +113,7 @@ ORDER BY created_at DESC
 
 func (s *Store) ListPlatformConnectionsByAccount(ctx context.Context, accountID uuid.UUID) ([]PlatformConnection, error) {
 	connections := make([]PlatformConnection, 0)
-	err := s.db.SelectContext(ctx, &connections, sqlListPlatformConnectionsByAccount, accountID)
+	err := s.q(ctx).SelectContext(ctx, &connections, sqlListPlatformConnectionsByAccount, accountID)
 	if err != nil {
 		return nil, fmt.Errorf("failed to list platform connections: %w", err)
 	}
@@ -127,7 +127,7 @@ WHERE id = $1 AND account_id = $2 AND deleted_at IS NULL
 `
 
 func (s *Store) UpdatePlatformConnectionTokens(ctx context.Context, accountID, id uuid.UUID, accessToken string, refreshToken *string, expiresAt *time.Time) error {
-	res, err := s.db.ExecContext(ctx, sqlUpdatePlatformConnectionTokens, id, accountID, accessToken, refreshToken, expiresAt)
+	res, err := s.q(ctx).ExecContext(ctx, sqlUpdatePlatformConnectionTokens, id, accountID, accessToken, refreshToken, expiresAt)
 	if err != nil {
 		return fmt.Errorf("failed to update platform connection tokens: %w", err)
 	}
@@ -148,7 +148,7 @@ WHERE id = $1 AND account_id = $2 AND deleted_at IS NULL
 `
 
 func (s *Store) UpdatePlatformConnectionStatus(ctx context.Context, accountID, id uuid.UUID, status string) error {
-	res, err := s.db.ExecContext(ctx, sqlUpdatePlatformConnectionStatus, id, accountID, status)
+	res, err := s.q(ctx).ExecContext(ctx, sqlUpdatePlatformConnectionStatus, id, accountID, status)
 	if err != nil {
 		return fmt.Errorf("failed to update platform connection status: %w", err)
 	}
@@ -169,7 +169,7 @@ WHERE id = $1 AND account_id = $2 AND deleted_at IS NULL
 `
 
 func (s *Store) DeletePlatformConnection(ctx context.Context, accountID, id uuid.UUID) error {
-	res, err := s.db.ExecContext(ctx, sqlDeletePlatformConnection, id, accountID)
+	res, err := s.q(ctx).ExecContext(ctx, sqlDeletePlatformConnection, id, accountID)
 	if err != nil {
 		return fmt.Errorf("failed to delete platform connection: %w", err)
 	}

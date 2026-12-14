@@ -23,7 +23,7 @@ RETURNING auth_id, external_id, email, full_name, auth_provider
 
 func (s *Store) CreateUserOnGoogleSignIn(ctx context.Context, googleUserId string, email string, firstName string,
 	lastName string) (User, error) {
-	tx, err := s.db.BeginTxx(ctx, nil)
+	txCtx, tx, err := s.pool.BeginTx(ctx)
 	if err != nil {
 		return User{}, fmt.Errorf("failed to begin transaction: %w", err)
 	}
@@ -35,18 +35,18 @@ func (s *Store) CreateUserOnGoogleSignIn(ctx context.Context, googleUserId strin
 	}()
 
 	var user User
-	err = tx.GetContext(ctx, &user, sqlCreateUser, firstName, lastName)
+	err = s.q(txCtx).GetContext(txCtx, &user, sqlCreateUser, firstName, lastName)
 	if err != nil {
 		return User{}, fmt.Errorf("failed to create user: %w", err)
 	}
 	var userAuth UserAuth
-	err = tx.GetContext(ctx, &userAuth, sqlCreateUserAuth, user.ID, "oauth")
+	err = s.q(txCtx).GetContext(txCtx, &userAuth, sqlCreateUserAuth, user.ID, "oauth")
 	if err != nil {
 		return User{}, fmt.Errorf("failed to create user auth entry: %w", err)
 	}
 
 	var oauthAuth OauthAuth
-	err = tx.GetContext(ctx, &oauthAuth, sqlCreateOAuth, userAuth.ID, googleUserId, email,
+	err = s.q(txCtx).GetContext(txCtx, &oauthAuth, sqlCreateOAuth, userAuth.ID, googleUserId, email,
 		firstName+" "+lastName, "google")
 	if err != nil {
 		return User{}, fmt.Errorf("failed to create google oauth entry: %w", err)
@@ -60,7 +60,7 @@ func (s *Store) CreateUserOnGoogleSignIn(ctx context.Context, googleUserId strin
 		INSERT INTO accounts (name, slug, owner_user_id, plan, settings)
 		VALUES ($1, $2, $3, $4, $5)
 		RETURNING id`
-	err = tx.GetContext(ctx, &accountID, sqlCreateAccountForOAuthUser, accountName, accountSlug, user.ID, "free", JSONB{})
+	err = s.q(txCtx).GetContext(txCtx, &accountID, sqlCreateAccountForOAuthUser, accountName, accountSlug, user.ID, "free", JSONB{})
 	if err != nil {
 		return User{}, fmt.Errorf("failed to create account for user: %w", err)
 	}
@@ -85,7 +85,7 @@ WHERE email = $1
 
 func (s *Store) GetOauthUserByEmail(ctx context.Context, email string) (OauthAuth, error) {
 	var userAuthByOauth OauthAuth
-	err := s.db.GetContext(ctx, &userAuthByOauth, sqlSelectOauthUserByEmail, email)
+	err := s.q(ctx).GetContext(ctx, &userAuthByOauth, sqlSelectOauthUserByEmail, email)
 	if err != nil {
 		return OauthAuth{}, fmt.Errorf("failed to get user by email: %w", err)
 	}

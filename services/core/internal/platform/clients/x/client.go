@@ -10,7 +10,7 @@ import (
 	"net/url"
 	"strings"
 
-	"meerkat/services/core/internal/infra/observability"
+	"meerkat/platform/observability"
 )
 
 // ErrNotFound indicates the X API returned 404 for the requested resource.

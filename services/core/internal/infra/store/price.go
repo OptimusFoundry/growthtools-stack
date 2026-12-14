@@ -15,7 +15,7 @@ VALUES ($1, $2, $3, $4, $5, $6)
 RETURNING id, product_id, stripe_id, description, unit_amount, currency, interval, created_at, updated_at`
 
 func (s *Store) CreatePrice(ctx context.Context, price Price) error {
-	_, err := s.db.ExecContext(ctx, sqlCreatePrice, price.ProductID, price.StripeID, price.Description, price.UnitAmount, price.Currency, price.Interval)
+	_, err := s.q(ctx).ExecContext(ctx, sqlCreatePrice, price.ProductID, price.StripeID, price.Description, price.UnitAmount, price.Currency, price.Interval)
 	if err != nil {
 		return fmt.Errorf("failed to insert price: %w", err)
 	}
@@ -29,7 +29,7 @@ WHERE stripe_id = $6
 `
 
 func (s *Store) UpdatePriceByStripeID(ctx context.Context, productID uuid.UUID, description string, unitAmount *int64, currency *string, interval *string, stripeID string) error {
-	result, err := s.db.ExecContext(ctx, sqlUpdatePriceByStripeID, productID, description, unitAmount, currency, interval, stripeID)
+	result, err := s.q(ctx).ExecContext(ctx, sqlUpdatePriceByStripeID, productID, description, unitAmount, currency, interval, stripeID)
 	if err != nil {
 		return fmt.Errorf("failed to update price: %w", err)
 	}
@@ -45,7 +45,7 @@ WHERE stripe_id = $1
 `
 
 func (s *Store) DeletePriceByStripeID(ctx context.Context, stripeID string) error {
-	_, err := s.db.ExecContext(ctx, sqlDeletePriceByStripeID, stripeID)
+	_, err := s.q(ctx).ExecContext(ctx, sqlDeletePriceByStripeID, stripeID)
 	if err != nil {
 		return fmt.Errorf("failed to delete price: %w", err)
 	}
@@ -60,7 +60,7 @@ WHERE stripe_id = $1
 
 func (s *Store) GetPriceByStripeID(ctx context.Context, stripeID string) (Price, error) {
 	var price Price
-	err := s.db.GetContext(ctx, &price, sqlGetPriceByStripeID, stripeID)
+	err := s.q(ctx).GetContext(ctx, &price, sqlGetPriceByStripeID, stripeID)
 	if err != nil {
 		return Price{}, fmt.Errorf("failed to get price: %w", err)
 	}
@@ -74,7 +74,7 @@ FROM prices
 
 func (s *Store) ListPrices(ctx context.Context) ([]Price, error) {
 	prices := make([]Price, 0)
-	err := s.db.SelectContext(ctx, &prices, sqlGetAllPrices)
+	err := s.q(ctx).SelectContext(ctx, &prices, sqlGetAllPrices)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrNotFound
@@ -94,7 +94,7 @@ WHERE id = $1
 
 func (s *Store) GetPriceByID(ctx context.Context, priceID string) (Price, error) {
 	var price Price
-	err := s.db.GetContext(ctx, &price, sqlGetPriceByID, priceID)
+	err := s.q(ctx).GetContext(ctx, &price, sqlGetPriceByID, priceID)
 	if err != nil {
 		return Price{}, fmt.Errorf("failed to get price: %w", err)
 	}
@@ -110,7 +110,7 @@ LIMIT 1
 
 func (s *Store) GetFreePriceStripeID(ctx context.Context) (string, error) {
 	var stripeID string
-	err := s.db.GetContext(ctx, &stripeID, sqlGetFreePriceStripeID)
+	err := s.q(ctx).GetContext(ctx, &stripeID, sqlGetFreePriceStripeID)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return "", ErrNotFound

@@ -3,7 +3,7 @@ package mail
 import (
 	"context"
 	"fmt"
-	"meerkat/services/core/internal/infra/observability"
+	"meerkat/platform/observability"
 
 	"github.com/resend/resend-go/v3"
 )

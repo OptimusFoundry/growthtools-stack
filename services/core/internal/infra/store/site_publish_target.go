@@ -39,7 +39,7 @@ RETURNING id, account_id, repo_owner, repo_name, base_branch, content_path, crea
 
 func (s *Store) CreateSitePublishTarget(ctx context.Context, params CreateSitePublishTargetParams) (SitePublishTarget, error) {
 	var spt SitePublishTarget
-	err := s.db.GetContext(ctx, &spt, sqlCreateSitePublishTarget,
+	err := s.q(ctx).GetContext(ctx, &spt, sqlCreateSitePublishTarget,
 		params.AccountID, params.RepoOwner, params.RepoName, params.BaseBranch, params.ContentPath)
 	if err != nil {
 		return SitePublishTarget{}, fmt.Errorf("failed to create site publish target: %w", err)
@@ -55,7 +55,7 @@ WHERE account_id = $1
 
 func (s *Store) GetSitePublishTargetByAccount(ctx context.Context, accountID uuid.UUID) (SitePublishTarget, error) {
 	var spt SitePublishTarget
-	err := s.db.GetContext(ctx, &spt, sqlGetSitePublishTargetByAccount, accountID)
+	err := s.q(ctx).GetContext(ctx, &spt, sqlGetSitePublishTargetByAccount, accountID)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return SitePublishTarget{}, ErrNotFound
@@ -86,7 +86,7 @@ RETURNING id, account_id, repo_owner, repo_name, base_branch, content_path, crea
 
 func (s *Store) UpdateSitePublishTarget(ctx context.Context, accountID uuid.UUID, params UpdateSitePublishTargetParams) (SitePublishTarget, error) {
 	var spt SitePublishTarget
-	err := s.db.GetContext(ctx, &spt, sqlUpdateSitePublishTarget,
+	err := s.q(ctx).GetContext(ctx, &spt, sqlUpdateSitePublishTarget,
 		accountID, params.RepoOwner, params.RepoName, params.BaseBranch, params.ContentPath)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {

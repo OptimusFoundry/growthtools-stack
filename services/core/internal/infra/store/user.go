@@ -17,7 +17,7 @@ WHERE id = $1`
 
 func (s *Store) GetUserByExternalID(ctx context.Context, externalID uuid.UUID) (User, error) {
 	var user User
-	err := s.db.GetContext(ctx, &user, sqlSelectUserByID, externalID)
+	err := s.q(ctx).GetContext(ctx, &user, sqlSelectUserByID, externalID)
 	if err != nil {
 		return User{}, fmt.Errorf("failed to get user by external ID: %w", err)
 	}
@@ -31,7 +31,7 @@ SET stripe_customer_id = $1
 WHERE id = $2`
 
 func (s *Store) UpdateStripeCustomerIDByUserID(ctx context.Context, userID uuid.UUID, stripeCustomerID string) error {
-	result, err := s.db.ExecContext(ctx, sqlUpdateStripeCustomerIDByUserID, stripeCustomerID, userID)
+	result, err := s.q(ctx).ExecContext(ctx, sqlUpdateStripeCustomerIDByUserID, stripeCustomerID, userID)
 	if err != nil {
 		return fmt.Errorf("failed to update stripe customer ID by user ID: %w", err)
 	}
@@ -55,7 +55,7 @@ WHERE id = $1`
 
 func (s *Store) GetStripeCustomerIDByUserExternalID(ctx context.Context, ID uuid.UUID) (string, error) {
 	var stripeCustomerID string
-	err := s.db.GetContext(ctx, &stripeCustomerID, sqlGetStripeCustomerIDByUserID, ID)
+	err := s.q(ctx).GetContext(ctx, &stripeCustomerID, sqlGetStripeCustomerIDByUserID, ID)
 	if err != nil {
 		return "", fmt.Errorf("failed to get stripe customer ID by user ID: %w", err)
 	}
@@ -73,7 +73,7 @@ WHERE stripe_customer_id = $1`
 
 func (s *Store) GetUserByStripeCustomerID(ctx context.Context, stripeID string) (User, error) {
 	var user User
-	err := s.db.GetContext(ctx, &user, sqlSelectUserByStripeCustomerID, stripeID)
+	err := s.q(ctx).GetContext(ctx, &user, sqlSelectUserByStripeCustomerID, stripeID)
 	if err != nil {
 		return User{}, fmt.Errorf("failed to get user by stripe customer ID: %w", err)
 	}

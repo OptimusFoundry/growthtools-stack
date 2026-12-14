@@ -36,7 +36,7 @@ RETURNING id, stripe_id, name, description, created_at, updated_at
 
 func (s *Store) CreateProduct(ctx context.Context, productID, name, description string) (Product, error) {
 	var product Product
-	err := s.db.GetContext(ctx, &product, sqlCreateProduct, productID, name, description)
+	err := s.q(ctx).GetContext(ctx, &product, sqlCreateProduct, productID, name, description)
 	if err != nil {
 		return Product{}, fmt.Errorf("failed to insert product: %w", err)
 	}
@@ -53,7 +53,7 @@ WHERE stripe_id = $1
 
 func (s *Store) GetProductByStripeID(ctx context.Context, stripeID string) (Product, error) {
 	var product Product
-	err := s.db.GetContext(ctx, &product, sqlGetProductByStripeID, stripeID)
+	err := s.q(ctx).GetContext(ctx, &product, sqlGetProductByStripeID, stripeID)
 	if err != nil {
 		return Product{}, fmt.Errorf("failed to get product: %w", err)
 	}

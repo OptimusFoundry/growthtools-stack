@@ -6,7 +6,7 @@ A Go-based server application with webhook delivery, Kafka event streaming, and 
 
 ### Prerequisites
 - Docker and Docker Compose
-- Go 1.23+
+- Go 1.27.3 or later. The file `go.work` in the repo root joins this module with `platform/`.
 
 ### Running Services Locally
 

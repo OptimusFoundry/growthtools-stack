@@ -8,7 +8,7 @@ import (
 	"io"
 	"net/http"
 
-	"meerkat/services/core/internal/infra/observability"
+	"meerkat/platform/observability"
 )
 
 // Client handles HTTP communication with the Bluesky AT Protocol API.

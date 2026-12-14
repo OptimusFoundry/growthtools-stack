@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"meerkat/services/core/internal/infra/observability"
+	"meerkat/platform/observability"
 	"time"
 
 	"github.com/stripe/stripe-go/v85"

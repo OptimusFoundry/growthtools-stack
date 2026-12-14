@@ -8,12 +8,12 @@ import (
 	"strings"
 	"testing"
 
+	"meerkat/platform/observability"
 	"meerkat/services/core/internal/ai/commitclassifier"
 	"meerkat/services/core/internal/ai/mediadescriber"
 	"meerkat/services/core/internal/ai/mediaplanner"
 	"meerkat/services/core/internal/ai/socialposts"
 	"meerkat/services/core/internal/infra/clients/aiclient"
-	"meerkat/services/core/internal/infra/observability"
 	"meerkat/services/core/internal/infra/store"
 	postsProc "meerkat/services/core/internal/posts/processor"
 

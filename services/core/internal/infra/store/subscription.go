@@ -47,7 +47,7 @@ RETURNING id, user_id, price_id, stripe_id, status, start_date, end_date, next_b
 
 // CreateSubscription creates a new subscription in the database.
 func (s *Store) CreateSubscription(ctx context.Context, subscriptionCreated CreateSubscriptionsParams) error {
-	_, err := s.db.ExecContext(ctx, sqlCreateSubscription,
+	_, err := s.q(ctx).ExecContext(ctx, sqlCreateSubscription,
 		subscriptionCreated.UserID,
 		subscriptionCreated.PriceID,
 		subscriptionCreated.StripeID,
@@ -75,7 +75,7 @@ func (s *Store) UpdateSubscription(ctx context.Context, subscriptionUpdated Upda
 		return fmt.Errorf("failed to get price by stripe id: %w", err)
 	}
 
-	res, err := s.db.ExecContext(ctx, sqlUpdateSubscription,
+	res, err := s.q(ctx).ExecContext(ctx, sqlUpdateSubscription,
 		subscriptionUpdated.Status,
 		subscriptionUpdated.EndDate,
 		subscriptionUpdated.NextBillingDate,
@@ -99,7 +99,7 @@ WHERE stripe_id = $2`
 
 // CancelSubscription cancels a subscription in the database.
 func (s *Store) CancelSubscription(ctx context.Context, subscriptionID string, cancelAt time.Time) error {
-	_, err := s.db.ExecContext(ctx, sqlCancelSubscription, cancelAt, subscriptionID)
+	_, err := s.q(ctx).ExecContext(ctx, sqlCancelSubscription, cancelAt, subscriptionID)
 	if err != nil {
 		return fmt.Errorf("failed to cancel subscription: %w", err)
 	}
@@ -116,7 +116,7 @@ WHERE stripe_id = $1
 // GetSubscription retrieves a subscription from the database.
 func (s *Store) GetSubscription(ctx context.Context, subscriptionID string) (Subscription, error) {
 	var subscription Subscription
-	err := s.db.QueryRowxContext(ctx, sqlGetSubscriptionByStripeID, subscriptionID).StructScan(&subscription)
+	err := s.q(ctx).QueryRowxContext(ctx, sqlGetSubscriptionByStripeID, subscriptionID).StructScan(&subscription)
 	if err != nil {
 		return Subscription{}, fmt.Errorf("failed to get subscription: %w", err)
 	}
@@ -133,7 +133,7 @@ ORDER BY created_at DESC
 
 func (s *Store) GetSubscriptionByUserID(ctx context.Context, userID uuid.UUID) (Subscription, error) {
 	var subscription Subscription
-	err := s.db.QueryRowxContext(ctx, sqlGetSubscriptionByUserID, userID).StructScan(&subscription)
+	err := s.q(ctx).QueryRowxContext(ctx, sqlGetSubscriptionByUserID, userID).StructScan(&subscription)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return Subscription{}, ErrNotFound

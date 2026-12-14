@@ -16,9 +16,9 @@ import (
 	"testing"
 	"time"
 
+	"meerkat/platform/observability"
 	"meerkat/services/core/internal/infra/bootstrap"
 	"meerkat/services/core/internal/infra/config"
-	"meerkat/services/core/internal/infra/observability"
 	"meerkat/services/core/internal/infra/server"
 	"meerkat/services/core/internal/infra/store"
 	"meerkat/services/core/tests/mocks"

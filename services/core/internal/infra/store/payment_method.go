@@ -40,7 +40,7 @@ type CreatePaymentMethodParams struct {
 // CreatePaymentMethod creates a new payment method.
 func (s *Store) CreatePaymentMethod(ctx context.Context, params CreatePaymentMethodParams) (*PaymentMethod, error) {
 	var paymentMethod PaymentMethod
-	err := s.db.GetContext(ctx, &paymentMethod, sqlCreatePaymentMethod, params.UserID, params.StripeID, params.CardBrand, params.CardLast4, params.CardExpMonth, params.CardExpYear)
+	err := s.q(ctx).GetContext(ctx, &paymentMethod, sqlCreatePaymentMethod, params.UserID, params.StripeID, params.CardBrand, params.CardLast4, params.CardExpMonth, params.CardExpYear)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create payment method: %w", err)
 	}
@@ -56,7 +56,7 @@ const sqlGetPaymentMethodByUserID = `
 // GetPaymentMethodByUserID returns a payment method by User ID.
 func (s *Store) GetPaymentMethodByUserID(ctx context.Context, userID uuid.UUID) (*PaymentMethod, error) {
 	var paymentMethod PaymentMethod
-	err := s.db.GetContext(ctx, &paymentMethod, sqlGetPaymentMethodByUserID, userID)
+	err := s.q(ctx).GetContext(ctx, &paymentMethod, sqlGetPaymentMethodByUserID, userID)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get payment method by user id: %w", err)
 	}
@@ -73,7 +73,7 @@ const sqlUpdatePaymentMethodByUserID = `
 func (s *Store) UpdatePaymentMethodByUserID(ctx context.Context, userID uuid.UUID, stripeID string, cardBrand,
 	cardLast4 string,
 	cardExpMonth, cardExpYear int64) error {
-	res, err := s.db.ExecContext(ctx, sqlUpdatePaymentMethodByUserID, stripeID, cardBrand, cardLast4, cardExpMonth,
+	res, err := s.q(ctx).ExecContext(ctx, sqlUpdatePaymentMethodByUserID, stripeID, cardBrand, cardLast4, cardExpMonth,
 		cardExpYear,
 		userID)
 	if err != nil {

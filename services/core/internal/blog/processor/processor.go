@@ -11,9 +11,9 @@ import (
 	"strings"
 	"time"
 
+	"meerkat/platform/observability"
 	aiblog "meerkat/services/core/internal/ai/blog"
 	"meerkat/services/core/internal/ai/mediadescriber"
-	"meerkat/services/core/internal/infra/observability"
 	"meerkat/services/core/internal/infra/store"
 
 	"github.com/google/uuid"

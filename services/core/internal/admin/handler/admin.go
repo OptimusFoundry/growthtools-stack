@@ -5,9 +5,10 @@ import (
 	"net/http"
 	"os"
 
+	"meerkat/platform/apierrors"
+	"meerkat/platform/observability"
 	"meerkat/services/core/internal/admin/processor"
-	"meerkat/services/core/internal/infra/apierrors"
-	"meerkat/services/core/internal/infra/observability"
+	"meerkat/services/core/internal/infra/reqctx"
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
@@ -37,8 +38,8 @@ func (h *Handler) HandleAdminMiddleware(c *gin.Context) {
 	// Determine the real user ID: if we're currently impersonating, the real
 	// admin is stored in impersonated_by context field, not user_id (which holds the target).
 	var realUserIDStr string
-	if observability.IsImpersonated(ctx) {
-		adminID, ok := observability.ImpersonatedBy(ctx)
+	if reqctx.IsImpersonated(ctx) {
+		adminID, ok := reqctx.ImpersonatedBy(ctx)
 		if !ok {
 			apierrors.Forbidden(c, "FORBIDDEN", "Not authorized")
 			c.Abort()
@@ -117,7 +118,7 @@ func (h *Handler) StartImpersonation(c *gin.Context) {
 	ctx := c.Request.Context()
 
 	// Reject nested impersonation
-	if observability.IsImpersonated(ctx) {
+	if reqctx.IsImpersonated(ctx) {
 		apierrors.Conflict(c, "ALREADY_IMPERSONATING", "Cannot nest impersonation sessions")
 		return
 	}
@@ -166,8 +167,8 @@ func (h *Handler) StopImpersonation(c *gin.Context) {
 
 	// Determine admin user ID for logging (may be impersonating or not)
 	var adminUserIDStr string
-	if observability.IsImpersonated(ctx) {
-		adminUserIDStr, _ = observability.ImpersonatedBy(ctx)
+	if reqctx.IsImpersonated(ctx) {
+		adminUserIDStr, _ = reqctx.ImpersonatedBy(ctx)
 	} else {
 		uid, _ := c.Get("User-ID")
 		if uid != nil {
@@ -177,7 +178,7 @@ func (h *Handler) StopImpersonation(c *gin.Context) {
 
 	// Determine target user for logging (only relevant if we were impersonating)
 	targetUserIDStr := ""
-	if observability.IsImpersonated(ctx) {
+	if reqctx.IsImpersonated(ctx) {
 		uid, _ := c.Get("User-ID") // User-ID holds the target when impersonating
 		if uid != nil {
 			targetUserIDStr, _ = uid.(string)

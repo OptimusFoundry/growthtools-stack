@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"meerkat/services/core/internal/infra/observability"
+	"meerkat/platform/observability"
 	"net/http"
 )
 

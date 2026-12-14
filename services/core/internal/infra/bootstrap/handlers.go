@@ -1,8 +1,8 @@
 package bootstrap
 
 import (
+	"meerkat/platform/observability"
 	"meerkat/services/core/internal/infra/config"
-	"meerkat/services/core/internal/infra/observability"
 	"meerkat/services/core/internal/infra/store"
 
 	adminHandler "meerkat/services/core/internal/admin/handler"

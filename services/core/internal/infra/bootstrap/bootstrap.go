@@ -4,8 +4,10 @@ import (
 	"context"
 	"fmt"
 
+	platformbootstrap "meerkat/platform/bootstrap"
+	platformdb "meerkat/platform/db"
+	"meerkat/platform/observability"
 	"meerkat/services/core/internal/infra/config"
-	"meerkat/services/core/internal/infra/observability"
 	"meerkat/services/core/internal/infra/store"
 
 	// Auth & billing
@@ -33,6 +35,7 @@ type Dependencies struct {
 	// Core
 	Store  store.Store
 	Logger *observability.Logger
+	Base   platformbootstrap.Base
 
 	// Workers
 	WorkerManager *workers.Manager
@@ -59,10 +62,26 @@ func Initialize(ctx context.Context, cfg *config.Config, logger *observability.L
 		Logger: logger,
 	}
 
+	// No topics: core creates none, and the call only checks that a broker is set.
+	var err error
+	deps.Base, err = platformbootstrap.Start(ctx, platformbootstrap.Settings{
+		Env:           cfg.Env,
+		Observability: cfg.Observability,
+		NoSecrets:     true,
+		Brokers:       []string{cfg.Kafka.Brokers},
+	}, logger)
+	if err != nil {
+		return nil, fmt.Errorf("failed to start platform services: %w", err)
+	}
+
 	// Initialize database store
 	connectionString := cfg.Database.ConnectionString()
-	var err error
-	deps.Store, err = store.New(connectionString, logger)
+	pool := cfg.Database.HandlerPool
+	deps.Store, err = store.NewWithPool(connectionString, platformdb.PoolConfig{
+		MaxOpen:     pool.MaxOpen,
+		MaxIdle:     pool.MaxIdle,
+		MaxLifetime: store.HandlerPool.MaxLifetime,
+	}, logger)
 	if err != nil {
 		return nil, fmt.Errorf("failed to connect to database: %w", err)
 	}
@@ -94,5 +113,5 @@ func Initialize(ctx context.Context, cfg *config.Config, logger *observability.L
 
 // Cleanup closes all resources that need cleanup
 func (d *Dependencies) Cleanup() {
-	// Add cleanup logic as needed
+	d.Base.Cleanup()
 }

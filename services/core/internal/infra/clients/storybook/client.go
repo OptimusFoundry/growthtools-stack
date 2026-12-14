@@ -7,7 +7,7 @@ import (
 	"net/http"
 	"time"
 
-	"meerkat/services/core/internal/infra/observability"
+	"meerkat/platform/observability"
 )
 
 // IndexEntry is a single story's metadata as reported by Storybook's

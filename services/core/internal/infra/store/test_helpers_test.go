@@ -6,7 +6,7 @@ import (
 	"os"
 	"testing"
 
-	"meerkat/services/core/internal/infra/observability"
+	"meerkat/platform/observability"
 
 	"github.com/google/uuid"
 )

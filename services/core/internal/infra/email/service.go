@@ -3,8 +3,8 @@ package email
 import (
 	"context"
 	"fmt"
+	"meerkat/platform/observability"
 	"meerkat/services/core/internal/infra/clients/mail"
-	"meerkat/services/core/internal/infra/observability"
 )
 
 // EmailService handles sending emails

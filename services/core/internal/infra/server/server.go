@@ -10,10 +10,11 @@ import (
 	"syscall"
 	"time"
 
+	"meerkat/platform/observability"
 	apisetup "meerkat/services/core/internal/infra/api"
 	"meerkat/services/core/internal/infra/bootstrap"
 	"meerkat/services/core/internal/infra/config"
-	"meerkat/services/core/internal/infra/observability"
+	"meerkat/services/core/internal/infra/reqctx"
 
 	"github.com/gin-contrib/cors"
 	"github.com/gin-gonic/gin"
@@ -37,11 +38,8 @@ func New(cfg *config.Config, deps *bootstrap.Dependencies, logger *observability
 	}
 }
 
-// Setup configures the HTTP router with middleware and routes
-func (s *Server) Setup() {
-	s.router = gin.New()
-
-	// Configure CORS
+// middleware returns the handlers that run before every route, in order.
+func (s *Server) middleware() []gin.HandlerFunc {
 	corsConfig := cors.DefaultConfig()
 	corsConfig.AllowCredentials = true
 	corsConfig.AllowMethods = []string{"GET", "PUT", "PATCH", "POST", "OPTIONS", "DELETE"}
@@ -53,9 +51,18 @@ func (s *Server) Setup() {
 		corsConfig.AllowOrigins = []string{"http://localhost:3000", "https://accounts.google.com"}
 	}
 
-	// Apply middleware
-	s.router.Use(cors.New(corsConfig))
-	s.router.Use(observability.Middleware(s.logger))
+	return []gin.HandlerFunc{
+		cors.New(corsConfig),
+		reqctx.Detach(),
+		observability.Middleware(s.logger),
+		reqctx.RequestID(),
+	}
+}
+
+// Setup configures the HTTP router with middleware and routes
+func (s *Server) Setup() {
+	s.router = gin.New()
+	s.router.Use(s.middleware()...)
 
 	// Register routes
 	rootRouter := s.router.Group("/")

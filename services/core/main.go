@@ -2,9 +2,9 @@ package main
 
 import (
 	"context"
+	"meerkat/platform/observability"
 	"meerkat/services/core/internal/infra/bootstrap"
 	"meerkat/services/core/internal/infra/config"
-	"meerkat/services/core/internal/infra/observability"
 	"meerkat/services/core/internal/infra/server"
 	"os"
 )

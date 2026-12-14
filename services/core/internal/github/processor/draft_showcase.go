@@ -7,10 +7,10 @@ import (
 	"io"
 	"strings"
 
+	"meerkat/platform/observability"
 	"meerkat/services/core/internal/ai/mediadescriber"
 	"meerkat/services/core/internal/ai/mediaplanner"
 	"meerkat/services/core/internal/ai/socialposts"
-	"meerkat/services/core/internal/infra/observability"
 	"meerkat/services/core/internal/infra/store"
 	postsProc "meerkat/services/core/internal/posts/processor"
 

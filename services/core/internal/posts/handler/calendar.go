@@ -4,8 +4,8 @@ import (
 	"net/http"
 	"strconv"
 
-	"meerkat/services/core/internal/infra/apierrors"
-	"meerkat/services/core/internal/infra/observability"
+	"meerkat/platform/apierrors"
+	"meerkat/platform/observability"
 
 	"github.com/gin-gonic/gin"
 )

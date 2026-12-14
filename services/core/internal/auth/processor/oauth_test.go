@@ -5,8 +5,8 @@ package processor
 import (
 	"context"
 	"errors"
+	"meerkat/platform/observability"
 	"meerkat/services/core/internal/infra/clients/googleoauth"
-	"meerkat/services/core/internal/infra/observability"
 	"meerkat/services/core/internal/infra/store"
 	"testing"
 

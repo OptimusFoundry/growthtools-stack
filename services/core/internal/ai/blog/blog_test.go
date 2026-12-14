@@ -6,9 +6,9 @@ import (
 	"strings"
 	"testing"
 
+	"meerkat/platform/observability"
 	"meerkat/services/core/internal/ai/mediadescriber"
 	"meerkat/services/core/internal/infra/clients/aiclient"
-	"meerkat/services/core/internal/infra/observability"
 
 	"go.uber.org/mock/gomock"
 )

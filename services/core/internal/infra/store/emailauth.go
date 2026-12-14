@@ -52,12 +52,12 @@ SELECT EXISTS(SELECT 1
 
 func (s *Store) CheckIfEmailExists(ctx context.Context, email string) (bool, error) {
 	var existsOnEmailAuth bool
-	err := s.db.GetContext(ctx, &existsOnEmailAuth, sqlCheckIfEmailExistsQuery, email)
+	err := s.q(ctx).GetContext(ctx, &existsOnEmailAuth, sqlCheckIfEmailExistsQuery, email)
 	if err != nil {
 		return false, fmt.Errorf("failed to check email on email table: %w", err)
 	}
 	var existsOnOauthAuth bool
-	err = s.db.GetContext(ctx, &existsOnOauthAuth, sqlCheckIfOauthEmailExistsQuery, email)
+	err = s.q(ctx).GetContext(ctx, &existsOnOauthAuth, sqlCheckIfOauthEmailExistsQuery, email)
 	if err != nil {
 		return false, fmt.Errorf("failed to check email on email table: %w", err)
 	}
@@ -86,7 +86,7 @@ RETURNING id`
 
 func (s *Store) CreateUserOnEmailSignup(
 	ctx context.Context, firstName string, lastName string, email string, hashedPassword string) (User, error) {
-	tx, err := s.db.BeginTxx(ctx, nil)
+	txCtx, tx, err := s.pool.BeginTx(ctx)
 	if err != nil {
 		return User{}, fmt.Errorf("failed to begin transaction: %w", err)
 	}
@@ -98,18 +98,18 @@ func (s *Store) CreateUserOnEmailSignup(
 	}()
 
 	var user User
-	err = tx.GetContext(ctx, &user, sqlCreateUser, firstName, lastName)
+	err = s.q(txCtx).GetContext(txCtx, &user, sqlCreateUser, firstName, lastName)
 	if err != nil {
 		return User{}, fmt.Errorf("failed to create user: %w", err)
 	}
 	var userAuth UserAuth
-	err = tx.GetContext(ctx, &userAuth, sqlCreateUserAuth, user.ID, "email")
+	err = s.q(txCtx).GetContext(txCtx, &userAuth, sqlCreateUserAuth, user.ID, "email")
 	if err != nil {
 		return User{}, fmt.Errorf("failed to create user auth entry: %w", err)
 	}
 
 	var emailAuth EmailAuth
-	err = tx.GetContext(ctx, &emailAuth, sqlCreateEmailAuth, userAuth.ID, email, hashedPassword)
+	err = s.q(txCtx).GetContext(txCtx, &emailAuth, sqlCreateEmailAuth, userAuth.ID, email, hashedPassword)
 	if err != nil {
 		return User{}, fmt.Errorf("failed to create email auth entry: %w", err)
 	}
@@ -118,7 +118,7 @@ func (s *Store) CreateUserOnEmailSignup(
 	accountName := fmt.Sprintf("%s %s's Account", firstName, lastName)
 	accountSlug := fmt.Sprintf("user-%s", user.ID.String()[:8])
 	var accountID uuid.UUID
-	err = tx.GetContext(ctx, &accountID, sqlCreateAccountForUser, accountName, accountSlug, user.ID, "free", JSONB{})
+	err = s.q(txCtx).GetContext(txCtx, &accountID, sqlCreateAccountForUser, accountName, accountSlug, user.ID, "free", JSONB{})
 	if err != nil {
 		return User{}, fmt.Errorf("failed to create account for user: %w", err)
 	}
@@ -140,7 +140,7 @@ WHERE email = $1`
 
 func (s *Store) GetCredentialsByEmail(ctx context.Context, email string) (EmailAuth, error) {
 	var userAuthByEmail EmailAuth
-	err := s.db.GetContext(ctx, &userAuthByEmail, sqlGetUserByEmail, email)
+	err := s.q(ctx).GetContext(ctx, &userAuthByEmail, sqlGetUserByEmail, email)
 	if err != nil {
 		return EmailAuth{}, fmt.Errorf("failed to get user by email: %w", err)
 	}
@@ -163,7 +163,7 @@ WHERE auth.id = $1
 
 func (s *Store) GetUserByAuthID(ctx context.Context, authID uuid.UUID) (AuthenticatedUser, error) {
 	var authenticatedUser AuthenticatedUser
-	err := s.db.GetContext(ctx, &authenticatedUser, sqlGetUserByAuthID, authID)
+	err := s.q(ctx).GetContext(ctx, &authenticatedUser, sqlGetUserByAuthID, authID)
 	if err != nil {
 		return AuthenticatedUser{}, fmt.Errorf("failed to get user by auth id: %w", err)
 	}

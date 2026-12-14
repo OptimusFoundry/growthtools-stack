@@ -47,7 +47,7 @@ func (s *Store) CreateOrUpdateGitHubConnection(
 	username, token, scope string,
 ) (GitHubConnection, error) {
 	var conn GitHubConnection
-	err := s.db.GetContext(ctx, &conn, sqlUpsertGitHubConnection,
+	err := s.q(ctx).GetContext(ctx, &conn, sqlUpsertGitHubConnection,
 		userID, githubUserID, username, token, scope)
 	if err != nil {
 		return GitHubConnection{}, fmt.Errorf("failed to upsert github connection: %w", err)
@@ -63,7 +63,7 @@ WHERE user_id = $1 AND deleted_at IS NULL
 
 func (s *Store) GetGitHubConnectionByUserID(ctx context.Context, userID uuid.UUID) (GitHubConnection, error) {
 	var conn GitHubConnection
-	err := s.db.GetContext(ctx, &conn, sqlGetGitHubConnectionByUserID, userID)
+	err := s.q(ctx).GetContext(ctx, &conn, sqlGetGitHubConnectionByUserID, userID)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return GitHubConnection{}, ErrNotFound
@@ -84,7 +84,7 @@ WHERE id = $1 AND deleted_at IS NULL
 // where we have a repo row but not a user id.
 func (s *Store) GetGitHubConnectionByID(ctx context.Context, id uuid.UUID) (GitHubConnection, error) {
 	var conn GitHubConnection
-	err := s.db.GetContext(ctx, &conn, sqlGetGitHubConnectionByID, id)
+	err := s.q(ctx).GetContext(ctx, &conn, sqlGetGitHubConnectionByID, id)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return GitHubConnection{}, ErrNotFound
@@ -113,7 +113,7 @@ func (s *Store) SoftDeleteGitHubConnection(ctx context.Context, userID uuid.UUID
 		return err
 	}
 
-	tx, err := s.db.BeginTxx(ctx, nil)
+	txCtx, tx, err := s.pool.BeginTx(ctx)
 	if err != nil {
 		return fmt.Errorf("failed to begin transaction: %w", err)
 	}
@@ -123,11 +123,11 @@ func (s *Store) SoftDeleteGitHubConnection(ctx context.Context, userID uuid.UUID
 		}
 	}()
 
-	if _, err = tx.ExecContext(ctx, sqlSoftDeleteReposByConnection, conn.ID); err != nil {
+	if _, err = s.q(txCtx).ExecContext(txCtx, sqlSoftDeleteReposByConnection, conn.ID); err != nil {
 		return fmt.Errorf("failed to soft-delete github repos: %w", err)
 	}
 
-	res, err := tx.ExecContext(ctx, sqlSoftDeleteGitHubConnection, userID)
+	res, err := s.q(txCtx).ExecContext(txCtx, sqlSoftDeleteGitHubConnection, userID)
 	if err != nil {
 		return fmt.Errorf("failed to soft-delete github connection: %w", err)
 	}

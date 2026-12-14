@@ -46,7 +46,7 @@ LIMIT 25
 // An empty query returns the 25 most recently created users.
 func (s *Store) SearchAdminUsers(ctx context.Context, query string) ([]AdminUser, error) {
 	users := make([]AdminUser, 0)
-	err := s.db.SelectContext(ctx, &users, sqlSearchAdminUsers, query)
+	err := s.q(ctx).SelectContext(ctx, &users, sqlSearchAdminUsers, query)
 	if err != nil {
 		return nil, fmt.Errorf("failed to search admin users: %w", err)
 	}
@@ -72,7 +72,7 @@ LIMIT 1
 // GetAdminUserByID fetches a single non-deleted user by their UUID.
 func (s *Store) GetAdminUserByID(ctx context.Context, userID uuid.UUID) (AdminUser, error) {
 	var u AdminUser
-	err := s.db.GetContext(ctx, &u, sqlGetAdminUserByID, userID)
+	err := s.q(ctx).GetContext(ctx, &u, sqlGetAdminUserByID, userID)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return AdminUser{}, ErrNotFound
@@ -100,7 +100,7 @@ LIMIT 1
 // preferring owned accounts over team memberships.
 func (s *Store) GetAccountIDForUser(ctx context.Context, userID uuid.UUID) (uuid.UUID, error) {
 	var accountID uuid.UUID
-	err := s.db.GetContext(ctx, &accountID, sqlGetAccountIDByOwnerUserID, userID)
+	err := s.q(ctx).GetContext(ctx, &accountID, sqlGetAccountIDByOwnerUserID, userID)
 	if err == nil {
 		return accountID, nil
 	}
@@ -109,7 +109,7 @@ func (s *Store) GetAccountIDForUser(ctx context.Context, userID uuid.UUID) (uuid
 	}
 
 	// Fall back to first team membership
-	err = s.db.GetContext(ctx, &accountID, sqlGetAccountIDByTeamMemberUserID, userID)
+	err = s.q(ctx).GetContext(ctx, &accountID, sqlGetAccountIDByTeamMemberUserID, userID)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return uuid.UUID{}, ErrNotFound

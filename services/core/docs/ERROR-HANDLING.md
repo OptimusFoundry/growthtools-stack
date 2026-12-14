@@ -47,7 +47,7 @@ func (p *Processor) GetUser(ctx context.Context, userID uuid.UUID) (User, error)
 Implement one `handleError` method per handler that maps processor errors to `apierrors` responses:
 
 ```go
-import "meerkat/services/core/internal/infra/apierrors"
+import "meerkat/platform/apierrors"
 
 func (h *Handler) handleError(c *gin.Context, err error) {
     switch {

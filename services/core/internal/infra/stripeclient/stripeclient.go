@@ -1,7 +1,7 @@
 package stripeclient
 
 import (
-	"meerkat/services/core/internal/infra/observability"
+	"meerkat/platform/observability"
 
 	"github.com/stripe/stripe-go/v85"
 	"github.com/stripe/stripe-go/v85/checkout/session"

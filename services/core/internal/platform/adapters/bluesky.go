@@ -7,7 +7,7 @@ import (
 	"strings"
 	"time"
 
-	"meerkat/services/core/internal/infra/observability"
+	"meerkat/platform/observability"
 	"meerkat/services/core/internal/infra/store"
 	"meerkat/services/core/internal/platform/clients/bluesky"
 )

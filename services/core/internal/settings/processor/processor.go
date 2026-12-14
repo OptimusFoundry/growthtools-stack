@@ -6,7 +6,7 @@ import (
 	"context"
 	"errors"
 
-	"meerkat/services/core/internal/infra/observability"
+	"meerkat/platform/observability"
 	"meerkat/services/core/internal/infra/store"
 
 	"github.com/google/uuid"

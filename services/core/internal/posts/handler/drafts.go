@@ -3,8 +3,8 @@ package handler
 import (
 	"net/http"
 
-	"meerkat/services/core/internal/infra/apierrors"
-	"meerkat/services/core/internal/infra/observability"
+	"meerkat/platform/apierrors"
+	"meerkat/platform/observability"
 	"meerkat/services/core/internal/infra/store"
 	"meerkat/services/core/internal/posts/processor"
 

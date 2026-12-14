@@ -37,7 +37,7 @@ RETURNING id, account_id, title, created_at, updated_at, deleted_at
 
 func (s *Store) CreateAIConversation(ctx context.Context, accountID uuid.UUID, title *string) (AIConversation, error) {
 	var conv AIConversation
-	err := s.db.GetContext(ctx, &conv, sqlCreateAIConversation, accountID, title)
+	err := s.q(ctx).GetContext(ctx, &conv, sqlCreateAIConversation, accountID, title)
 	if err != nil {
 		return AIConversation{}, fmt.Errorf("failed to create ai conversation: %w", err)
 	}
@@ -52,7 +52,7 @@ WHERE id = $1 AND account_id = $2 AND deleted_at IS NULL
 
 func (s *Store) GetAIConversationByID(ctx context.Context, accountID, id uuid.UUID) (AIConversation, error) {
 	var conv AIConversation
-	err := s.db.GetContext(ctx, &conv, sqlGetAIConversationByID, id, accountID)
+	err := s.q(ctx).GetContext(ctx, &conv, sqlGetAIConversationByID, id, accountID)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return AIConversation{}, ErrNotFound
@@ -75,7 +75,7 @@ func (s *Store) ListAIConversations(ctx context.Context, accountID uuid.UUID, li
 		limit = 20
 	}
 	conversations := make([]AIConversation, 0)
-	err := s.db.SelectContext(ctx, &conversations, sqlListAIConversations, accountID, limit, offset)
+	err := s.q(ctx).SelectContext(ctx, &conversations, sqlListAIConversations, accountID, limit, offset)
 	if err != nil {
 		return nil, fmt.Errorf("failed to list ai conversations: %w", err)
 	}
@@ -89,7 +89,7 @@ WHERE id = $1 AND account_id = $2 AND deleted_at IS NULL
 `
 
 func (s *Store) DeleteAIConversation(ctx context.Context, accountID, id uuid.UUID) error {
-	res, err := s.db.ExecContext(ctx, sqlDeleteAIConversation, id, accountID)
+	res, err := s.q(ctx).ExecContext(ctx, sqlDeleteAIConversation, id, accountID)
 	if err != nil {
 		return fmt.Errorf("failed to delete ai conversation: %w", err)
 	}
@@ -110,7 +110,7 @@ WHERE id = $1 AND account_id = $2 AND deleted_at IS NULL
 `
 
 func (s *Store) UpdateAIConversationTitle(ctx context.Context, accountID, id uuid.UUID, title string) error {
-	res, err := s.db.ExecContext(ctx, sqlUpdateAIConversationTitle, id, accountID, title)
+	res, err := s.q(ctx).ExecContext(ctx, sqlUpdateAIConversationTitle, id, accountID, title)
 	if err != nil {
 		return fmt.Errorf("failed to update ai conversation title: %w", err)
 	}
@@ -134,7 +134,7 @@ RETURNING id, conversation_id, role, content, created_at
 
 func (s *Store) CreateAIMessage(ctx context.Context, conversationID uuid.UUID, role, content string) (AIMessage, error) {
 	var msg AIMessage
-	err := s.db.GetContext(ctx, &msg, sqlCreateAIMessage, conversationID, role, content)
+	err := s.q(ctx).GetContext(ctx, &msg, sqlCreateAIMessage, conversationID, role, content)
 	if err != nil {
 		return AIMessage{}, fmt.Errorf("failed to create ai message: %w", err)
 	}
@@ -150,7 +150,7 @@ ORDER BY created_at ASC
 
 func (s *Store) GetAIMessagesByConversation(ctx context.Context, conversationID uuid.UUID) ([]AIMessage, error) {
 	messages := make([]AIMessage, 0)
-	err := s.db.SelectContext(ctx, &messages, sqlGetAIMessagesByConversation, conversationID)
+	err := s.q(ctx).SelectContext(ctx, &messages, sqlGetAIMessagesByConversation, conversationID)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get ai messages: %w", err)
 	}

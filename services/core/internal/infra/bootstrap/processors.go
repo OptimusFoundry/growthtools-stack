@@ -10,11 +10,11 @@ import (
 	posttitler "meerkat/services/core/internal/ai/posttitler"
 	socialposts "meerkat/services/core/internal/ai/socialposts"
 
+	"meerkat/platform/observability"
 	authProcessor "meerkat/services/core/internal/auth/processor"
 	contentProcessor "meerkat/services/core/internal/content/processor"
 	"meerkat/services/core/internal/infra/config"
 	"meerkat/services/core/internal/infra/httpclient"
-	"meerkat/services/core/internal/infra/observability"
 	"meerkat/services/core/internal/infra/store"
 	stripeclient "meerkat/services/core/internal/infra/stripeclient"
 	"meerkat/services/core/internal/infra/tiers"

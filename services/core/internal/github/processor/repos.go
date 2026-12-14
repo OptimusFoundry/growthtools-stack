@@ -4,8 +4,8 @@ import (
 	"context"
 	"errors"
 
+	"meerkat/platform/observability"
 	githubclient "meerkat/services/core/internal/infra/clients/github"
-	"meerkat/services/core/internal/infra/observability"
 	"meerkat/services/core/internal/infra/store"
 
 	"github.com/google/uuid"

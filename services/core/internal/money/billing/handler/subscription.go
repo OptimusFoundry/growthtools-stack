@@ -1,8 +1,8 @@
 package handler
 
 import (
-	"meerkat/services/core/internal/infra/apierrors"
-	"meerkat/services/core/internal/infra/observability"
+	"meerkat/platform/apierrors"
+	"meerkat/platform/observability"
 	"net/http"
 
 	"github.com/gin-gonic/gin"

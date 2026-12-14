@@ -3,7 +3,7 @@ package httpclient
 import (
 	"net/http"
 
-	"meerkat/services/core/internal/infra/observability"
+	"meerkat/services/core/internal/infra/reqctx"
 )
 
 // TracingTransport is an http.RoundTripper that reads X-Request-ID and X-User-ID
@@ -35,8 +35,8 @@ func NewTracingClient() *http.Client {
 // RoundTrip implements http.RoundTripper.
 func (t *TracingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	ctx := req.Context()
-	reqID := observability.GetRequestID(ctx)
-	userID := observability.GetUserID(ctx)
+	reqID := reqctx.GetRequestID(ctx)
+	userID := reqctx.GetUserID(ctx)
 
 	if reqID != "" || userID != "" {
 		req = req.Clone(ctx)
