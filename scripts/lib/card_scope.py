@@ -71,6 +71,33 @@ def check_targets(card: dict) -> list[str]:
     return targets
 
 
+def lane_card_dict(key: str, state: dict, lane_id: str, red: bool) -> dict:
+    """Build the lane card JSON shared by `scripts/lanes` and `scripts/card-start`."""
+    lane = state["lanes"][lane_id]
+    cards = state.get("cards") or {}
+    any_red_groups: list[list[str]] = []
+    if red:
+        for k in lane["cards"]:
+            c = cards.get(k) or {}
+            if c.get("shape") == "edit-existing":
+                g = [str(t) for t in c.get("tests") or [] if str(t).strip()]
+                if g:
+                    any_red_groups.append(g)
+    return {
+        "key": key,
+        "packages": list(lane.get("packages") or []),
+        "package": lane["packages"][0] if lane.get("packages") else "",
+        "files": list(lane.get("files") or []),
+        "extra_files": [],
+        "tests": list(lane.get("tests") or []),
+        "shape": "lane",
+        "cards": list(lane.get("cards") or []),
+        "red": bool(red),
+        "any_red": bool(any_red_groups),
+        "any_red_groups": any_red_groups,
+    }
+
+
 def check_argv(card: dict, check_cmd: str) -> list[str]:
     """The `scripts/check` argv for the card: `--red` when `red` is set, `--tests a,b` when the
     card lists tests, then each check target (card packages plus `webapp/e2e/` files). The
@@ -80,6 +107,12 @@ def check_argv(card: dict, check_cmd: str) -> list[str]:
     if card.get("red"):
         # A lane in its red stage (scripts/lanes): the card's tests must run and fail.
         argv.append("--red")
+        groups = [g for g in (card.get("any_red_groups") or []) if g]
+        if groups:
+            for g in groups:
+                argv += ["--any-red-tests", ",".join(str(t) for t in g)]
+        elif card.get("any_red"):
+            argv.append("--any-red")
     if tests:
         argv += ["--tests", ",".join(tests)]
     return argv + check_targets(card)

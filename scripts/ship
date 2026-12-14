@@ -215,14 +215,40 @@ def squash_message(title: str, body: str, commits: list) -> tuple:
     return title, text + "\n", list(dict.fromkeys(keys + sorted(present)))
 
 
+def _item_deps(item: dict, items: dict) -> list[tuple[str, str]]:
+    """Return [(dep_key, dep_status)] for an Aijira item's blocked_by / depends_on entries."""
+    raw = item.get("blocked_by") or item.get("depends_on") or []
+    out: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for d in raw:
+        if isinstance(d, dict):
+            dep_key = str(d.get("key") or "")
+            dep_status = str(d.get("status") or "")
+        else:
+            dep_key = str(d or "")
+            dep_status = ""
+        if not dep_key or dep_key in seen:
+            continue
+        seen.add(dep_key)
+        if not dep_status and dep_key in items:
+            dep_status = str(items[dep_key].get("status") or "")
+        out.append((dep_key, dep_status))
+    return out
+
+
 def unclaimed(keys: list) -> list:
-    """Problems for keys Aijira does not know or that nobody ever claimed."""
+    """Problems for keys Aijira does not know or that nobody ever claimed.
+
+    Epics cannot be claimed in Aijira and are skipped. A dependent card whose claim was blocked
+    solely by open prerequisites that are `in_review` in this same PR is allowed with a note.
+    """
     base = os.environ.get("AIJIRA_URL", AIJIRA_URL).rstrip("/")
     problems = []
+    items: dict[str, dict] = {}
     for key in keys:
         try:
             with urllib.request.urlopen(base + "/api/public/items/" + key, timeout=AIJIRA_TIMEOUT_S) as resp:
-                item = json.load(resp)
+                raw = json.load(resp)
         except urllib.error.HTTPError as exc:
             problems.append("%s does not exist in Aijira" % key if exc.code == 404
                             else "cannot read %s from Aijira (HTTP %s)" % (key, exc.code))
@@ -230,9 +256,24 @@ def unclaimed(keys: list) -> list:
         except (OSError, ValueError) as exc:
             problems.append("cannot read %s from Aijira (%s)" % (key, exc))
             continue
-        item = item.get("item", item)
-        if "claim" not in [h.get("action") for h in item.get("history") or []]:
-            problems.append("%s was never claimed; run `scripts/tickets claim %s`" % (key, key))
+        items[key] = raw.get("item", raw)
+
+    for key in keys:
+        item = items.get(key)
+        if item is None:
+            continue
+        if (item.get("kind") or "").lower() == "epic":
+            continue
+        if "claim" in [h.get("action") for h in item.get("history") or []]:
+            continue
+        deps = _item_deps(item, items)
+        open_deps = [(k, s) for k, s in deps if s.lower() != "done"]
+        if open_deps and all(k in items and s.lower() == "in_review" for k, s in open_deps):
+            dep_names = ", ".join(k for k, _ in open_deps)
+            print(f"ship: note: {key} is unclaimed because same-PR prerequisite(s) {dep_names} are in_review",
+                  file=sys.stderr)
+            continue
+        problems.append("%s was never claimed; run `scripts/tickets claim %s`" % (key, key))
     return problems
 
 

@@ -99,6 +99,7 @@ import fcntl
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import socket
@@ -553,6 +554,106 @@ def db_reachable(env: dict) -> bool:
         return False
 
 
+def _rewrite_db_url(url: str, old_db: str, new_db: str) -> str:
+    """Replace the database path segment `/<old_db>` (before `?` if any) with `/<new_db>`."""
+    head, sep, query = url.partition("?")
+    suffix = f"/{old_db}"
+    if head.endswith(suffix):
+        return head[:-len(suffix)] + f"/{new_db}" + (sep + query if sep else "")
+    return url
+
+
+def _psql(project: str, db_user: str, sql: str, timeout: int = 30) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        ["docker", "exec", f"{project}-db", "psql", "-U", db_user, "-d", "postgres",
+         "-v", "ON_ERROR_STOP=1", "-tAc", sql],
+        capture_output=True, text=True, timeout=timeout,
+    )
+
+
+def reset_service_db(project: str, base_db: str, svc_db: str, db_user: str = "base_user") -> bool:
+    """Recreate `svc_db` cleanly from `TEMPLATE base_db` inside `<project>-db`. Returns True on success."""
+    if not project or not base_db or not svc_db or os.environ.get("GATE_NO_ISOLATE") == "1":
+        return False
+    try:
+        term = _psql(project, db_user,
+                     f"SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+                     f"WHERE datname = '{svc_db}' AND pid <> pg_backend_pid()")
+        if term.returncode != 0:
+            return False
+        drop = _psql(project, db_user, f'DROP DATABASE IF EXISTS "{svc_db}"')
+        if drop.returncode != 0:
+            return False
+        for attempt in range(5):
+            made = _psql(project, db_user, f'CREATE DATABASE "{svc_db}" TEMPLATE "{base_db}"')
+            if made.returncode == 0:
+                return True
+            if attempt < 4:
+                time.sleep(1)
+        return False
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def drop_service_db(project: str, svc_db: str, db_user: str = "base_user") -> None:
+    """Drop a per-run service DB after its tests finish; ignore errors."""
+    if not project or not svc_db:
+        return
+    try:
+        _psql(project, db_user,
+              f"SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+              f"WHERE datname = '{svc_db}' AND pid <> pg_backend_pid()")
+        _psql(project, db_user, f'DROP DATABASE IF EXISTS "{svc_db}"')
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def _stack_has_active_sessions(project: str, db_user: str = "base_user") -> bool:
+    """True when another client holds an open session on `<project>-db` (e.g. a concurrent builder)."""
+    try:
+        proc = _psql(project, db_user,
+                     "SELECT count(*) FROM pg_stat_activity "
+                     "WHERE backend_type = 'client backend' AND pid <> pg_backend_pid()",
+                     timeout=10)
+        return proc.returncode == 0 and int(proc.stdout.strip() or "0") > 0
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return False
+
+
+def reset_kafka_topics(project: str, kafka_port: str, db_user: str = "base_user") -> None:
+    """Delete non-internal Kafka topics inside `<project>-kafka` in one batched CLI call and wait
+    until `--list` confirms they are gone. Skips when BUILDER_ID is set or another client is active."""
+    if (not project or not kafka_port or os.environ.get("GATE_NO_ISOLATE") == "1"
+            or os.environ.get("BUILDER_ID", "").strip()):
+        return
+    if not str(kafka_port).isdigit():
+        return
+    if _stack_has_active_sessions(project, db_user):
+        print(f"gate: skipping Kafka topic reset on {project}: another client holds open DB sessions", file=sys.stderr)
+        return
+    inner = (
+        f'cli=$(command -v kafka-topics || echo /opt/kafka/bin/kafka-topics.sh); '
+        f'[ -x "$cli" ] || exit 0; '
+        f'topics=$("$cli" --bootstrap-server "localhost:{kafka_port}" --list 2>/dev/null | grep -v "^__" || true); '
+        f'[ -n "$topics" ] || exit 0; '
+        f'csv=$(printf "%s\\n" "$topics" | paste -sd, -); '
+        f'"$cli" --bootstrap-server "localhost:{kafka_port}" --delete --topic "$csv" >/dev/null 2>&1 || true; '
+        f'i=0; while [ "$i" -lt 20 ]; do '
+        f'left=$("$cli" --bootstrap-server "localhost:{kafka_port}" --list 2>/dev/null | grep -v "^__" || true); '
+        f'[ -z "$left" ] && exit 0; '
+        f'sleep 0.5; i=$((i + 1)); done'
+    )
+    # Run the timeout inside the container so a stalled CLI cannot outlive docker exec and overlap go test.
+    wrapped = f'if command -v timeout >/dev/null 2>&1; then timeout 25 sh -c {shlex.quote(inner)}; else sh -c {shlex.quote(inner)}; fi'
+    try:
+        subprocess.run(
+            ["docker", "exec", f"{project}-kafka", "sh", "-c", wrapped],
+            capture_output=True, text=True, timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
 def run_integ(config: dict, aff, full: bool, raw: bool, covered: frozenset = frozenset(),
               only_dirs: frozenset | None = None) -> list:
     """Per service, one result for its store packages and one for its tests/ packages, each only
@@ -568,62 +669,92 @@ def run_integ(config: dict, aff, full: bool, raw: bool, covered: frozenset = fro
         return [("integ", False, "\n".join("    " + p for p in err.problems))]
     results = []
     settings = None
-    for svc in svcs:
-        if svc.root in covered:
-            continue
-        if only_dirs is not None and svc.root not in only_dirs:
-            continue
-        label = f"integ:{svc.name}"
-        affected_svc = svc.name in aff.affected_services
-        if full:
-            whole = affected_svc and os.path.isdir(os.path.join(ROOT, svc.tests))
-            pkgs = ["./tests/..."] if whole else []
-            store_pkgs = [f"./{d}/..." for d in services.store_dirs(ROOT, svc.name)] if affected_svc else []
-        else:
-            pkgs = aff.integ_pkgs.get(svc.name, [])
-            store_pkgs = (getattr(aff, "store_pkgs", None) or {}).get(svc.name, [])
-        if not pkgs and not store_pkgs:
-            continue
-        if settings is None:
-            settings = stackenv.script_env([os.path.join(ROOT, "scripts", "test-stack-env"), "--export"])[0]
-        try:
-            file_env = stackenv.load_env_file(os.path.join(ROOT, svc.env_file))
-        except OSError:
-            file_env = {}
-        env = {**os.environ, **file_env, **settings}
-        if not db_reachable(env):
-            results.append((label, False, f"    test database not reachable at {env.get('DB_HOST', 'localhost')}:"
-                                          f"{env.get('DB_PORT')}\n    start the stack with `{STACK_UP}`, then run this again"))
-            continue
-        if store_pkgs:
-            store_label = f"{label}:store"
-            # Like CI's store step: no -short and no integration tag. Narrowed packages keep -race on
-            # the same rule as narrowed unit steps; whole store dirs (./x/...) drop it unless --race.
-            step = {"name": store_label, "dir": svc.root,
-                    "run": ["go", "test", "-race", "-p", "1", "-parallel", "8", "-timeout", "5m", *store_pkgs]}
-            if not RACE and not any(p.endswith("/...") for p in store_pkgs):
-                why = race_drop_reason({**step, "_pkgs": len(store_pkgs)}, env)
-                if why:
-                    print(f"gate: {store_label}: no -race ({why})", file=sys.stderr)
-                else:
-                    step["_race"] = True
-            print(f"gate: running {store_label} ({' '.join(store_pkgs)}) ...", file=sys.stderr)
-            results.append(run_step(config, store_label, step, raw, env))
-        if not pkgs:
-            continue
-        if svc.has_stubs(ROOT):
-            stub_dir, err = stubs.build(ROOT, svc.root, env)
-            if err:
-                results.append((label, False, "\n".join("    " + l for l in err)))
+    integ_lock_fh = None
+    try:
+        for svc in svcs:
+            if svc.root in covered:
                 continue
-            env["TESTENV_STUB_DIR"] = stub_dir
-        # A whole tests/ tree runs every domain one package at a time (-p 1); 5m fits a few domains.
-        # Test files directly in tests/ are one package with every domain in it.
-        limit = "20m" if {"./tests/...", "./tests"} & set(pkgs) else "5m"
-        step = {"name": svc.name, "dir": svc.root,
-                "run": ["go", "test", "-tags=integration", "-p", "1", "-parallel", "8", "-timeout", limit, *pkgs]}
-        print(f"gate: running {label} ({' '.join(pkgs)}) ...", file=sys.stderr)
-        results.append(run_step(config, label, step, raw, env))
+            if only_dirs is not None and svc.root not in only_dirs:
+                continue
+            label = f"integ:{svc.name}"
+            affected_svc = svc.name in aff.affected_services
+            if full:
+                whole = affected_svc and os.path.isdir(os.path.join(ROOT, svc.tests))
+                pkgs = ["./tests/..."] if whole else []
+                store_pkgs = [f"./{d}/..." for d in services.store_dirs(ROOT, svc.name)] if affected_svc else []
+            else:
+                pkgs = aff.integ_pkgs.get(svc.name, [])
+                store_pkgs = (getattr(aff, "store_pkgs", None) or {}).get(svc.name, [])
+            if not pkgs and not store_pkgs:
+                continue
+            if settings is None:
+                settings = stackenv.script_env([os.path.join(ROOT, "scripts", "test-stack-env"), "--export"])[0]
+                proj_name = settings.get("AGENTWORKS_TEST_PROJECT", "")
+                if proj_name and not os.environ.get("BUILDER_ID", "").strip():
+                    safe_proj = re.sub(r"[^A-Za-z0-9_.-]", "_", proj_name)
+                    integ_lock_fh = take_lock(
+                        os.path.join(os.path.dirname(FULL_GATE_LOCK), f"integ-{safe_proj}.lock"),
+                        f"integ:{proj_name}",
+                    )
+            try:
+                file_env = stackenv.load_env_file(os.path.join(ROOT, svc.env_file))
+            except OSError:
+                file_env = {}
+            env = {**os.environ, **file_env, **settings}
+            if not db_reachable(env):
+                results.append((label, False, f"    test database not reachable at {env.get('DB_HOST', 'localhost')}:"
+                                              f"{env.get('DB_PORT')}\n    start the stack with `{STACK_UP}`, then run this again"))
+                continue
+            project = settings.get("AGENTWORKS_TEST_PROJECT", "")
+            db_user = env.get("DB_USER", "base_user")
+            created_db = None
+            if project and not os.environ.get("BUILDER_ID", "").strip():
+                base_db = env.get("DB_NAME", "base_db")
+                token = re.sub(r"[^a-z0-9_]", "_", svc.name.lower())[:20].strip("_") or "svc"
+                svc_db = f"{base_db}_gate_{token}_{os.getpid()}"[:63].rstrip("_")
+                if reset_service_db(project, base_db, svc_db, db_user):
+                    created_db = svc_db
+                    env["DB_NAME"] = svc_db
+                    if "DATABASE_URL" in env:
+                        env["DATABASE_URL"] = _rewrite_db_url(env["DATABASE_URL"], base_db, svc_db)
+            try:
+                if store_pkgs:
+                    store_label = f"{label}:store"
+                    # Like CI's store step: no -short and no integration tag. Narrowed packages keep -race on
+                    # the same rule as narrowed unit steps; whole store dirs (./x/...) drop it unless --race.
+                    step = {"name": store_label, "dir": svc.root,
+                            "run": ["go", "test", "-race", "-p", "1", "-parallel", "8", "-timeout", "5m", *store_pkgs]}
+                    if not RACE and not any(p.endswith("/...") for p in store_pkgs):
+                        why = race_drop_reason({**step, "_pkgs": len(store_pkgs)}, env)
+                        if why:
+                            print(f"gate: {store_label}: no -race ({why})", file=sys.stderr)
+                        else:
+                            step["_race"] = True
+                    print(f"gate: running {store_label} ({' '.join(store_pkgs)}) ...", file=sys.stderr)
+                    results.append(run_step(config, store_label, step, raw, env))
+                if not pkgs:
+                    continue
+                if project:
+                    reset_kafka_topics(project, settings.get("AGENTWORKS_TEST_KAFKA_PORT", ""), db_user)
+                if svc.has_stubs(ROOT):
+                    stub_dir, err = stubs.build(ROOT, svc.root, env)
+                    if err:
+                        results.append((label, False, "\n".join("    " + l for l in err)))
+                        continue
+                    env["TESTENV_STUB_DIR"] = stub_dir
+                # A whole tests/ tree runs every domain one package at a time (-p 1); 5m fits a few domains.
+                # Test files directly in tests/ are one package with every domain in it.
+                limit = "20m" if {"./tests/...", "./tests"} & set(pkgs) else "5m"
+                step = {"name": svc.name, "dir": svc.root,
+                        "run": ["go", "test", "-tags=integration", "-p", "1", "-parallel", "8", "-timeout", limit, *pkgs]}
+                print(f"gate: running {label} ({' '.join(pkgs)}) ...", file=sys.stderr)
+                results.append(run_step(config, label, step, raw, env))
+            finally:
+                if created_db:
+                    drop_service_db(project, created_db, db_user)
+    finally:
+        if integ_lock_fh is not None:
+            integ_lock_fh.close()
     return results
 
 
@@ -707,7 +838,10 @@ def _affected_go_service_dirs(go_changed: list[str], aff) -> set[str] | None:
 
 
 def record_stamps(config: dict, scopes: list[str], aff, args, results: list,
-                  covered_stack_dirs: frozenset[str]) -> None:
+                  covered_stack_dirs: frozenset[str],
+                  incremental_delta: list[str] | None = None,
+                  pre_go_fp: str | None = None,
+                  pre_go_state: tuple | None = None) -> None:
     """Write content-fingerprinted go/frontend/ios pass stamps when qualifying scopes passed."""
     try:
         fps = ship_stamp.fingerprints_working_tree(ROOT, args.base)
@@ -769,12 +903,16 @@ def record_stamps(config: dict, scopes: list[str], aff, args, results: list,
 
     if fps.get("go"):
         go_changed = [f for f in changed if ship_stamp.in_scope(f, "go")]
+        eff_go_changed = (
+            [f for f in incremental_delta if ship_stamp.in_scope(f, "go")]
+            if incremental_delta is not None else go_changed
+        )
         base = base_scopes(config)
-        req_go: set[str] = set(_matching_base_scopes(config, go_changed))
+        req_go: set[str] = set(_matching_base_scopes(config, eff_go_changed))
         all_base_prefixes = tuple(
             p for name in base for p in config["scopes"][name].get("paths", [])
         )
-        if not req_go or any(not f.startswith(all_base_prefixes) for f in go_changed):
+        if eff_go_changed and (not req_go or any(not f.startswith(all_base_prefixes) for f in eff_go_changed)):
             req_go.update([n for n in base if _scope_is_go(config["scopes"][n])] or base)
         if aff is not None and aff.affected_modules:
             aff_mods = set(aff.affected_modules)
@@ -787,11 +925,13 @@ def record_stamps(config: dict, scopes: list[str], aff, args, results: list,
         go_ran = any(ok is True and (l in go_labels or l.startswith("integ:")) for l, ok, _d in results)
         nothing_affected = (
             not go_ran and bool(args.integ) and aff is not None and not aff.affected_modules
-            and not any(_touches_go_code(f) for f in go_changed)
+            and not any(_touches_go_code(f) for f in eff_go_changed)
         )
-        scopes_ok = bool(req_go) and req_go.issubset(passed_scopes)
+        scopes_ok = (not req_go and nothing_affected) or (bool(req_go) and req_go.issubset(passed_scopes))
         why_not = None
-        if not (args.integ or args.full):
+        if pre_go_fp is not None and fps.get("go") != pre_go_fp:
+            why_not = "Go-scope files changed while the gate was running"
+        elif not (args.integ or args.full):
             why_not = "it needs --integ or --full"
         elif not (go_ran or nothing_affected):
             why_not = "no Go step ran"
@@ -801,7 +941,7 @@ def record_stamps(config: dict, scopes: list[str], aff, args, results: list,
         if why_not:
             print(f"gate: no go ship stamp: {why_not}", file=sys.stderr)
         else:
-            affected_svc_dirs = _affected_go_service_dirs(go_changed, aff)
+            affected_svc_dirs = _affected_go_service_dirs(eff_go_changed, aff)
             skipped_stack_dirs = {
                 step.get("dir", ".").rstrip("/")
                 for s in scopes if config["scopes"][s].get("stack")
@@ -831,8 +971,12 @@ def record_stamps(config: dict, scopes: list[str], aff, args, results: list,
                 meta = {"scopes": list(scopes), "integ": bool(args.integ), "full": bool(args.full)}
                 if nothing_affected:
                     meta["affected"] = "none"
+                if incremental_delta is not None:
+                    meta["incremental"] = True
                 try:
                     ship_stamp.write_stamp(ROOT, "go", fps["go"], meta)
+                    mb, go_entries = pre_go_state if pre_go_state is not None else ship_stamp.working_tree_go_state(ROOT, args.base)
+                    ship_stamp.write_go_green_state(ROOT, mb, go_entries)
                     note = " (affected: none)" if nothing_affected else ""
                     print(f"gate: wrote the go ship stamp {fps['go'][:12]}{note}", file=sys.stderr)
                 except (ship_stamp.StampError, OSError) as exc:
@@ -857,6 +1001,8 @@ def main() -> int:
     ap.add_argument("--race", action="store_true", help="keep CI's -race flag (dropped locally by default)")
     ap.add_argument("--changed", action="store_true", help="narrow Go steps to the packages this branch reaches")
     ap.add_argument("--integ", action="store_true", help="also run the affected tests/ packages (implies --changed)")
+    ap.add_argument("--no-incremental", action="store_true",
+                    help="with --changed --integ: diff against the branch merge-base instead of the last green go stamp")
     ap.add_argument("--go-only", action="store_true", help="run only the Go scopes (skip webapp scopes)")
     ap.add_argument("--no-e2e", action="store_true",
                     help="skip the changed Playwright specs and iOS UI suites (withholds the frontend and ios ship stamps)")
@@ -865,10 +1011,31 @@ def main() -> int:
     args = ap.parse_args()
     global RACE
     RACE = args.race
+    pre_go_fp: str | None = None
+    pre_go_state: tuple | None = None
+    try:
+        pre_go_fp = ship_stamp.fingerprints_working_tree(ROOT, args.base).get("go")
+        pre_go_state = ship_stamp.working_tree_go_state(ROOT, args.base)
+    except Exception:  # noqa: BLE001 - stamp errors never fail the gate
+        pass
     aff = None
+    incremental_delta: list[str] | None = None
     if args.changed or args.integ:
         import affected
-        aff = affected.analyse(ROOT, args.base)
+        if args.integ and not args.full and not args.no_incremental and not args.race:
+            try:
+                inc = ship_stamp.delta_since_go_green(ROOT, args.base)
+            except Exception:  # noqa: BLE001
+                inc = None
+            if inc is not None:
+                _mb, incremental_delta = inc
+                print(f"gate: --changed --integ: incremental since last green go stamp "
+                      f"({len(incremental_delta)} Go-scope file(s) changed)", file=sys.stderr)
+        aff = (
+            affected.analyse(ROOT, args.base, changed_files=incremental_delta)
+            if incremental_delta is not None
+            else affected.analyse(ROOT, args.base)
+        )
         for note in aff.notes:
             print(f"gate: --changed: {note}", file=sys.stderr)
         print(f"gate: --changed: affected modules -> {', '.join(aff.affected_modules) or 'none'}", file=sys.stderr)
@@ -978,7 +1145,8 @@ def main() -> int:
     skipped = sum(1 for _l, ok, _d in results if ok is None)
     if ran == 0 and aff is not None and all(d == NOT_AFFECTED for _l, ok, d in results if ok is None):
         print("gate: no Go package is affected by this branch's changes; nothing to run.")
-        record_stamps_safely(config, scopes, aff, args, results, covered_stack_dirs)
+        record_stamps_safely(config, scopes, aff, args, results, covered_stack_dirs, incremental_delta,
+                             pre_go_fp, pre_go_state)
         return 0
     if ran == 0:
         # "Nothing failed" is not "everything passed". Green here is the false confidence this
@@ -988,7 +1156,8 @@ def main() -> int:
         return 2
     note = f" ({skipped} skipped)" if skipped else ""
     print(f"gate: {ran} check(s) passed{note}.")
-    record_stamps_safely(config, scopes, aff, args, results, covered_stack_dirs)
+    record_stamps_safely(config, scopes, aff, args, results, covered_stack_dirs, incremental_delta,
+                         pre_go_fp, pre_go_state)
     return 0
 
 

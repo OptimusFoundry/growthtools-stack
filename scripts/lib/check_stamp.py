@@ -17,11 +17,30 @@ from typing import Optional
 
 SKIP_DIRS = {"node_modules", "__pycache__", ".git"}
 RED_MARK = "--red"  # in the test list of a stamp: `scripts/check --red` passed, not the green check
+ANY_RED_MARK = "--any-red"  # with RED_MARK: `scripts/check --red --any-red` passed (edit-existing)
 
 
-def red_tests(tests: list) -> list:
+def red_tests(tests: list, any_red: bool = False, any_red_groups: list[list[str]] | None = None) -> list:
     """The test list that keys the stamp of a red check, so that it never counts as a green pass."""
-    return [str(t) for t in tests] + [RED_MARK]
+    marks = [RED_MARK]
+    if any_red_groups:
+        marks += sorted(
+            f"--any-red-tests={','.join(sorted(str(t) for t in g))}"
+            for g in any_red_groups if g
+        )
+    elif any_red:
+        marks.append(ANY_RED_MARK)
+    return [str(t) for t in tests] + marks
+
+
+def has_red_stamp(root: str, package: str, tests: list, any_red: bool = False,
+                  any_red_groups: list[list[str]] | None = None) -> bool:
+    """True when a red stamp exists. A strict --red stamp also satisfies any_red / any_red_groups."""
+    if has_stamp(root, package, red_tests(tests)):
+        return True
+    if any_red_groups and has_stamp(root, package, red_tests(tests, any_red_groups=any_red_groups)):
+        return True
+    return bool(any_red) and not any_red_groups and has_stamp(root, package, red_tests(tests, any_red=True))
 
 
 def state_dir(root: str) -> str:

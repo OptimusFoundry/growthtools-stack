@@ -230,6 +230,34 @@ class CheckArgvTest(unittest.TestCase):
             ["scripts/check", "--red", "webapp/src/features/widgets", "webapp/e2e/widgets.spec.ts"],
         )
 
+    def test_red_with_any_red_passes_flag(self):
+        card = {
+            "packages": ["services/core/internal/a"],
+            "files": [],
+            "tests": ["TestExisting", "TestNew"],
+            "red": True,
+            "any_red": True,
+        }
+        self.assertEqual(
+            self.cs.check_argv(card, "scripts/check"),
+            ["scripts/check", "--red", "--any-red", "--tests", "TestExisting,TestNew", "services/core/internal/a"],
+        )
+
+    def test_red_with_any_red_groups_emits_per_card_flags(self):
+        card = {
+            "packages": ["services/core/internal/a"],
+            "files": [],
+            "tests": ["TestExisting", "TestNew", "TestStrict"],
+            "red": True,
+            "any_red": True,
+            "any_red_groups": [["TestExisting", "TestNew"]],
+        }
+        self.assertEqual(
+            self.cs.check_argv(card, "scripts/check"),
+            ["scripts/check", "--red", "--any-red-tests", "TestExisting,TestNew",
+             "--tests", "TestExisting,TestNew,TestStrict", "services/core/internal/a"],
+        )
+
 
 class CheckStampFileTest(unittest.TestCase):
     def setUp(self):

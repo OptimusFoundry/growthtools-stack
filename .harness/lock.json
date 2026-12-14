@@ -30,7 +30,7 @@
     },
     ".agents/agents/backend-test-writer.md": {
       "class": "generated",
-      "sha256": "ad3e49e200de1c3e632607a4da4d797473d7369ee69a6523dd38ce7ba3340628"
+      "sha256": "a46130fe7b3bd39fc9c3acedc370fb92d1041d61a8b75718e7a7a7137ded5e6b"
     },
     ".agents/agents/code-explorer.md": {
       "class": "generated",
@@ -214,7 +214,7 @@
     },
     ".claude/agents/engineering/backend/backend-test-writer.md": {
       "class": "managed",
-      "sha256": "95e2bf31ddd2fac9c7cf6204478c2acbe5dda95209e1ec05b72cb24b9a4ff39e"
+      "sha256": "41b94a5f9b0c51925e926724796f88b98cd3f60115ed9c6543b809dbe91a524e"
     },
     ".claude/agents/engineering/code-explorer.md": {
       "class": "managed",
@@ -394,7 +394,7 @@
     },
     ".claude/hooks/builder/card-done-check.py": {
       "class": "managed",
-      "sha256": "b040dc12fabf5cc0d07b6119e13a1ee7bfdc523983bdb95e857539238d5aea30"
+      "sha256": "5b9adfcd7c8c9e032ab129be722f5e66e4f3fd374c22f1e15be738e135d937e6"
     },
     ".claude/hooks/format/post-edit-format.py": {
       "class": "managed",
@@ -718,7 +718,7 @@
     },
     ".githooks/pre-push": {
       "class": "managed",
-      "sha256": "9e1f1f0c94d4a0b4da41b2ed0ed226ad612ca8175c363eed42500468fe7e5686"
+      "sha256": "4692072142d9ec8774f84d8be545992154b3c790d75977f16b0266a232d92954"
     },
     ".github/pull_request_template.md": {
       "class": "managed",
@@ -742,19 +742,19 @@
     },
     "COMMITS.md": {
       "class": "managed",
-      "sha256": "4b3582eb69583640a2102e0ca482f097facbb9ff9d79e41b7e837f0db131b0ef"
+      "sha256": "a8f7350dc9b22b186a49ae653b54b89a4e2f409508cf915fedbca5307b59bbca"
     },
     "scripts/card-start": {
       "class": "managed",
-      "sha256": "3739a78d52d851a74c771a4ed98ce06d10c8813172e5cefc58d4277017e08264"
+      "sha256": "d2acd611572336884697fc9fe02eebc21b87b4c551ea1da8dc094d31cce21f5d"
     },
     "scripts/card-verify": {
       "class": "managed",
-      "sha256": "cc1db716a97ba1398f60bc836c6b41188f1d39758047433ff02a7130de6998f4"
+      "sha256": "864c8df14a0cc25ab2feb5fe965efefd476e3406fe3db4093296cb59027b951b"
     },
     "scripts/check": {
       "class": "managed",
-      "sha256": "0096de6f907042d8580860cc7c22c7c112ae55d35678a20a9eb344e44c5949e9"
+      "sha256": "8f144b246b95bd57acc69015611df8e0428b88040a4b1176190d92112c93f9cf"
     },
     "scripts/ci/gate-sync-check": {
       "class": "managed",
@@ -782,7 +782,7 @@
     },
     "scripts/gate": {
       "class": "managed",
-      "sha256": "ccbc990ca0be38fc6074611832f545da3d48cd890c0c101653ffe8b8402f5d17"
+      "sha256": "59cec41459641fe2152633e6c19f98c02fd711753a4e9d9ccc3cff46855a13d6"
     },
     "scripts/harness-tests": {
       "class": "managed",
@@ -798,7 +798,7 @@
     },
     "scripts/harness/harness-sync": {
       "class": "managed",
-      "sha256": "85724f53bb13599dfa38cbad2a3dd257394f9378811da6f787e7a1effdd4ef0b"
+      "sha256": "aa646b6e0250e062222d9afa8ff775cdc04720e26f000a363c20489ce9fe47ef"
     },
     "scripts/harness/install-plugins": {
       "class": "managed",
@@ -822,7 +822,7 @@
     },
     "scripts/lanes": {
       "class": "managed",
-      "sha256": "9cc27ba09175b5fa768ba2ea1d3ef2e447054ff3eaa269b50ff504b158ef60c0"
+      "sha256": "c0881bac5a0905208942a73cae3071ffbb0ee3ce5b74570dbc9450f57fc8d184"
     },
     "scripts/ledger": {
       "class": "managed",
@@ -830,7 +830,7 @@
     },
     "scripts/lib/affected.py": {
       "class": "managed",
-      "sha256": "8ca04210e0a29f528fdf1ee7ec4fad3a5d6763cdef739c3cbac9f9785b6253a5"
+      "sha256": "10e373fc6dd785f81b6ae09c24ca22bca2d8892d9c2881151bd914c738a3ab24"
     },
     "scripts/lib/agy-hook-gaps.json": {
       "class": "managed",
@@ -850,11 +850,11 @@
     },
     "scripts/lib/card_scope.py": {
       "class": "managed",
-      "sha256": "6b98e177f1d647f20fa674fcbb3f1e5c0579119ae497db95f23884a5f744e6ee"
+      "sha256": "d5dc5839b3a2a4b90b9ad0e8a89ca2f7c38865cb697e6f50ae440f37052829c9"
     },
     "scripts/lib/check_stamp.py": {
       "class": "managed",
-      "sha256": "84e35f9ace0dc6872c9841893652c50d903645880863528b6b4b7cf374882939"
+      "sha256": "0a2dd6c2b2a658438cc67460ef905f756fd8615022b0053a8165f64ad17eed37"
     },
     "scripts/lib/gitutil.py": {
       "class": "managed",
@@ -874,7 +874,7 @@
     },
     "scripts/lib/ship_stamp.py": {
       "class": "managed",
-      "sha256": "e2bd9321394f6845edca8d997c3134f27a6bc64dbb35be3157d798743455e608"
+      "sha256": "1eebe34d436d3801fd73b20b1de0525f1571c9264097c06e4aa020a630543aa6"
     },
     "scripts/lib/stackenv.py": {
       "class": "managed",
@@ -954,11 +954,11 @@
     },
     "scripts/selftest/card-verify-selftest": {
       "class": "managed",
-      "sha256": "8762c5fc1d8f6f639cd12671c7d619cd38df183e5cae69c9b4921a33dae5dd34"
+      "sha256": "8917abe203e6fc3fc289c71cd279483dc5e42bca40eb56d560f7c7f206d0cfe0"
     },
     "scripts/selftest/check-selftest": {
       "class": "managed",
-      "sha256": "9487839417c8d2e81ab868d78c20908621e6ede17e30f746ac3e2000d603e33d"
+      "sha256": "e054ac5609f2409691ac2f1994faf415b4daf48b9658db495f799a86f6bea4f3"
     },
     "scripts/selftest/contract-probe-selftest": {
       "class": "managed",
@@ -966,11 +966,11 @@
     },
     "scripts/selftest/gate-selftest": {
       "class": "managed",
-      "sha256": "85ba222ade8ea4e4fb9913b40391aa819acee004c8ac39f030833a60b1e7f61d"
+      "sha256": "929f4f6ee72c878a8a1436422f7038dd906e5991aca8950989077c2ca2bfcddb"
     },
     "scripts/selftest/harness-sync-selftest": {
       "class": "managed",
-      "sha256": "1ed62b225482de3c0dea0b69d8fb49d717efa580d3152c07a79cd6856d9616da"
+      "sha256": "2f6c127ebdffdbcb0f23c63c0be53862b86cee8de946c54ce5c8f8c76914c8d1"
     },
     "scripts/selftest/hooks-selftest": {
       "class": "managed",
@@ -986,7 +986,7 @@
     },
     "scripts/selftest/lanes-selftest": {
       "class": "managed",
-      "sha256": "7a25fc01f746bcd4e3aba791705aa61d829fa103840033b83d9a39265f4fc611"
+      "sha256": "8e34cc828f923744d478bff73408b47c7284087789536c8acfde855e683f42eb"
     },
     "scripts/selftest/lsp-mcp-selftest": {
       "class": "managed",
@@ -1022,7 +1022,7 @@
     },
     "scripts/selftest/ship-selftest": {
       "class": "managed",
-      "sha256": "a5a6e729400ace8d81a2045234d525730d0fb279082c29bf7bfcc3622c932253"
+      "sha256": "dca8d3745136717db210c71dd537efacad4756babc6dfe4d21785401cbe2583d"
     },
     "scripts/selftest/ship-stamp-selftest": {
       "class": "managed",
@@ -1058,7 +1058,7 @@
     },
     "scripts/ship": {
       "class": "managed",
-      "sha256": "f18ec39f6ac226af5d2cdc41a5d1a931e9485224c36612755ad9744dfb36eb75"
+      "sha256": "879f7731f518da16885fcb0881b6e8acf2b787b31b92072e6c456fabde18d021"
     },
     "scripts/slice-commit": {
       "class": "managed",
@@ -1094,5 +1094,5 @@
     "*-workspace"
   ],
   "inputs_sha256": "87bd1d3355d0e33cfda3e94a22517480e14166ab281334d83e0d19cd1fe790f1",
-  "source_version": "v6.0.1"
+  "source_version": "v6.1.0"
 }

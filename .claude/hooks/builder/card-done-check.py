@@ -133,9 +133,14 @@ def stamped(card: dict, target_root: str = ROOT) -> bool:
         import card_scope
         import check_stamp
         tests = [str(t) for t in card.get("tests") or []]
-        if card.get("red"):
-            tests = check_stamp.red_tests(tests)  # a lane in its red stage: only a red stamp counts
         targets = card_scope.check_targets(card)
+        if card.get("red"):
+            any_red = bool(card.get("any_red"))
+            groups = card.get("any_red_groups") or None
+            return bool(targets) and all(
+                check_stamp.has_red_stamp(target_root, t, tests, any_red=any_red, any_red_groups=groups)
+                for t in targets
+            )
         return bool(targets) and all(check_stamp.has_stamp(target_root, t, tests) for t in targets)
     except Exception:
         return False

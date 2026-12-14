@@ -127,9 +127,11 @@ NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
 LANE = re.compile(r"^(?:.*\.)?(L\d+)$")
 CONTRACT_SHAPES = ("migration", "contract")
 WIRING_SHAPES = ("wiring", "fe-wiring", "ios-wiring", "integration-tests")
+WIRING_MERGE_SHAPES = ("wiring", "fe-wiring", "ios-wiring")
+MAX_MERGED_CHAIN = 4
 LAYER_CONFIG = {
     "backend": {
-        "code_shapes": ("store", "processor", "handler", "worker", "client"),
+        "code_shapes": ("store", "processor", "handler", "worker", "client", "edit-existing"),
         "e2e_only_shapes": (),
         "test_writer": "backend-test-writer",
         "builder": "backend-builder",
@@ -291,9 +293,24 @@ def lane_edges(groups: list, cards: dict) -> dict:
     return edges
 
 
-def build_lanes(cards: dict, order: list, swarm) -> tuple[dict, list, list]:
+def _service_prefix(packages: list) -> str | None:
+    """Common service prefix (e.g. 'services/core') when all packages belong to one service, else None."""
+    prefixes = set()
+    for p in packages or []:
+        parts = [seg for seg in str(p).strip("/").split("/") if seg]
+        if len(parts) >= 2 and parts[0] == "services":
+            prefixes.add(f"{parts[0]}/{parts[1]}")
+        elif parts:
+            prefixes.add(parts[0])
+    return next(iter(prefixes)) if len(prefixes) == 1 else None
+
+
+def build_lanes(cards: dict, order: list, swarm, group_wiring: bool = True,
+                group_chains: bool = False) -> tuple[dict, list, list]:
     """Group the cards into lanes: cards that conflict share a lane; contract cards stay apart.
-    Lanes that wait on each other in a circle are joined. Returns (lanes, lane order, joined)."""
+    Adjacent same-service wiring dependencies (and linear edit-existing chains when `group_chains`
+    is set) merge up to MAX_MERGED_CHAIN cards per lane. Lanes that wait on each other in a circle
+    are joined. Returns (lanes, lane order, joined)."""
     parent = {k: k for k in order}
 
     def find(k):
@@ -302,12 +319,71 @@ def build_lanes(cards: dict, order: list, swarm) -> tuple[dict, list, list]:
             k = parent[k]
         return k
 
+    def group_size(k):
+        root = find(k)
+        return sum(1 for x in order if find(x) == root)
+
     def contract(k):
         return cards[k]["shape"] in CONTRACT_SHAPES
 
     for i, a in enumerate(order):
         for b in order[i + 1:]:
             if contract(a) == contract(b) and swarm.conflict(cards[a], cards[b]):
+                parent[find(b)] = find(a)
+    def has_external_path(src: str, dst: str) -> bool:
+        """True when any node in group(src) can reach any node in group(dst) via a node outside both groups."""
+        r_src, r_dst = find(src), find(dst)
+        allowed = {r_src, r_dst}
+        starts = [(k, False) for k in order if find(k) == r_src]
+        seen: set[tuple[str, bool]] = set(starts)
+        queue = list(starts)
+        while queue:
+            cur, left = queue.pop(0)
+            for dep in cards[cur]["deps"]:
+                if dep not in cards:
+                    continue
+                dep_root = find(dep)
+                if dep_root == r_dst and left:
+                    return True
+                next_left = left or (dep_root not in allowed)
+                state_key = (dep, next_left)
+                if state_key not in seen:
+                    seen.add(state_key)
+                    queue.append(state_key)
+        return False
+
+    if group_wiring:
+        for b in order:
+            if cards[b]["shape"] not in WIRING_MERGE_SHAPES:
+                continue
+            b_svc = _service_prefix(cards[b]["packages"])
+            if not b_svc:
+                continue
+            for a in cards[b]["deps"]:
+                if a not in cards or cards[a]["shape"] not in WIRING_MERGE_SHAPES:
+                    continue
+                if _service_prefix(cards[a]["packages"]) != b_svc:
+                    continue
+                if (find(a) != find(b)
+                        and group_size(a) + group_size(b) <= MAX_MERGED_CHAIN
+                        and not has_external_path(b, a)):
+                    parent[find(b)] = find(a)
+    if group_chains:
+        dependents: dict[str, list[str]] = {k: [] for k in order}
+        for k in order:
+            for d in cards[k]["deps"]:
+                if d in dependents:
+                    dependents[d].append(k)
+        for b in order:
+            if cards[b]["shape"] != "edit-existing" or len(cards[b]["deps"]) != 1:
+                continue
+            a = cards[b]["deps"][0]
+            if a not in cards or cards[a]["shape"] != "edit-existing" or dependents[a] != [b]:
+                continue
+            a_svc = _service_prefix(cards[a]["packages"])
+            if not a_svc or _service_prefix(cards[b]["packages"]) != a_svc:
+                continue
+            if find(a) != find(b) and group_size(a) + group_size(b) <= MAX_MERGED_CHAIN:
                 parent[find(b)] = find(a)
     joined = []
     while True:
@@ -353,6 +429,7 @@ def build_lanes(cards: dict, order: list, swarm) -> tuple[dict, list, list]:
 
 def cmd_start(name: str, args: list) -> int:
     force, audit, layer = False, True, "backend"
+    group_wiring, group_chains = True, False
     rest = []
     idx = 0
     while idx < len(args):
@@ -361,6 +438,12 @@ def cmd_start(name: str, args: list) -> int:
             idx += 1
         elif args[idx] == "--no-audit":
             audit = False
+            idx += 1
+        elif args[idx] == "--no-group-wiring":
+            group_wiring = False
+            idx += 1
+        elif args[idx] == "--group-chains":
+            group_chains = True
             idx += 1
         elif args[idx] == "--layer":
             if idx + 1 >= len(args) or args[idx + 1] not in LAYER_CONFIG:
@@ -421,7 +504,7 @@ def cmd_start(name: str, args: list) -> int:
         print(f"lanes: dependency cycle; these cards can never run: {' '.join(stuck)}", file=sys.stderr)
         return 1
     try:
-        lanes, lane_order, joined = build_lanes(cards, order, swarm)
+        lanes, lane_order, joined = build_lanes(cards, order, swarm, group_wiring=group_wiring, group_chains=group_chains)
     except LaneCycle as exc:
         print(f"lanes: dependency cycle between lanes; {exc}", file=sys.stderr)
         return 1
@@ -463,6 +546,10 @@ def stubs_ready(state: dict, lane: dict) -> bool:
     rank = RANK.get(lane["stage"], -1)
     needs_built = lane["contract"] or (not lane["tests"] and not is_e2e_only(state, lane))
     return rank >= RANK["built"] if needs_built else rank >= RANK["red_done"]
+
+
+def lane_starts_red(state: dict, lane: dict) -> bool:
+    return not lane["contract"] and bool(lane["tests"] or is_e2e_only(state, lane))
 
 
 def waits_on(state: dict, lane_id: str) -> list:
@@ -515,11 +602,8 @@ def never_runs(state: dict) -> list:
 
 def write_lane_card(state: dict, lane_id: str, red: bool) -> None:
     """The card json of the lane key, which the builder hooks, card-verify and slice-commit read."""
-    lane = state["lanes"][lane_id]
     key = lane_key(state, lane_id)
-    card = {"key": key, "packages": lane["packages"], "package": lane["packages"][0] if lane["packages"] else "",
-            "files": lane["files"], "extra_files": [], "tests": lane["tests"], "shape": "lane",
-            "cards": lane["cards"], "red": red}
+    card = card_scope.lane_card_dict(key, state, lane_id, red)
     folder = state_dir() / "cards"
     folder.mkdir(parents=True, exist_ok=True)
     (folder / f"{key}.json").write_text(json.dumps(card, indent=2) + "\n")
@@ -963,7 +1047,7 @@ class Step:
                     self.launch_audit(lane_id)
 
     def starts_red(self, lane: dict) -> bool:
-        return not lane["contract"] and bool(lane["tests"] or is_e2e_only(self.state, lane))
+        return lane_starts_red(self.state, lane)
 
     def holds_for_red(self) -> bool:
         """The shared red run of this layer is still to come, so no lane may have half-written code."""
@@ -1293,7 +1377,7 @@ def main(argv: list) -> int:
                 break
             elif rest[idx] in ("--layer", "--epic", "--slice") and idx + 1 < len(rest):
                 idx += 2
-            elif rest[idx] in ("--force", "--no-audit"):
+            elif rest[idx] in ("--force", "--no-audit", "--no-group-wiring", "--group-chains"):
                 idx += 1
             else:
                 break

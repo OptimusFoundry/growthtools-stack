@@ -176,6 +176,8 @@ class Result:
         self.failed = False
         self.skip: str | None = None
         self.red: str | None = None  # --red: the label of a confirmed red run
+        self.red_failed: int = 0  # --red: number of named tests that failed in this package
+        self.red_failed_names: set[str] = set()  # --red: normalized Go names that failed
         self.listed: list[str] = []
 
     def fail(self, step: str, lines: list[str]) -> None:
@@ -583,8 +585,10 @@ def check_backend_db(steps: Steps, res: Result, p: Pkg, tests: list[str]) -> Non
             check_named_tests(steps, p.mod, p.pkg, tests, p.tags, env)
 
 
-def check_red(rel: str, tests: list[str]) -> Result:
-    """--red: run only the named tests and pass when every one of them fails (or does not compile)."""
+def check_red(rel: str, tests: list[str], any_red: bool = False, require_fail: bool = True,
+              any_red_set: frozenset[str] = frozenset()) -> Result:
+    """--red: run only the named tests and pass when every strict test fails (and, with any_red or
+    any_red_set, every relaxed test runs and its group has at least one failure)."""
     res = Result(rel)
     p = Pkg(rel)
     if p.skip:
@@ -612,19 +616,26 @@ def check_red(rel: str, tests: list[str]) -> Result:
         return res
     passed, skipped, failed = outcomes(out)
     bad = []
+    failed_count = 0
     for t, n in names.items():
         if n in failed:
+            failed_count += 1
+            res.red_failed_names.add(n)
             continue
         if n in passed:
-            bad.append(f"named test passed; a red test must fail: {t}")
+            if not any_red and n not in any_red_set:
+                bad.append(f"named test passed; a red test must fail: {t}")
         elif n in skipped:
             bad.append(f"named test was skipped; a red test must fail: {t}")
         else:
             bad.append(f"named test did not run: {t}")
+    res.red_failed = failed_count
+    if any_red and require_fail and not bad and failed_count == 0:
+        bad.append("no named test failed; --red --any-red needs at least one failing test")
     if bad:
         res.fail("red", bad)
     else:
-        res.red = f"red({len(tests)})"
+        res.red = f"red({failed_count}/{len(tests)})" if (any_red or any_red_set) else f"red({len(tests)})"
     return res
 
 
@@ -876,6 +887,10 @@ def main() -> int:
     ap.add_argument("--tests", default="", help="comma-separated Go test names that must exist and pass")
     ap.add_argument("--red", action="store_true",
                     help="TDD red: run only the --tests names and pass when every one of them fails")
+    ap.add_argument("--any-red", action="store_true",
+                    help="with --red: pass when every named test runs and at least one fails (for edit-existing cards)")
+    ap.add_argument("--any-red-tests", action="append", default=[],
+                    help="with --red: comma-separated tests of one edit-existing card; all must run and at least one must fail")
     ap.add_argument("--no-write", action="store_true",
                     help="change no file: gofmt and biome only report, and no pass stamp is written")
     ap.add_argument("paths", nargs="*")
@@ -889,6 +904,10 @@ def main() -> int:
         print("check: nothing to check; no changed Go packages, webapp folders or Swift files.")
         return 2
 
+    if (args.any_red or args.any_red_tests) and not args.red:
+        ap.error("--any-red / --any-red-tests requires --red")
+    any_red_groups = [g for g in ([t.strip() for t in raw.split(",") if t.strip()] for raw in args.any_red_tests) if g]
+    any_red_set = frozenset(go_test_name(t) for g in any_red_groups for t in g)
     if args.red and not tests and not all(is_frontend(p) or is_ios(p) for p in paths):
         ap.error("--red needs --tests: name the new tests that must fail")
 
@@ -909,18 +928,23 @@ def main() -> int:
     per_path, nowhere = assign_tests(paths, tests)
     # Hash before the checks run: a file edited during `go test` must not get a stamp it never earned.
     # A stamp is keyed by the card's whole test list, so each package of a multi-package card has one.
-    stamp_tests = check_stamp.red_tests(tests) if args.red else tests
+    stamp_tests = (
+        check_stamp.red_tests(tests, any_red=args.any_red, any_red_groups=any_red_groups)
+        if args.red else tests
+    )
     stamps = {} if NO_WRITE else {p: check_stamp.try_stamp_file(ROOT, p, stamp_tests) for p in paths}
 
     ios_paths = [p for p in paths if is_ios(p)]
     ios_declared: set[str] = set()
+    go_red_pkgs = [p for p in paths if is_backend(p) and per_path[p]]
 
     def check_one(p: str) -> Result:
         if is_backend(p):
             if not args.red:
                 return run_product_checks(check_backend(p, per_path[p]), extra)
             if per_path[p]:
-                return check_red(p, per_path[p])
+                return check_red(p, per_path[p], any_red=args.any_red,
+                                 require_fail=len(go_red_pkgs) <= 1, any_red_set=any_red_set)
             r = Result(p)
             r.skip = "--red: no named test is declared in this package"
             return r
@@ -957,7 +981,17 @@ def main() -> int:
         claimed = {t for p in go_paths for t in per_path[p]} if go_paths else set()
         ios_missing = [t for t in tests if t not in claimed and t not in ios_declared]
 
-    failed = bool(nowhere or fe_missing or ios_missing)
+    any_red_none = (
+        args.red and args.any_red and len(go_red_pkgs) > 1
+        and not any(done[p].failed for p in go_red_pkgs)
+        and sum(done[p].red_failed for p in go_red_pkgs) == 0
+    )
+    all_red_failed = set().union(*(done[p].red_failed_names for p in go_red_pkgs)) if go_red_pkgs else set()
+    any_red_groups_missing = (
+        [g for g in any_red_groups if not any(go_test_name(t) in all_red_failed for t in g)]
+        if args.red and any_red_groups and not any(done[p].failed for p in go_red_pkgs) else []
+    )
+    failed = bool(nowhere or fe_missing or ios_missing or any_red_none or any_red_groups_missing)
     ran = 0
     for r in results:
         if r.skip:
@@ -983,6 +1017,13 @@ def main() -> int:
                 err = check_stamp.try_write_stamp_at(path, r.path)
             if err:
                 print(f"check: no pass stamp written ({err}); the stop hook will re-run this check", file=sys.stderr)
+    if any_red_none:
+        print("FAIL  --tests  [red:FAIL]")
+        print("    [red] no named test failed; --red --any-red needs at least one failing test")
+    if any_red_groups_missing:
+        print("FAIL  --tests  [red:FAIL]")
+        for g in any_red_groups_missing:
+            print(f"    [red] no named test failed for edit-existing card: {', '.join(g)}")
     if nowhere:
         print("FAIL  --tests  [tests:FAIL]")
         print("\n".join(f"    [tests] named test does not exist in any checked package: {t}" for t in nowhere))

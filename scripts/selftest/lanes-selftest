@@ -213,8 +213,10 @@ def main_flow(tmp: Path) -> None:
     s.finish("L3")
     res = s.step()
     s.sign("L3", 1)
-    check("a wiring card with a dependency starts when that lane is built", has(res, "dispatch backend-test-writer key=main.L5"), res.stdout)
-    check("a wiring card with no dependency waits for the other lanes", has(res, "dispatch backend-test-writer key=main.L4"), res.stdout)
+    check("a wiring card with a dependency starts when that lane is built",
+          has(res, "dispatch backend-test-writer key=main.L5"), res.stdout)
+    check("a wiring card with no dependency waits for the other lanes",
+          has(res, "dispatch backend-test-writer key=main.L4"), res.stdout)
     s.step()
     for lane in ("L4", "L5"):
         s.finish(lane)
@@ -835,10 +837,100 @@ def ios_flow(tmp: Path) -> None:
                              env=dict(os.environ, HARNESS_STATE_DIR=str(tmp / "state-be"))).returncode == 2)
 
 
+def edit_existing_pipeline_and_any_red(tmp: Path) -> None:
+    cards = {
+        "E1": card("edit-existing", ["svc/config"], tests=["TestExisting", "TestNewCfg"]),
+        "E2": card("edit-existing", ["svc/api"], deps=["E1"], tests=["TestApi"]),
+        "E3": card("edit-existing", ["svc/server"], deps=["E2"], tests=["TestServer"]),
+    }
+    s = Slice(tmp, "eepipe", cards)
+    check("edit-existing chain starts", s.run("start", *cards).returncode == 0)
+    res = s.step()
+    check("edit-existing lane L1 dispatches test-writer", has(res, "dispatch backend-test-writer key=eepipe.L1"), res.stdout)
+    check("edit-existing red sets any_red in lane card json",
+          s.card_json("L1").get("red") is True and s.card_json("L1").get("any_red") is True)
+    s.finish("L1")
+    res = s.step()
+    check("edit-existing L2 starts test-writer on L1 red_done (stubs), not waiting for build/audit",
+          has(res, "dispatch backend-builder key=eepipe.L1") and has(res, "dispatch backend-test-writer key=eepipe.L2"),
+          res.stdout)
+    check("edit-existing build clears any_red in lane card json",
+          s.card_json("L1").get("red") is False and s.card_json("L1").get("any_red") is False)
+    s.finish("L2")
+    res = s.step()
+    check("edit-existing L3 starts test-writer on L2 red_done while L1 is still building",
+          has(res, "dispatch backend-test-writer key=eepipe.L3") and s.stage("L1") == "build", res.stdout)
+
+    # Wiring chain in one service merges into one lane by default; integration-tests and other services stay separate.
+    wcards = {
+        "W1": card("wiring", ["services/core/internal/config"], tests=["TestCfg"]),
+        "W2": card("wiring", ["services/core/internal/api"], deps=["W1"], tests=["TestApi"]),
+        "W3": card("wiring", ["services/core/internal/bootstrap"], deps=["W2"], tests=["TestBoot"]),
+        "W4": card("wiring", ["services/core/internal/server"], deps=["W3"], tests=["TestSrv"]),
+        "IT": card("integration-tests", ["services/core/tests/platform"], deps=["W4"], tests=["TestPlat"]),
+        "WE": card("wiring", ["services/edge/internal/server"], deps=["W1"], tests=["TestEdge"]),
+    }
+    ws = Slice(tmp, "wgroup", wcards)
+    res = ws.run("start", *wcards)
+    check("same-service wiring chain merges into 1 lane while integration-tests and other services stay separate",
+          res.returncode == 0 and "6 cards in 3 lanes" in res.stdout and "wgroup.L1  W1 W2 W3 W4" in res.stdout,
+          res.stdout + res.stderr)
+
+    ws_off = Slice(tmp, "wgroup-off", wcards)
+    res_off = ws_off.run("start", "--no-group-wiring", *wcards)
+    check("--no-group-wiring keeps wiring cards in separate lanes",
+          res_off.returncode == 0 and "6 cards in 6 lanes" in res_off.stdout, res_off.stdout + res_off.stderr)
+
+    # --group-chains also merges a linear same-service edit-existing chain into one lane.
+    ec = Slice(tmp, "eechain", cards)
+    res_ec = ec.run("start", "--group-chains", *cards)
+    check("--group-chains merges linear same-service edit-existing chain into 1 lane",
+          res_ec.returncode == 0 and "3 cards in 1 lanes" in res_ec.stdout and "eechain.L1  E1 E2 E3" in res_ec.stdout,
+          res_ec.stdout + res_ec.stderr)
+
+    # Wiring merge skips merging W1 and W2 when parallel non-wiring cards sit between them.
+    diamond = {
+        "S0": card("store", ["services/core/internal/s0"]),
+        "W1": card("wiring", ["services/core/internal/w1"], deps=["S0"]),
+        "P0": card("processor", ["services/core/internal/p0"], deps=["S0", "W1"]),
+        "P1": card("processor", ["services/core/internal/p1"], deps=["S0", "W1"]),
+        "P2": card("processor", ["services/core/internal/p2"], deps=["S0", "W1"]),
+        "W2": card("wiring", ["services/core/internal/w2"], deps=["W1", "P0", "P1", "P2"]),
+    }
+    ds = Slice(tmp, "wdiamond", diamond)
+    res_d = ds.run("start", *diamond)
+    check("wiring merge does not pull intermediate parallel non-wiring cards into a single lane",
+          res_d.returncode == 0 and "6 cards in 6 lanes" in res_d.stdout, res_d.stdout + res_d.stderr)
+
+    # --name is accepted after --no-group-wiring and --group-chains.
+    res_order = subprocess.run(
+        [sys.executable, str(LANES), "start", "--no-group-wiring", "--group-chains", "--name", "flagorder", *cards],
+        capture_output=True, text=True,
+        env=dict(s.env, HARNESS_STATE_DIR=str(tmp / "state-flagorder")),
+    )
+    check("--name works after --no-group-wiring and --group-chains",
+          res_order.returncode == 0 and "lanes flagorder: 3 cards in 1 lanes" in res_order.stdout,
+          res_order.stdout + res_order.stderr)
+
+    # scripts/card-start preserves any_red and any_red_groups on an edit-existing lane.
+    ec.step()
+    cs_res = subprocess.run(
+        [sys.executable, str(LANES.parent / "card-start"), "eechain.L1"],
+        capture_output=True, text=True,
+        env=dict(ec.env, AIJIRA_URL="http://127.0.0.1:1"),
+    )
+    cs_card = ec.card_json("L1")
+    check("card-start preserves any_red and any_red_groups in lane card json",
+          cs_card.get("red") is True and cs_card.get("any_red") is True
+          and cs_card.get("any_red_groups") == [["TestExisting", "TestNewCfg"], ["TestApi"], ["TestServer"]],
+          (cs_res.returncode, cs_card))
+
+
 def main() -> int:
     with tempfile.TemporaryDirectory() as raw:
         tmp = Path(raw)
         main_flow(tmp)
+        edit_existing_pipeline_and_any_red(tmp)
         failures(tmp)
         report_and_no_audit(tmp)
         reopened(tmp)
