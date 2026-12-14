@@ -33,4 +33,6 @@ Two tests check the file:
 | `TestOwners` | `internal/infra/store` | `tables` and `services` against the migrated schema | yes |
 | `TestOwnerWrites` | `internal/infra/ownerlint` | the SQL in the Go source against every section of the file | no |
 
+If you run one of them by hand, add `-count=1`, because Go does not see a change of `owners.yml` or of a migration.
+
 To fix a failure, read [Table owners](../services/core/docs/STORE.md#table-owners).

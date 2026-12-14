@@ -71,7 +71,11 @@ Write SQL keywords in upper case. `TestOwnerWrites` reads only texts with upper-
 | ends in `dynamic write not in dynamic_writes` | Name the table in the SQL text, or add the function to `dynamic_writes`. |
 | says `stale dynamic_writes entry` | The function has no dynamic write now. Remove the key. |
 
-To see the writers of each table, run `go test -v -run TestOwnerWrites ./internal/infra/ownerlint`.
+Go does not track `owners.yml` or the migrations as test inputs. If you change one of them and run a test by hand, add `-count=1`, or Go can print an old pass:
+
+```bash
+go test -count=1 -run TestOwnerWrites ./internal/infra/ownerlint
+```
 
 ## SQL Query Constants
 
