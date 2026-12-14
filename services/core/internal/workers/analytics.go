@@ -38,6 +38,7 @@ func (e AnalyticsCollectEvent) Validate() error {
 // AnalyticsStore defines store operations needed by the analytics worker
 type AnalyticsStore interface {
 	GetPlatformPostByID(ctx context.Context, id uuid.UUID) (store.PlatformPost, error)
+	GetPlatformPostOwner(ctx context.Context, platformPostID uuid.UUID) (store.PlatformPostOwner, error)
 	ListPlatformConnectionsByAccount(ctx context.Context, accountID uuid.UUID) ([]store.PlatformConnection, error)
 	RecordPostAnalytics(ctx context.Context, params store.RecordPostAnalyticsParams) (store.PostAnalytics, error)
 	MarkPlatformPostAnalyticsUnavailable(ctx context.Context, id uuid.UUID) error
@@ -76,6 +77,19 @@ func (w *AnalyticsWorker) Process(ctx context.Context, msg kafka.EventMessage) e
 	)
 
 	w.logger.Info(ctx, fmt.Sprintf("collecting analytics for platform post %s on %s", event.PlatformPostID, event.Platform))
+
+	row, err := w.store.GetPlatformPostOwner(ctx, event.PlatformPostID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return fmt.Errorf("%w: platform post has no live owner row: %w", consume.ErrMalformed, err)
+		}
+		return fmt.Errorf("get platform post owner: %w", err)
+	}
+	if row.AccountID != event.AccountID || row.Platform != event.Platform {
+		return fmt.Errorf("%w: event owner differs from the platform post row", consume.ErrMalformed)
+	}
+	event.AccountID = row.AccountID
+	event.Platform = row.Platform
 
 	pp, err := w.store.GetPlatformPostByID(ctx, event.PlatformPostID)
 	if err != nil {

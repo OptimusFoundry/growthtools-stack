@@ -6,7 +6,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
+	"sync"
 	"testing"
 	"time"
 
@@ -16,6 +18,7 @@ import (
 	"meerkat/services/core/internal/ai/mediaplanner"
 	"meerkat/services/core/internal/ai/socialposts"
 	githubprocessor "meerkat/services/core/internal/github/processor"
+	"meerkat/services/core/internal/infra/clients/aiclient"
 	"meerkat/services/core/internal/infra/store"
 	"meerkat/services/core/internal/outbox"
 	postsprocessor "meerkat/services/core/internal/posts/processor"
@@ -172,6 +175,254 @@ func TestDraftGeneration_PathA(t *testing.T) {
 
 			// Run assertions
 			tt.assert(t, commitID, post, platformPosts)
+		})
+	}
+}
+
+const concurrentDeliveries = 2
+
+// deliverConcurrently runs deliver in one goroutine for each delivery and returns the errors in call order.
+func deliverConcurrently(deliveries int, deliver func() error) []error {
+	deliveryErrors := make([]error, deliveries)
+	var wg sync.WaitGroup
+	for i := 0; i < deliveries; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			deliveryErrors[i] = deliver()
+		}()
+	}
+	wg.Wait()
+	return deliveryErrors
+}
+
+// requireOneSavedOneGuarded fails unless exactly one delivery returned nil and
+// every other delivery returned the guard sentinel.
+func requireOneSavedOneGuarded(t *testing.T, deliveryErrors []error, guard error) {
+	t.Helper()
+	saved := 0
+	for _, deliveryErr := range deliveryErrors {
+		if deliveryErr == nil {
+			saved++
+			continue
+		}
+		require.ErrorIs(t, deliveryErr, guard)
+	}
+	require.Equal(t, 1, saved, "exactly one delivery must save the output, got errors %v", deliveryErrors)
+}
+
+func countRowsForAccount(t *testing.T, s *store.Store, table string, accountID uuid.UUID) int {
+	t.Helper()
+	var rowCount int
+	err := s.GetDB().GetContext(context.Background(), &rowCount,
+		fmt.Sprintf(`SELECT COUNT(*) FROM %s WHERE account_id = $1`, table), accountID)
+	require.NoError(t, err)
+	return rowCount
+}
+
+func seedCommitCaptureOutput(t *testing.T, s *store.Store, commitID uuid.UUID, captureOutput map[string]any) {
+	t.Helper()
+	payload, err := json.Marshal(captureOutput)
+	require.NoError(t, err)
+	_, err = s.GetDB().ExecContext(context.Background(),
+		`UPDATE github_commits SET capture_output = $2 WHERE id = $1`, commitID, payload)
+	require.NoError(t, err)
+}
+
+func seedActiveXConnection(t *testing.T, s *store.Store, accountID uuid.UUID) {
+	t.Helper()
+	_, err := s.GetDB().ExecContext(context.Background(),
+		`INSERT INTO platform_connections (id, account_id, platform, platform_user_id, status, access_token, token_expires_at)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+		uuid.New(), accountID, "x", "test-user-"+uuid.New().String()[:8], "active", "fake-x-token", time.Now().Add(24*time.Hour))
+	require.NoError(t, err)
+}
+
+// newBarrierDraftGenerator builds the generator of TestDraftGeneration_PathA
+// over a fake AI client that holds each call until both deliveries arrive.
+func newBarrierDraftGenerator(t *testing.T, c *Client, barrier *aiBarrier) *githubprocessor.DraftGenerator {
+	t.Helper()
+	logger := observability.NewLogger()
+	fakeAI := newFakeAIClient()
+	fakeAI.barrier = barrier
+
+	writer := outbox.NewWriter(c.Store, logger)
+	postsProc := postsprocessor.New(c.Store, writer, logger)
+	draftGen := githubprocessor.NewDraftGenerator(
+		c.Store,
+		commitclassifier.New(fakeAI, logger),
+		mediadescriber.New(fakeAI, logger),
+		mediaplanner.New(fakeAI, logger),
+		socialposts.New(fakeAI, logger),
+		&postsProc,
+		&fakeS3Head{},
+		&fakeS3Fetcher{},
+		"test-bucket",
+		logger,
+	)
+	return &draftGen
+}
+
+// TestDraftGeneration_ConcurrentDeliveriesSaveOnePost shows that two deliveries
+// of one commit event save one post and link it to the commit.
+func TestDraftGeneration_ConcurrentDeliveriesSaveOnePost(t *testing.T) {
+	t.Parallel()
+	c := testClient(t)
+
+	tests := []struct {
+		name               string
+		wantPlatformPosts  int
+		wantPlatformOfPost string
+	}{
+		{name: "two concurrent deliveries save one post with the platform posts of one delivery", wantPlatformPosts: 1, wantPlatformOfPost: "x"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := context.Background()
+
+			user := seedUserWithAccount(t, c.Store)
+			conn := seedGitHubConnection(t, c.Store, user.UserID)
+			seedActiveXConnection(t, c.Store, user.AccountID)
+			commit := seedGitHubCommit(t, c.Store, conn.ID)
+			seedCommitCaptureOutput(t, c.Store, commit.ID, map[string]any{
+				"uploaded": []map[string]string{
+					{"key": "captures/video-" + uuid.New().String()[:8] + ".mp4"},
+					{"key": "captures/image-" + uuid.New().String()[:8] + ".png"},
+				},
+			})
+			barrier := newAIBarrier(concurrentDeliveries, 10*time.Second)
+			draftGen := newBarrierDraftGenerator(t, c, barrier)
+
+			deliveryErrors := deliverConcurrently(concurrentDeliveries, func() error {
+				return draftGen.GenerateDraftFromCommit(ctx, commit.ID)
+			})
+
+			require.GreaterOrEqual(t, barrier.Arrivals(), concurrentDeliveries, "both deliveries must reach the barrier")
+			requireOneSavedOneGuarded(t, deliveryErrors, githubprocessor.ErrDraftGuardTripped)
+			assert.Equal(t, 1, countRowsForAccount(t, c.Store, "posts", user.AccountID))
+			linkedCommit, err := c.Store.GetGitHubCommitForDraft(ctx, commit.ID)
+			require.NoError(t, err)
+			require.NotNil(t, linkedCommit.PostID)
+			platformPosts, err := c.Store.GetPlatformPostsByPostID(ctx, *linkedCommit.PostID)
+			require.NoError(t, err)
+			require.Len(t, platformPosts, tt.wantPlatformPosts)
+			assert.Equal(t, tt.wantPlatformOfPost, platformPosts[0].Platform)
+		})
+	}
+}
+
+// fakeDiffFetcher returns one fixed diff for every commit.
+type fakeDiffFetcher struct{}
+
+func (fakeDiffFetcher) GetCommitDiff(ctx context.Context, token, owner, name, sha string) (string, error) {
+	return "diff --git a/main.go b/main.go\n+added line", nil
+}
+
+// TestBlogGeneration_ConcurrentDeliveriesSaveOneBlogPost shows that two
+// deliveries of one commit event save one blog post and link it to the commit.
+func TestBlogGeneration_ConcurrentDeliveriesSaveOneBlogPost(t *testing.T) {
+	t.Parallel()
+	c := testClient(t)
+
+	tests := []struct {
+		name string
+	}{
+		{name: "two concurrent deliveries save one blog post"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := context.Background()
+
+			user := seedUserWithAccount(t, c.Store)
+			conn := seedGitHubConnection(t, c.Store, user.UserID)
+			commit := seedGitHubCommit(t, c.Store, conn.ID)
+			seedCommitCaptureOutput(t, c.Store, commit.ID, map[string]any{"uploaded": []map[string]string{}})
+
+			// Each call returns its own title, so the two blog posts never share a slug.
+			barrier := newAIBarrier(concurrentDeliveries, 10*time.Second)
+			fakeAI := &fakeAIClient{
+				barrier: barrier,
+				CreateJSONMessageFn: func(ctx context.Context, sys string, msgs []aiclient.Message, max int) (string, error) {
+					return fmt.Sprintf(`{"title": "Concurrent blog %s", "content": "# Concurrent blog\n\nBody."}`, uuid.New().String()[:8]), nil
+				},
+			}
+			blogGen := githubprocessor.NewBlogDraftGenerator(c.Store, fakeAI, nil, fakeDiffFetcher{}, observability.NewLogger())
+
+			deliveryErrors := deliverConcurrently(concurrentDeliveries, func() error {
+				return blogGen.GenerateBlogFromCommit(ctx, commit.ID)
+			})
+
+			require.GreaterOrEqual(t, barrier.Arrivals(), concurrentDeliveries, "both deliveries must reach the barrier")
+			requireOneSavedOneGuarded(t, deliveryErrors, githubprocessor.ErrBlogGuardTripped)
+			assert.Equal(t, 1, countRowsForAccount(t, c.Store, "blog_posts", user.AccountID))
+			var linkedBlogPostID *uuid.UUID
+			require.NoError(t, c.Store.GetDB().GetContext(ctx, &linkedBlogPostID,
+				`SELECT blog_post_id FROM github_commits WHERE id = $1`, commit.ID))
+			require.NotNil(t, linkedBlogPostID)
+			var blogPostCount int
+			require.NoError(t, c.Store.GetDB().GetContext(ctx, &blogPostCount,
+				`SELECT COUNT(*) FROM blog_posts WHERE id = $1 AND account_id = $2`, *linkedBlogPostID, user.AccountID))
+			assert.Equal(t, 1, blogPostCount)
+		})
+	}
+}
+
+// TestShowcaseDraft_ConcurrentDeliveriesSaveOnePost shows that two deliveries
+// of one showcase job save one post and mark the job done.
+func TestShowcaseDraft_ConcurrentDeliveriesSaveOnePost(t *testing.T) {
+	t.Parallel()
+	c := testClient(t)
+
+	tests := []struct {
+		name       string
+		wantStatus string
+	}{
+		{name: "two concurrent deliveries save one post and finish the job", wantStatus: "done"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := context.Background()
+
+			user := seedUserWithAccount(t, c.Store)
+			job, err := c.Store.CreateShowcaseJob(ctx, store.CreateShowcaseJobParams{
+				AccountID:     user.AccountID,
+				Brief:         "A dialog that traps focus",
+				ComponentName: "FocusDialog",
+				StoryIDs:      []string{"focus-dialog--default"},
+			})
+			require.NoError(t, err)
+			captureOutput, err := json.Marshal(map[string]any{
+				"uploaded": []map[string]string{
+					{"key": "captures/video-" + uuid.New().String()[:8] + ".mp4"},
+					{"key": "captures/image-" + uuid.New().String()[:8] + ".png"},
+				},
+			})
+			require.NoError(t, err)
+			require.NoError(t, c.Store.UpdateShowcaseJobCapture(ctx, job.ID, captureOutput))
+			barrier := newAIBarrier(concurrentDeliveries, 10*time.Second)
+			draftGen := newBarrierDraftGenerator(t, c, barrier)
+
+			deliveryErrors := deliverConcurrently(concurrentDeliveries, func() error {
+				return draftGen.GenerateDraftFromShowcaseJob(ctx, job.ID)
+			})
+
+			require.GreaterOrEqual(t, barrier.Arrivals(), concurrentDeliveries, "both deliveries must reach the barrier")
+			requireOneSavedOneGuarded(t, deliveryErrors, githubprocessor.ErrDraftGuardTripped)
+			assert.Equal(t, 1, countRowsForAccount(t, c.Store, "posts", user.AccountID))
+			var savedJob store.ShowcaseJobForDraft
+			savedJob, err = c.Store.GetShowcaseJobForDraft(ctx, job.ID)
+			require.NoError(t, err)
+			require.NotNil(t, savedJob.PostID)
+			assert.Equal(t, tt.wantStatus, savedJob.Status)
+			linkedPost, err := c.Store.GetPostByID(ctx, user.AccountID, *savedJob.PostID)
+			require.NoError(t, err)
+			assert.Equal(t, user.AccountID, linkedPost.AccountID)
 		})
 	}
 }

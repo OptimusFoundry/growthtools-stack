@@ -66,6 +66,11 @@ func (w *MediaUploadWorker) Process(ctx context.Context, msg kafka.EventMessage)
 		observability.Field{Key: "worker", Value: "media-uploader"},
 	)
 
+	event, err = ownerFromRow(ctx, w.store, event)
+	if err != nil {
+		return err
+	}
+
 	// Claim the row before any platform call, so a redelivery or a second
 	// consumer cannot upload the same row twice.
 	pp, claimed, err := w.store.TransitionPlatformPost(ctx, store.TransitionPlatformPostParams{

@@ -1,3 +1,5 @@
+//go:build integration
+
 // Package testenv provides the global integration-test harness.
 // It is a non-_test package so it can be imported by main_test.go and
 // the individual test files.
@@ -9,6 +11,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -25,6 +28,7 @@ import (
 
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
+	"go.uber.org/zap/zapcore"
 )
 
 // Env is the single global test harness. It holds the in-process server URL,
@@ -36,6 +40,10 @@ type Env struct {
 	// DB is a direct sqlx handle to the same Postgres instance the server uses.
 	// Use it for seeding and assertions; do not use it for application logic.
 	DB *store.Store
+
+	// Cfg and Deps are the config and the dependencies that Start built.
+	Cfg  *config.Config
+	Deps *bootstrap.Dependencies
 
 	// Mock handles — one per upstream client.
 	GoogleOAuth *mocks.GoogleOAuthMock
@@ -52,6 +60,9 @@ type Env struct {
 	// internal
 	httpServer *httptest.Server
 	jwtSecret  string
+	logger     *observability.Logger
+	logs       *logBuffer
+	workers    workerState
 }
 
 // GlobalEnv is set by Start and read by testClient() in helpers_test.go.
@@ -61,9 +72,10 @@ var GlobalEnv *Env
 // gin router, httptest.Server. Sets GlobalEnv. Must be called from TestMain.
 func Start(_ *testing.M) *Env {
 	ctx := context.Background()
-	logger := observability.NewLogger()
+	logs := &logBuffer{}
+	logger := observability.NewLoggerTo(io.MultiWriter(os.Stderr, logs), zapcore.InfoLevel)
 
-	e := &Env{}
+	e := &Env{logger: logger, logs: logs}
 
 	// Start one mock server per upstream.
 	googleOAuthMock := mocks.NewMockServer()
@@ -122,6 +134,7 @@ func Start(_ *testing.M) *Env {
 	}
 
 	e.jwtSecret = cfg.Auth.JWTSecret
+	e.Cfg = cfg
 
 	// Initialize all dependencies (clients, processors, handlers).
 	// This wires all platform clients to the mock servers via cfg.ExternalURLs.
@@ -129,6 +142,8 @@ func Start(_ *testing.M) *Env {
 	if err != nil {
 		panic(fmt.Sprintf("testenv: failed to initialize bootstrap: %v", err))
 	}
+
+	e.Deps = deps
 
 	// Build the gin router and wrap it in an httptest.Server.
 	// We call Setup() but never Start() so background workers never launch.
@@ -152,13 +167,16 @@ func Start(_ *testing.M) *Env {
 // loadEnvTestFile reads a .env-style file and sets any unset environment variables.
 // Already-set values (like mock server URLs) take precedence.
 func loadEnvTestFile(filename string) {
-	data, err := os.ReadFile(filename)
-	if err != nil {
-		// Try one directory up (when tests run from tests/ subdir).
-		data, err = os.ReadFile("../" + filename)
-		if err != nil {
-			return // Missing env.test is OK when CI exports all vars directly.
+	var data []byte
+	var err error
+	// Try the working directory and up to two parents (tests/ and tests/<pkg>/).
+	for _, prefix := range []string{"", "../", "../../"} {
+		if data, err = os.ReadFile(prefix + filename); err == nil {
+			break
 		}
+	}
+	if err != nil {
+		return // Missing env.test is OK when CI exports all vars directly.
 	}
 
 	for _, line := range splitNewlines(string(data)) {
@@ -231,6 +249,7 @@ func trimWhitespace(s string) string {
 // Stop shuts down the httptest.Server and all mock servers cleanly.
 // Must be called from TestMain after m.Run() returns.
 func (e *Env) Stop() {
+	e.stopWorkers()
 	if e.httpServer != nil {
 		e.httpServer.Close()
 	}

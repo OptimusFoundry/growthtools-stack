@@ -16,7 +16,9 @@ import (
 	"time"
 
 	"meerkat/services/core/internal/infra/store"
+	"meerkat/services/core/internal/infra/topics"
 	"meerkat/services/core/tests/testenv"
+	"meerkat/services/core/tests/testkit"
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
@@ -784,15 +786,17 @@ func TestGitHubAPI_DisconnectRepo(t *testing.T) {
 }
 
 // TestGitHubAPI_RetryCapture tests POST /api/protected/github/commits/:id/retry-capture.
-// No synchronous upstream call — publishes to Kafka (best-effort).
+// The call answers 202 while no publisher runs. A failed request never leaves
+// the commit with neither an outbox row nor a failure reason.
 func TestGitHubAPI_RetryCapture(t *testing.T) {
 	t.Parallel()
 	c := testClient(t)
 
 	tests := []struct {
-		name       string
-		setup      func(t *testing.T) (token, commitID string)
-		wantStatus int
+		name        string
+		setup       func(t *testing.T) (token, commitID string)
+		wantStatus  int
+		afterAssert func(t *testing.T, commitID uuid.UUID)
 	}{
 		{
 			name: "202 queues commit for retry",
@@ -803,6 +807,19 @@ func TestGitHubAPI_RetryCapture(t *testing.T) {
 				return u.Token, commit.ID.String()
 			},
 			wantStatus: http.StatusAccepted,
+			afterAssert: func(t *testing.T, commitID uuid.UUID) {
+				testkit.WaitFor(t, func() bool {
+					for _, row := range testenv.GlobalEnv.OutboxRowsByKey(t, commitID.String()) {
+						if row.Topic == topics.GitHubCaptureRequests {
+							return true
+						}
+					}
+					var captureFailed bool
+					err := c.Store.GetDB().GetContext(context.Background(), &captureFailed,
+						`SELECT COALESCE(capture_output->>'error', '') <> '' FROM github_commits WHERE id = $1`, commitID)
+					return err == nil && captureFailed
+				}, "a capture request row or a capture failure reason for the commit")
+			},
 		},
 		{
 			name: "400 when commit ID is not a UUID",
@@ -847,6 +864,11 @@ func TestGitHubAPI_RetryCapture(t *testing.T) {
 			resp, _ := c.Request(t, http.MethodPost,
 				"/api/protected/github/commits/"+commitIDStr+"/retry-capture", nil, token)
 			assert.Equal(t, tt.wantStatus, resp.StatusCode)
+			if tt.afterAssert != nil && resp.StatusCode == http.StatusAccepted {
+				commitID, err := uuid.Parse(commitIDStr)
+				require.NoError(t, err)
+				tt.afterAssert(t, commitID)
+			}
 		})
 	}
 }

@@ -195,7 +195,6 @@ func TestWriter_Insert_Checks(t *testing.T) {
 			err := NewWriter(mockStore, observability.NewLogger()).Insert(context.Background(), tt.event)
 
 			require.Error(t, err)
-			require.NotErrorIs(t, err, ErrNotImplemented)
 			if tt.wantIs != nil {
 				require.ErrorIs(t, err, tt.wantIs)
 			} else {

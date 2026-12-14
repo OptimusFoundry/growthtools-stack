@@ -74,6 +74,7 @@ func TestMediaUploadWorker_Process(t *testing.T) {
 			syncAdapter:  &mockAdapter{},
 		}
 		run.store.beginTx = run.txCounter.begin
+		run.store.getPlatformPostOwner = ownerReadOf(accountID, postID, "x")
 		run.claimResult = func() (store.PlatformPost, bool, error) { return claimedPP, true, nil }
 		run.store.getPostByID = func(_ context.Context, _, _ uuid.UUID) (store.Post, error) {
 			return store.Post{ID: postID, AccountID: accountID, Content: "parent content"}, nil
@@ -452,6 +453,7 @@ func newReadyNowUploadRun(t *testing.T) (*uploadRun, *MediaUploadWorker) {
 		asyncAdapter: &mockAsyncAdapter{},
 	}
 	run.store.beginTx = run.txCounter.begin
+	run.store.getPlatformPostOwner = ownerReadOf(accountID, postID, "x")
 	run.store.getPostByID = func(context.Context, uuid.UUID, uuid.UUID) (store.Post, error) {
 		return store.Post{ID: postID, AccountID: accountID, Content: "parent content"}, nil
 	}

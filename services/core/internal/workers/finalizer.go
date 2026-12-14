@@ -57,6 +57,11 @@ func (w *FinalizerWorker) Process(ctx context.Context, msg kafka.EventMessage) e
 		observability.Field{Key: "worker", Value: "finalizer"},
 	)
 
+	event, err = ownerFromRow(ctx, w.store, event)
+	if err != nil {
+		return err
+	}
+
 	// Claim before any platform call. A redelivery after the finalize
 	// already ran finds the row in another state and stops here.
 	pp, claimed, err := w.store.TransitionPlatformPost(ctx, store.TransitionPlatformPostParams{

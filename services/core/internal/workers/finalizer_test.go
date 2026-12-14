@@ -74,6 +74,7 @@ func TestFinalizerWorker_Process(t *testing.T) {
 		t.Helper()
 		run := &finalizeRun{store: &mockAsyncStore{}, adapter: &mockAsyncAdapter{}}
 		run.claimResult = func() (store.PlatformPost, bool, error) { return claimedPP, true, nil }
+		run.store.getPlatformPostOwner = ownerReadOf(accountID, postID, "x")
 		run.store.getPostByID = func(_ context.Context, _, _ uuid.UUID) (store.Post, error) {
 			return store.Post{ID: postID, AccountID: accountID}, nil
 		}
@@ -360,6 +361,7 @@ func newFinalizerForEnvelope(t *testing.T, claim func() (store.PlatformPost, boo
 	postID := uuid.New()
 	ppID := uuid.New()
 	asyncStore := &mockAsyncStore{}
+	asyncStore.getPlatformPostOwner = ownerReadOf(accountID, postID, "x")
 	adapter := &mockAsyncAdapter{}
 	asyncStore.transitionPlatformPost = func(context.Context, store.TransitionPlatformPostParams) (store.PlatformPost, bool, error) {
 		return claim()

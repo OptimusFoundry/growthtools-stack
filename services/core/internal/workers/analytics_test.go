@@ -28,6 +28,7 @@ func (a *notFoundAdapter) GetEngagement(_ context.Context, _ string, _ store.Pla
 // mockAnalyticsStore implements AnalyticsStore for testing.
 type mockAnalyticsStore struct {
 	getPlatformPostByID              func(ctx context.Context, id uuid.UUID) (store.PlatformPost, error)
+	getPlatformPostOwner             func(ctx context.Context, platformPostID uuid.UUID) (store.PlatformPostOwner, error)
 	listPlatformConnectionsByAccount func(ctx context.Context, accountID uuid.UUID) ([]store.PlatformConnection, error)
 	recordPostAnalytics              func(ctx context.Context, params store.RecordPostAnalyticsParams) (store.PostAnalytics, error)
 	markAnalyticsUnavailable         func(ctx context.Context, id uuid.UUID) error
@@ -41,6 +42,14 @@ func (m *mockAnalyticsStore) GetPlatformPostByID(ctx context.Context, id uuid.UU
 		return m.getPlatformPostByID(ctx, id)
 	}
 	return store.PlatformPost{}, nil
+}
+
+// GetPlatformPostOwner returns store.ErrNotFound unless a case sets getPlatformPostOwner.
+func (m *mockAnalyticsStore) GetPlatformPostOwner(ctx context.Context, platformPostID uuid.UUID) (store.PlatformPostOwner, error) {
+	if m.getPlatformPostOwner != nil {
+		return m.getPlatformPostOwner(ctx, platformPostID)
+	}
+	return store.PlatformPostOwner{}, store.ErrNotFound
 }
 
 func (m *mockAnalyticsStore) ListPlatformConnectionsByAccount(ctx context.Context, accountID uuid.UUID) ([]store.PlatformConnection, error) {
@@ -233,6 +242,7 @@ func TestAnalyticsWorker_Process(t *testing.T) {
 			t.Parallel()
 
 			s, adapter := tc.setup()
+			s.getPlatformPostOwner = ownerReadOf(accountID, defaultPP.PostID, "x")
 
 			var adapterToUse adapters.PlatformAdapter
 			var refresher TokenRefresher
@@ -377,6 +387,7 @@ func TestAnalyticsWorker_Process_StoreErrors(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
+			tt.store.getPlatformPostOwner = ownerReadOf(accountID, platformPost.PostID, "x")
 			registry := adapters.NewAdapterRegistry(map[string]adapters.PlatformAdapter{"x": &mockAdapter{}})
 			worker := NewAnalyticsWorker(tt.store, registry, &mockTokenRefresher{}, observability.NewLogger())
 			envelope := envelopeOf(t, "analytics.collect", accountID, AnalyticsCollectEvent{
@@ -409,6 +420,7 @@ func TestAnalyticsWorker_Process_EngagementError(t *testing.T) {
 			t.Parallel()
 
 			analyticsStore := &mockAnalyticsStore{
+				getPlatformPostOwner: ownerReadOf(accountID, uuid.Nil, "x"),
 				getPlatformPostByID: func(context.Context, uuid.UUID) (store.PlatformPost, error) {
 					return store.PlatformPost{ID: platformPostID, Platform: "x", PlatformPostID: &extID}, nil
 				},

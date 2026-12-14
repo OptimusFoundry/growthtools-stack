@@ -192,7 +192,7 @@ func TestGitHubProcessor_HandleWebhookEvent(t *testing.T) {
 			mockStore := NewMockGitHubStore(ctrl)
 			tt.mocks(mockStore)
 
-			proc := New(mockStore, testWebhookSecret, logger)
+			proc := New(mockStore, nil, testWebhookSecret, logger)
 			sig := tt.sigFn(tt.payload)
 			err := proc.HandleWebhookEvent(context.Background(), tt.deliveryID, tt.eventType, tt.payload, sig)
 
@@ -257,7 +257,7 @@ func TestGitHubProcessor_GetConnection(t *testing.T) {
 			mockStore := NewMockGitHubStore(ctrl)
 			tt.mocks(mockStore)
 
-			proc := New(mockStore, testWebhookSecret, logger)
+			proc := New(mockStore, nil, testWebhookSecret, logger)
 			conn, err := proc.GetConnection(context.Background(), userID)
 
 			if tt.wantErr != nil {
@@ -630,7 +630,7 @@ func TestGitHubProcessor_ListRecentCommits(t *testing.T) {
 			mockStore := NewMockGitHubStore(ctrl)
 			tt.mocks(mockStore)
 
-			proc := New(mockStore, testWebhookSecret, logger)
+			proc := New(mockStore, nil, testWebhookSecret, logger)
 			commits, total, err := proc.ListRecentCommits(context.Background(), userID, 10, 20)
 
 			if tt.wantErr != nil {
@@ -693,7 +693,7 @@ func TestGitHubProcessor_GetCommit(t *testing.T) {
 			mockStore := NewMockGitHubStore(ctrl)
 			tt.mocks(mockStore)
 
-			proc := New(mockStore, testWebhookSecret, logger)
+			proc := New(mockStore, nil, testWebhookSecret, logger)
 			got, err := proc.GetCommit(context.Background(), userID, commitID)
 
 			if tt.wantErr != nil {
@@ -819,7 +819,7 @@ func TestGitHubProcessor_GetCommit_RewritesCaptureURLs(t *testing.T) {
 			mockStore.EXPECT().GetGitHubCommitByIDForUser(gomock.Any(), userID, commitID).
 				Return(store.GitHubCommit{ID: commitID, CaptureOutput: tt.output(t)}, nil)
 
-			proc := New(mockStore, testWebhookSecret, logger)
+			proc := New(mockStore, nil, testWebhookSecret, logger)
 			proc.SetURLSigner(mockSigner)
 
 			got, err := proc.GetCommit(context.Background(), userID, commitID)

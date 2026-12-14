@@ -21,9 +21,6 @@ import (
 	"meerkat/services/core/internal/infra/topics"
 )
 
-// ErrNotImplemented marks a stub that the builder has yet to fill.
-var ErrNotImplemented = errors.New("not implemented")
-
 // MaxEventBytes is the size limit of one marshalled event message.
 const MaxEventBytes = 1_000_000
 
@@ -91,7 +88,7 @@ func (w *Writer) Insert(ctx context.Context, events ...Event) error {
 	if err != nil {
 		return fmt.Errorf("begin outbox tx: %w", err)
 	}
-	defer func() { _ = tx.Rollback() }()
+	defer tx.Rollback()
 
 	for _, row := range rows {
 		rowCtx := observability.WithFields(txCtx,

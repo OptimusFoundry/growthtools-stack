@@ -2,10 +2,12 @@ package bootstrap
 
 import (
 	"context"
+	"reflect"
 	"testing"
 
 	"meerkat/platform/observability"
 	platformmetrics "meerkat/platform/observability/metrics"
+	platformworkers "meerkat/platform/workers"
 	coremetrics "meerkat/services/core/internal/infra/observability/metrics"
 	"meerkat/services/core/internal/infra/store"
 	"meerkat/services/core/internal/infra/topics"
@@ -57,13 +59,26 @@ func TestConsumerTable_Entries(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			specs := consumerTable(newConsumerProcessorsFixture())
+			processorsFixture := newConsumerProcessorsFixture()
+			wantProcessors := []platformworkers.EventProcessor{
+				processorsFixture.dispatch,
+				processorsFixture.mediaUpload,
+				processorsFixture.finalizer,
+				processorsFixture.captureResult,
+				processorsFixture.draft,
+				processorsFixture.blog,
+				processorsFixture.showcaseDraft,
+				processorsFixture.analytics,
+			}
+			specs := consumerTable(processorsFixture)
 
 			require.Len(t, specs, len(tt.wantEntries))
+			require.Len(t, wantProcessors, len(tt.wantEntries))
 			seenGroups := make(map[string]struct{}, len(specs))
 			for i, spec := range specs {
 				want := tt.wantEntries[i]
 				group := groupFor(spec.Topic, spec.Purpose)
+				assert.Same(t, wantProcessors[i], spec.Processor, "worker of %s", group)
 				assert.Equal(t, want.topic, spec.Topic)
 				assert.Equal(t, want.purpose, spec.Purpose)
 				assert.Equal(t, want.group, group)
@@ -117,13 +132,17 @@ func TestConsumerTable_CaptureResultHook(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			specs := consumerTable(newConsumerProcessorsFixture())
+			processorsFixture := newConsumerProcessorsFixture()
+			specs := consumerTable(processorsFixture)
+			wantHook := reflect.ValueOf(processorsFixture.captureResult.OnExhausted).Pointer()
 
 			require.Len(t, specs, tt.wantEntries)
 			hooked := 0
 			for _, spec := range specs {
 				if spec.Topic == tt.hookedTopic {
-					assert.NotNil(t, spec.OnExhausted, "hook of %s", spec.Topic)
+					require.NotNil(t, spec.OnExhausted, "hook of %s", spec.Topic)
+					assert.Equal(t, wantHook, reflect.ValueOf(spec.OnExhausted).Pointer(), "hook of %s is the capture-result OnExhausted", spec.Topic)
+					assert.Same(t, processorsFixture.captureResult, spec.Processor)
 					hooked++
 					continue
 				}

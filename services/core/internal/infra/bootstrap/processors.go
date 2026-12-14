@@ -143,9 +143,9 @@ func buildProcessors(cfg *config.Config, logger *observability.Logger, s *store.
 		p.media.SetURLSigner(cl.urlSigner)
 	}
 
-	// GitHub integration — the capture pipeline is fully async over Kafka:
-	// webhook writes commits, publishes meerkat.github-capture-requests, returns 200;
-	// capture-worker consumes and publishes meerkat.github-capture-results; a worker
+	// GitHub integration — the capture pipeline is fully async over the outbox:
+	// webhook writes commits, inserts a capture request event, returns 200;
+	// capture-worker consumes it and publishes a capture result; a worker
 	// below reads results and updates commit rows.
 	p.github = githubProcessor.NewWithOAuth(
 		s,

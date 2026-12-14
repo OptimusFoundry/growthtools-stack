@@ -33,6 +33,37 @@ func (m *mockShowcaseDraftGenerator) GenerateDraftFromShowcaseJob(ctx context.Co
 	return nil
 }
 
+func TestShowcaseDraft_GuardTrippedIsSkip(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name        string
+		generateErr error
+	}{
+		{
+			name:        "a tripped guard is a skip that wraps ErrAlreadyDone",
+			generateErr: fmt.Errorf("generate: %w", githubProcessor.ErrDraftGuardTripped),
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			generator := &mockShowcaseDraftGenerator{
+				generateFn: func(context.Context, uuid.UUID) error { return tt.generateErr },
+			}
+			worker := NewShowcaseDraftGeneratorWorker(generator, observability.NewLogger())
+			envelope := envelopeOf(t, "showcase.draft.generate", uuid.New(), ShowcaseDraftGenerateEvent{JobID: uuid.New()})
+
+			err := worker.Process(tracedContext(t), envelope)
+
+			require.ErrorIs(t, err, consume.ErrAlreadyDone)
+			require.ErrorIs(t, err, githubProcessor.ErrDraftGuardTripped)
+		})
+	}
+}
+
 func TestShowcaseDraftGeneratorWorker_Process(t *testing.T) {
 	t.Parallel()
 

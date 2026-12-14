@@ -173,9 +173,11 @@ func (p *GitHubProcessor) SetStorybookClient(c StorybookClient) {
 	p.storybookClient = c
 }
 
-func New(store GitHubStore, webhookSecret string, logger *observability.Logger) GitHubProcessor {
+// New creates a GitHubProcessor without OAuth. outboxWriter receives each capture request.
+func New(store GitHubStore, outboxWriter OutboxWriter, webhookSecret string, logger *observability.Logger) GitHubProcessor {
 	return GitHubProcessor{
 		store:         store,
+		outbox:        outboxWriter,
 		webhookSecret: webhookSecret,
 		oauthStates:   &sync.Map{},
 		logger:        logger,

@@ -321,12 +321,7 @@ func (p *PostProcessor) PublishPost(ctx context.Context, accountID, postID uuid.
 		p.logger.Error(ctx, "failed to begin publish transaction", err)
 		return ErrFailedUpdatePost
 	}
-	committed := false
-	defer func() {
-		if !committed {
-			_ = tx.Rollback()
-		}
-	}()
+	defer tx.Rollback()
 
 	// Only create platform_posts for platforms that don't already exist (saveDraft creates them with content)
 	existing, err := p.store.GetPlatformPostsByPostID(txCtx, postID)
@@ -369,7 +364,6 @@ func (p *PostProcessor) PublishPost(ctx context.Context, accountID, postID uuid.
 		p.logger.Error(ctx, "failed to commit publish transaction", err)
 		return ErrFailedUpdatePost
 	}
-	committed = true
 
 	return nil
 }
@@ -662,12 +656,7 @@ func (p *PostProcessor) RetryFailedPlatformPosts(ctx context.Context, accountID,
 		p.logger.Error(ctx, "failed to begin retry transaction", err)
 		return ErrFailedRetryPost
 	}
-	committed := false
-	defer func() {
-		if !committed {
-			_ = tx.Rollback()
-		}
-	}()
+	defer tx.Rollback()
 
 	if err := p.store.ResetPlatformPostsForRetry(txCtx, postID); err != nil {
 		p.logger.Error(ctx, "failed to reset platform posts for retry", err)
@@ -699,7 +688,6 @@ func (p *PostProcessor) RetryFailedPlatformPosts(ctx context.Context, accountID,
 		p.logger.Error(ctx, "failed to commit retry transaction", err)
 		return ErrFailedRetryPost
 	}
-	committed = true
 
 	return nil
 }

@@ -30,6 +30,7 @@ type mockPublishStore struct {
 	getMediaByIDs                    func(ctx context.Context, ids []uuid.UUID) ([]store.Media, error)
 	claimPlatformPostForPublishing   func(ctx context.Context, id uuid.UUID) (bool, error)
 	failPlatformPost                 func(ctx context.Context, params store.FailPlatformPostParams) (bool, error)
+	getPlatformPostOwner             func(ctx context.Context, platformPostID uuid.UUID) (store.PlatformPostOwner, error)
 
 	// Track calls for assertions
 	updatePlatformPostStatusCalls []updatePlatformPostStatusCall
@@ -48,6 +49,21 @@ func (m *mockPublishStore) FailPlatformPost(ctx context.Context, params store.Fa
 		return m.failPlatformPost(ctx, params)
 	}
 	return true, nil
+}
+
+// ownerReadOf builds a platform post owner read that returns one fixed row.
+func ownerReadOf(accountID, postID uuid.UUID, platform string) func(context.Context, uuid.UUID) (store.PlatformPostOwner, error) {
+	return func(context.Context, uuid.UUID) (store.PlatformPostOwner, error) {
+		return store.PlatformPostOwner{AccountID: accountID, PostID: postID, Platform: platform}, nil
+	}
+}
+
+// GetPlatformPostOwner returns store.ErrNotFound unless a case sets getPlatformPostOwner.
+func (m *mockPublishStore) GetPlatformPostOwner(ctx context.Context, platformPostID uuid.UUID) (store.PlatformPostOwner, error) {
+	if m.getPlatformPostOwner != nil {
+		return m.getPlatformPostOwner(ctx, platformPostID)
+	}
+	return store.PlatformPostOwner{}, store.ErrNotFound
 }
 
 func (m *mockPublishStore) ClaimPlatformPostForPublishing(ctx context.Context, id uuid.UUID) (bool, error) {

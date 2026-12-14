@@ -5,6 +5,7 @@ import (
 
 	"meerkat/platform/kafka"
 	"meerkat/platform/observability"
+	githubProcessor "meerkat/services/core/internal/github/processor"
 	"meerkat/services/core/internal/workers/consume"
 
 	"github.com/google/uuid"
@@ -40,7 +41,7 @@ func (w *ShowcaseDraftGeneratorWorker) Process(ctx context.Context, msg kafka.Ev
 		observability.Field{Key: "job_id", Value: event.JobID.String()},
 	)
 	err = w.generator.GenerateDraftFromShowcaseJob(ctx, event.JobID)
-	return generationResult(ctx, w.logger, err, nil)
+	return generationResult(ctx, w.logger, err, githubProcessor.ErrDraftGuardTripped)
 }
 
 // Name reports the worker name for the manager's log lines.

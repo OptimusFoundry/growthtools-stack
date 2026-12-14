@@ -156,7 +156,7 @@ func TestPostProcessor_GetPost(t *testing.T) {
             ctrl := gomock.NewController(t)
             m := NewMockPostStore(ctrl)
             tt.mock(m)
-            proc := New(m, NewMockEventPublisher(ctrl), logger)
+            proc := New(m, NewMockOutboxWriter(ctrl), logger)
 
             _, err := proc.GetPost(context.Background(), accountID, postID)
             if tt.wantErr != nil {
@@ -172,6 +172,8 @@ func TestPostProcessor_GetPost(t *testing.T) {
 Handler tests follow the same table pattern but fire an HTTP request through the Gin router and assert the status code + JSON body shape.
 
 ## Level 3: Integration Tests (in-process server)
+
+Topic names are constants in every environment, so integration packages run in series with `-p 1`, and each test uses new IDs.
 
 **The entire server boots in-process inside the test binary** — no Docker server image, no OS port binding. The test talks to an `httptest.Server` wrapping the real Gin router, backed by the real Postgres from the test stack. Build tag `//go:build integration`.
 
