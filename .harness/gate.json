@@ -4,10 +4,33 @@
       "workflow": ".github/workflows/meerkat-server.yml",
       "paths": [
         "services/",
+        "platform/",
         "database/",
+        "go.work",
+        "go.work.sum",
         "docker-compose.yml"
       ],
       "steps": [
+        {
+          "name": "platform-vet",
+          "run": [
+            "go",
+            "vet",
+            "./..."
+          ],
+          "dir": "platform"
+        },
+        {
+          "name": "platform-test",
+          "run": [
+            "go",
+            "test",
+            "-race",
+            "-short",
+            "./..."
+          ],
+          "dir": "platform"
+        },
         {
           "name": "test",
           "run": [

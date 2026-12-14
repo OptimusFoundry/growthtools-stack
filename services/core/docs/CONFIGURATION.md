@@ -59,8 +59,8 @@ go test -race -short ./...   # Fast check before pushing
 # Start supporting services (DB, Kafka)
 make dev-up
 
-# Build server image
-docker build -t base-server .
+# Build server image. Run it from the repo root, because the image also holds platform/.
+docker build -t base-server -f services/core/Dockerfile .
 
 # Run with compose (full stack)
 docker-compose -f docker-compose.services.yml up

@@ -1,6 +1,8 @@
 ```
 growth-tools/
 ├── services/core/       # Go API and background workers; the Go module is `meerkat/services/core`
+├── platform/            # Shared Go infra; the Go module is `meerkat/platform`
+├── go.work              # Joins `platform/` and `services/core/`
 ├── database/            # Flyway migrations and the migrator image
 ├── webapp/              # Vite + React 19 + TanStack Router SPA
 ├── capture-worker/      # Node worker that records product videos with Playwright

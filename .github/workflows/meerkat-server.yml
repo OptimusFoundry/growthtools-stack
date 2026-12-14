@@ -10,7 +10,11 @@ on:
     branches: [ "main" ]
     paths:
       - 'services/**'
+      - 'platform/**'
       - 'database/**'
+      - 'go.work'
+      - 'go.work.sum'
+      - '.dockerignore'
       - 'docker-compose.yml'
       - '.github/workflows/meerkat-server.yml'
 
@@ -52,11 +56,19 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v6
         with:
-          go-version: '1.25'
+          go-version: '1.27'
           cache: true
-          cache-dependency-path: services/core/go.sum
+          cache-dependency-path: |
+            services/core/go.sum
+            platform/go.sum
       - name: Install dependencies
         run: go mod download
+      - name: Vet platform
+        working-directory: platform
+        run: go vet ./...
+      - name: Unit tests + race detector (platform)
+        working-directory: platform
+        run: go test -race -short ./...
       - name: Unit tests + race detector
         run: go test -race -short ./...
 
@@ -72,9 +84,11 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v6
         with:
-          go-version: '1.25'
+          go-version: '1.27'
           cache: true
-          cache-dependency-path: services/core/go.sum
+          cache-dependency-path: |
+            services/core/go.sum
+            platform/go.sum
 
       # Cache the compose base images (postgres / kafka / flyway) as a tarball.
       # Key is the hash of docker-compose.test.yml — invalidates only when a
@@ -167,11 +181,12 @@ jobs:
       # starts warm even on Dockerfile tweaks. arm64-only — ECS hosts are
       # Graviton (t4g).
       - name: Build and push API image
+        working-directory: .
         env:
           REGISTRY: ${{ steps.login-ecr.outputs.registry }}
         run: |
           docker buildx build \
-            --file Dockerfile \
+            --file services/core/Dockerfile \
             --platform linux/arm64 \
             --tag "$REGISTRY/$ECR_REPOSITORY:${{ github.sha }}" \
             --tag "$REGISTRY/$ECR_REPOSITORY:latest" \

@@ -21,6 +21,7 @@ Handler → Processor → Store (three-layer DI, all constructor-injected)
 - **Handler** (`internal/{feature}/handler/`): HTTP in/out only. `ShouldBindJSON` for validation. `handleError` method maps processor errors to `apierrors` responses.
 - **Processor** (`internal/{feature}/processor/`): Business logic. Defines a minimal store interface. Package-level `ErrXxx` variables. Enriches context before logging.
 - **Store** (`internal/infra/store/`): sqlx DB ops. Pointer receivers. SQL constants. Soft deletes (`deleted_at IS NULL`). `make([]T, 0)` for list results.
+- **Platform** (`../../platform/`, module `meerkat/platform`): generic infra shared by services. Core does not import it yet. See [platform/AGENTS.md](../../platform/AGENTS.md).
 
 ## Key Rules
 
