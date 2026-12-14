@@ -1,6 +1,6 @@
 # Kafka reference
 
-Core does not publish to Kafka from a request or a worker. A publish site writes an event row to the outbox table, in the same transaction as its state change. A publisher in `platform/outbox` reads the rows, sends them to Kafka and deletes them. A consumer table in `internal/infra/bootstrap` reads the topics. The config variable is `EVENTS_BROKERS`, a comma separated broker list. Core has no consumer group variable, because each group name is a constant.
+Core does not publish to Kafka from a request or a worker. A publish site writes an event row to the outbox table, in the same transaction as its state change. A publisher in `platform/outbox` reads the rows, sends them to Kafka and sets `published_at`. The purge worker in `internal/outbox` runs each hour and deletes the rows that were sent more than 7 days ago. A consumer table in `internal/infra/bootstrap` reads the topics. The config variable is `EVENTS_BROKERS`, a comma separated broker list. Core has no consumer group variable, because each group name is a constant.
 
 ## Topics
 
@@ -46,6 +46,6 @@ The topic constants are in `internal/infra/topics`. A group name is permanent, b
 
 ## Start and stop order
 
-The start order is: the topic loop first, which creates the nine topics and waits 5 seconds after a failed try, and then the consumers and the publisher. `Dependencies.Components()` gives them in this order.
+The start order is: the topic loop first, which creates the nine topics, and then the consumers and the publisher. `Dependencies.Components()` gives them in this order. One try of the topic loop asks the broker for up to 30 seconds for each topic. After a failed try, the loop waits 5 seconds and starts again. HTTP does not wait for the topics.
 
 The stop order is: HTTP in 5 seconds, then the worker context is canceled and the consumers stop in parallel in 10 seconds, then the publisher in 5 seconds, then the cleanup in 7 seconds. The worst case is 27 seconds of the 30 that ECS gives. The publisher has its own context, because it stops after the consumers. A later step runs also when an earlier step fails.
