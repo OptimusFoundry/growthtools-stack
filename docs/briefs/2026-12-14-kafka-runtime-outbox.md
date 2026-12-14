@@ -15,19 +15,18 @@ The consumer commits the offset also when the handler returns an error, so a tem
 
 ## Scope
 
-The work ships as three PRs, in this order. Each PR is live in production before the next one merges.
+The work ships as one PR that moves `capture-worker` and core to the new topics and removes the old path. The design splits this step into three deploys, so that the service has no downtime. Meerkat has one user, who accepts downtime, so no version reads the old and the new topics side by side. A lost event is still a fault.
 
-### PR 1: capture-worker reads both request topics
+### capture-worker
 
-- `capture-worker` consumes `github.capture.requests` (flat format) and `meerkat.github-capture-requests` (envelope). It keeps the consumer group `capture-worker`.
-- It replies on the results topic that matches the request, in the same format: `github.capture.results` (flat) or `meerkat.github-capture-results` (envelope). The message key stays the commit ID or job ID.
+- `capture-worker` consumes only `meerkat.github-capture-requests` and replies only on `meerkat.github-capture-results`. Both topics hold envelopes. It keeps the consumer group `capture-worker`. The message key stays the commit ID or job ID.
 - It creates the two new topics with 3 partitions at startup. The kafkajs default is 1 partition, and core does not alter a topic that exists.
-- It runs one capture at a time across all topics and partitions, as today.
+- It runs one capture at a time across all partitions, as today.
 - A malformed envelope is logged and skipped.
 - If the send of a result fails, the worker retries only the send, for about 5 minutes. Then it logs the error and continues. It does not run the capture again.
 - The gate and the CI workflow run the `capture-worker` tests. Today they run only a type check.
 
-### PR 2: the outbox, the new topics and the consumer table in core
+### Core: the outbox, the new topics and the consumer table
 
 **Outbox**
 
@@ -70,8 +69,8 @@ The work ships as three PRs, in this order. Each PR is live in production before
 | `github.event` | none. The topic has no producer, so its worker goes away. |
 
 - Each new consumer is one entry in a consumer table, with `Workers: 1` and the group `<topic>.<purpose>`.
-- The old consumers keep the old client, the old group and the flat format. Both consumers of one event call the same processor, and that processor writes only to the new topics.
-- No code in core sends to an old topic after this PR.
+- A new consumer group starts at the earliest message, so an event that is sent before the first consumer joins is still read.
+- The generators save the draft or blog post and its link in one transaction, and only if no link exists yet. Two deliveries of one event can make two AI calls, but they save one output.
 
 **Retry wrapper in `services/core`**
 
@@ -81,10 +80,9 @@ The work ships as three PRs, in this order. Each PR is live in production before
 - Draft, blog and showcase generation is not retried after an AI failure, as today.
 - A failure after a claim is not a temporary error. The normal retry of the publishing rows applies.
 
-### PR 3: remove the old path
+### Removal of the old path
 
 - Remove the old consumers, the old client in `internal/infra/clients/kafka` and the variable for the old consumer group.
-- `capture-worker` consumes and creates only the new topics.
 - A person deletes the old topics after the deploy. The PR does not delete them.
 
 ### Out
@@ -97,39 +95,36 @@ The work ships as three PRs, in this order. Each PR is live in production before
 ## Constraints
 
 - A merge deploys to production. The user approves each merge.
-- PR 2 merges only when the `capture-worker` deploy of PR 1 is live. PR 3 merges only when no group has unread messages on an old topic.
-- A rolling deploy runs the old and the new core at the same time. The old core can still write to the old topics during that time.
-- If PR 2 is reverted, unsent outbox rows and events on the new topics wait until core returns. The migration stays, and the old core works with the extra table.
+- The PR merges only when no group has unread messages on an old topic, no capture or publish is in progress, and no scheduled post is due during the deploy. Nothing reads the old topics after the deploy.
+- The deploys of core and `capture-worker` can finish in either order. Events on the new topics wait until their consumer is up.
+- If the PR is reverted, both services return to the old topics. Unsent outbox rows and events on the new topics wait until the new version returns. The migration stays, and the old core works with the extra table.
 - The outbox needs an account ID and a trace ID for each row. Some events carry no account ID today, and the tickers run without a request.
 - A capture request holds at most 40,000 bytes of the diff, but the commit message and the story fields have no limit. A message that is larger than the limit of the broker must not be retried forever.
 - If a capture request is not stored, `capture_requested_at` stays set with no result, and the UI shows "processing" forever. This fault exists today.
 - `platform/bootstrap.Start` stops the boot if it cannot create the topics. Today core starts without a broker. If the broker is down at boot, core must still serve HTTP, and the topics must exist before a consumer reads them.
-- The API task has a hard limit of 128 MB. PR 2 runs the old and the new consumers together, so measure the memory with all consumers before the merge.
+- The API task has a hard limit of 128 MB. The new consumers and the outbox publisher run in it, so measure the memory before the merge.
 - The broker is shared with other products. Do not change a topic or a group that does not belong to Meerkat.
 
 ## Acceptance checks
 
-PR 1:
+`capture-worker`:
 
-- [ ] AC1: A flat request on the old topic gets a flat result on the old results topic. An envelope on the new topic gets an envelope on the new results topic.
-- [ ] AC2: Two requests, one on each topic, never run at the same time.
+- [ ] AC1: An envelope on the new request topic gets an envelope on the new results topic.
+- [ ] AC2: Two requests on different partitions never run at the same time.
 - [ ] AC3: After a start on an empty broker, both new topics exist with 3 partitions.
 
-PR 2:
+Core:
 
 - [ ] AC4: For each publish site with a state change, a test shows that a failed insert rolls back the state change, and that a rollback sends no event.
 - [ ] AC5: An integration test on real Kafka publishes a post through the new topics with fake platforms, from the API call to `published`.
 - [ ] AC6: An integration test sends the same event two times, and the platform gets one post.
 - [ ] AC7: A handler that fails and then succeeds completes its work. A handler that always fails is called 3 times, logs the event ID and increments the metric, and the next event on the partition is processed.
 - [ ] AC8: A malformed message and an envelope with empty data are skipped with no retry and no state change.
-- [ ] AC9: A flat message on each old topic is still processed, and its follow-up event goes to the new topic.
+- [ ] AC9: Two deliveries of one draft, blog or showcase event at the same time save one output.
 - [ ] AC10: If the broker is down, a publish request succeeds and its row stays in the outbox. When the broker returns, the event is sent.
 - [ ] AC11: A sent row older than 7 days is deleted. A newer sent row and an old unsent row stay.
-- [ ] AC12: If a capture request is larger than the message limit, or its outbox insert fails, the commit shows the failure with a reason and the user can start the capture again. No row that can never be sent stays in the outbox.
+- [ ] AC12: The commit shows the failure with a reason, and the user can start the capture again, in each of these cases: the capture request is larger than the message limit, its outbox insert fails, the GitHub connection does not load, the README fetch fails, the README has no app URL, or core fails to save the capture result after 3 tries. No row that can never be sent stays in the outbox.
 - [ ] AC13: If the broker is down at boot, core serves `/health`, and the consumers start when the broker returns.
+- [ ] AC14: No code in core or `capture-worker` names an old topic, and the old client package does not exist.
 
-PR 3:
-
-- [ ] AC14: No code names an old topic, and the old client package does not exist.
-
-After the deploy of PR 2, the user publishes one scheduled test post, and we follow it in the log group `api-logs`.
+After the deploy, the user publishes one scheduled test post, and we follow it in the log group `api-logs`.
