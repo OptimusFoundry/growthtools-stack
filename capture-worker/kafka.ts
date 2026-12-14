@@ -1,8 +1,9 @@
 // Kafka bridge for the capture-worker.
 //
-// Consumes github.capture.requests (written by base-server's webhook path),
-// runs the Playwright capture + S3 upload, and publishes a matching message
-// on github.capture.results for base-server's CaptureResultWorker to persist.
+// Consumes meerkat.github-capture-requests (envelopes written by core's
+// outbox publisher), runs the Playwright capture + S3 upload, and publishes
+// an envelope on meerkat.github-capture-results for core's capture result
+// consumer to persist.
 //
 // The HTTP /capture endpoint in server.ts stays around for manual local
 // testing; in production the Kafka path is the one that actually runs.
@@ -16,45 +17,24 @@
 import { Admin, Consumer, Kafka, Producer } from "kafkajs";
 import { runCapture, uploadCommitArtifacts } from "./capture.ts";
 import type { CaptureOutput } from "./capture.ts";
+import {
+	TOPIC_REQUESTS,
+	TOPIC_RESULTS,
+	buildResultMessage,
+	parseCaptureRequest,
+	sendWithRetry,
+	topicsToCreate,
+} from "./kafka-logic.ts";
+import type { CaptureOutcome } from "./kafka-logic.ts";
 import { runStorybookCapture } from "./storybook.ts";
-
-const TOPIC_REQUESTS = "github.capture.requests";
-const TOPIC_RESULTS = "github.capture.results";
-
-interface CaptureRequestMessage {
-	commit_id: string;
-	sha: string;
-	owner: string;
-	repo: string;
-	message: string;
-	/** Unified diff fetched server-side via the GitHub API. May be empty. */
-	diff?: string;
-	app_url?: string;
-	/** If true, the worker runs the explore pass before recording. */
-	two_pass?: boolean;
-	/** Non-empty ⇒ direct-navigate Storybook capture instead of login+explore. */
-	story_ids?: string[];
-	/** Base URL for `{storybook_url}/iframe.html?id=...`. */
-	storybook_url?: string;
-	/** storyID → component name, used to name the uploaded screenshot files. */
-	story_components?: Record<string, string>;
-}
-
-interface CaptureResultMessage {
-	commit_id: string;
-	sha: string;
-	success: boolean;
-	step_count?: number;
-	capture_dir?: string;
-	uploaded?: { key: string; url?: string }[];
-	error?: string;
-}
 
 export interface KafkaBridge {
 	stop: () => Promise<void>;
 }
 
-export async function startKafkaBridge(): Promise<KafkaBridge | null> {
+export async function startKafkaBridge(
+	shouldStop: () => boolean,
+): Promise<KafkaBridge | null> {
 	const brokers = (process.env.KAFKA_BROKERS ?? "")
 		.split(",")
 		.map((s) => s.trim())
@@ -82,7 +62,7 @@ export async function startKafkaBridge(): Promise<KafkaBridge | null> {
 	const admin: Admin = kafka.admin();
 	await admin.connect();
 	await admin.createTopics({
-		topics: [{ topic: TOPIC_REQUESTS }, { topic: TOPIC_RESULTS }],
+		topics: topicsToCreate(),
 		waitForLeaders: true,
 	});
 	await admin.disconnect();
@@ -111,24 +91,26 @@ export async function startKafkaBridge(): Promise<KafkaBridge | null> {
 	await consumer.connect();
 	await consumer.subscribe({ topic: TOPIC_REQUESTS, fromBeginning: true });
 
-	console.log(`[kafka] bridge up — group=${groupId} brokers=${brokers.join(",")}`);
+	console.log(
+		`[kafka] bridge up — group=${groupId} brokers=${brokers.join(",")} requests=${TOPIC_REQUESTS} results=${TOPIC_RESULTS}`,
+	);
 
 	await consumer.run({
-		// One capture at a time per partition; Playwright is heavyweight
-		// and the host is memory-constrained.
-		eachMessage: async ({ message, heartbeat }) => {
-			const raw = message.value?.toString();
-			if (!raw) return;
-
-			let request: CaptureRequestMessage;
-			try {
-				request = JSON.parse(raw) as CaptureRequestMessage;
-			} catch (err) {
-				console.error("[kafka] failed to parse capture request", err);
+		// partitionsConsumedConcurrently stays at its default of 1: one capture
+		// at a time across all partitions. Playwright is heavyweight and the
+		// host is memory-constrained.
+		eachMessage: async ({ topic, partition, message, heartbeat }) => {
+			const parsed = parseCaptureRequest(message.value, message.headers);
+			if (!parsed.ok) {
+				// Returning commits the offset; a malformed request can never succeed.
+				console.error(
+					`[kafka] skipping malformed capture request: ${parsed.reason} topic=${topic} partition=${partition} offset=${message.offset}`,
+				);
 				return;
 			}
+			const { request, meta } = parsed;
 
-			const commitLog = `${request.owner}/${request.repo}@${request.sha.slice(0, 7)}`;
+			const commitLog = `${request.owner ?? ""}/${request.repo ?? ""}@${request.sha.slice(0, 7)}`;
 			const diffSize = request.diff?.length ?? 0;
 			console.log(
 				`[kafka] capture start ${commitLog} commit_id=${request.commit_id} diff_chars=${diffSize} two_pass=${request.two_pass === true} app_url=${request.app_url ?? "(default)"}`,
@@ -145,80 +127,98 @@ export async function startKafkaBridge(): Promise<KafkaBridge | null> {
 				});
 			}, 10_000);
 
-			const result: CaptureResultMessage = {
-				commit_id: request.commit_id,
-				sha: request.sha,
-				success: false,
-			};
-
 			try {
-				let output: CaptureOutput;
-				if (request.story_ids && request.story_ids.length > 0) {
-					output = await runStorybookCapture({
-						commit: request.sha,
-						storybookUrl: request.storybook_url ?? "",
-						storyIds: request.story_ids,
-						storyComponents: request.story_components,
-					});
-				} else {
-					const appUrl = request.app_url || defaultAppUrl;
-					if (!appUrl || !defaultEmail || !defaultPassword) {
-						throw new Error(
-							"missing app_url / demo credentials — set APP_URL, APP_EMAIL, APP_PASSWORD or pass app_url in the request",
-						);
-					}
-					output = await runCapture({
-						commit: request.sha,
-						appUrl,
-						email: defaultEmail,
-						password: defaultPassword,
-						goal: request.message,
-						summary: request.message,
-						diff: request.diff ?? "",
-						twoPass: request.two_pass === true,
-					});
-				}
-				result.success = true;
-				result.step_count = output.stepCount;
-				result.capture_dir = output.captureDir;
-				result.uploaded = output.uploaded;
-				console.log(
-					`[kafka] capture ok ${commitLog} steps=${output.stepCount} uploads=${output.uploaded.length}`,
-				);
-			} catch (err) {
-				result.error = err instanceof Error ? err.message : String(err);
-				console.error(`[kafka] capture failed ${commitLog}:`, result.error);
-				// Best-effort upload of whatever the agent wrote before the
-				// throw — plan.json, partial transcripts, explore screenshots.
-				// Without this, failed runs leave no artifacts behind because
-				// the success path (runCapture) never reaches its upload step.
+				const result: CaptureOutcome = { success: false };
+
 				try {
-					const salvaged = await uploadCommitArtifacts(request.sha);
-					if (salvaged.length > 0) {
-						result.uploaded = salvaged;
-						console.log(
-							`[kafka] salvaged ${salvaged.length} artifact(s) from failed run ${commitLog}`,
+					let output: CaptureOutput;
+					if (request.story_ids && request.story_ids.length > 0) {
+						output = await runStorybookCapture({
+							commit: request.sha,
+							storybookUrl: request.storybook_url ?? "",
+							storyIds: request.story_ids,
+							storyComponents: request.story_components,
+						});
+					} else {
+						const appUrl = request.app_url || defaultAppUrl;
+						if (!appUrl || !defaultEmail || !defaultPassword) {
+							throw new Error(
+								"missing app_url / demo credentials — set APP_URL, APP_EMAIL, APP_PASSWORD or pass app_url in the request",
+							);
+						}
+						output = await runCapture({
+							commit: request.sha,
+							appUrl,
+							email: defaultEmail,
+							password: defaultPassword,
+							goal: request.message,
+							summary: request.message,
+							diff: request.diff ?? "",
+							twoPass: request.two_pass === true,
+						});
+					}
+					result.success = true;
+					result.step_count = output.stepCount;
+					result.capture_dir = output.captureDir;
+					result.uploaded = output.uploaded;
+					console.log(
+						`[kafka] capture ok ${commitLog} steps=${output.stepCount} uploads=${output.uploaded.length}`,
+					);
+				} catch (err) {
+					result.error = err instanceof Error ? err.message : String(err);
+					console.error(`[kafka] capture failed ${commitLog}:`, result.error);
+					// Best-effort upload of whatever the agent wrote before the
+					// throw — plan.json, partial transcripts, explore screenshots.
+					// Without this, failed runs leave no artifacts behind because
+					// the success path (runCapture) never reaches its upload step.
+					try {
+						const salvaged = await uploadCommitArtifacts(request.sha);
+						if (salvaged.length > 0) {
+							result.uploaded = salvaged;
+							console.log(
+								`[kafka] salvaged ${salvaged.length} artifact(s) from failed run ${commitLog}`,
+							);
+						}
+					} catch (uploadErr) {
+						console.error(
+							`[kafka] failed to salvage artifacts for ${commitLog}:`,
+							uploadErr,
 						);
 					}
-				} catch (uploadErr) {
+				}
+
+				const outgoing = buildResultMessage(request, meta, result);
+				const outcome = await sendWithRetry({
+					message: outgoing,
+					send: async (m) => {
+						await producer.send({
+							topic: m.topic,
+							messages: [{ key: m.key, value: m.value, headers: m.headers }],
+						});
+					},
+					sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+					now: () => Date.now(),
+					shouldStop,
+				});
+
+				if (outcome === "gave_up") {
+					// Returning commits the offset, so the capture never runs a second time.
 					console.error(
-						`[kafka] failed to salvage artifacts for ${commitLog}:`,
-						uploadErr,
+						`[kafka] gave up sending capture result after retries, result lost commit_id=${request.commit_id}`,
+					);
+					return;
+				}
+				if (outcome === "stopped") {
+					console.error(
+						`[kafka] stopping before the capture result was sent commit_id=${request.commit_id}`,
+					);
+					// Throwing leaves the offset uncommitted so the request returns after restart.
+					throw new Error(
+						`shutdown before capture result was sent commit_id=${request.commit_id}`,
 					);
 				}
 			} finally {
 				clearInterval(heartbeatTimer);
-			}
-
-			try {
-				await producer.send({
-					topic: TOPIC_RESULTS,
-					messages: [
-						{ key: request.commit_id, value: JSON.stringify(result) },
-					],
-				});
-			} catch (err) {
-				console.error("[kafka] failed to publish capture result", err);
 			}
 		},
 	});
