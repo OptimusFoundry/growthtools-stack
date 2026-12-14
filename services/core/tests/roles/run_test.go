@@ -55,7 +55,11 @@ func TestRun_Roles(t *testing.T) {
 			exitCodes := make(chan int, 1)
 			go func() { exitCodes <- server.Run(tt.deployables...) }()
 
-			client := &http.Client{Timeout: 2 * time.Second}
+			// Without this, a spare keep-alive connection that never carried a request makes
+			// Shutdown wait the full 5 s of httpShutdownTimeout, and Run then returns 1.
+			transport := &http.Transport{DisableKeepAlives: true}
+			t.Cleanup(transport.CloseIdleConnections)
+			client := &http.Client{Timeout: 2 * time.Second, Transport: transport}
 			baseURL := "http://" + serverAddr
 			statusOf := func(path string) int {
 				response, getErr := client.Get(baseURL + path)
