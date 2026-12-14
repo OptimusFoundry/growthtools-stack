@@ -83,6 +83,17 @@ type KafkaConfig struct {
 	ConsumerGroup string
 }
 
+// BrokerList splits Brokers on commas, trims each item and drops empty ones.
+func (k KafkaConfig) BrokerList() []string {
+	brokers := make([]string, 0)
+	for _, item := range strings.Split(k.Brokers, ",") {
+		if item = strings.TrimSpace(item); item != "" {
+			brokers = append(brokers, item)
+		}
+	}
+	return brokers
+}
+
 // PlatformsConfig holds social media platform API credentials
 type PlatformsConfig struct {
 	XAPIKey            string

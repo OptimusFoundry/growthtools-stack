@@ -4,11 +4,14 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"strings"
 	"testing"
 
 	"meerkat/platform/observability"
 
 	"github.com/google/uuid"
+	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // SetupTestStore creates a Store connected to the test PostgreSQL database.
@@ -67,6 +70,38 @@ func createTestAccount(t *testing.T, s *Store) uuid.UUID {
 	}
 
 	return account.ID
+}
+
+// b3bTraceID returns 32 lowercase hex characters, the form of the outbox trace_id check.
+func b3bTraceID() string {
+	return strings.ReplaceAll(uuid.NewString(), "-", "")
+}
+
+// newTracedContext returns a context with a random valid span context. It sets no global provider.
+func newTracedContext(t *testing.T) context.Context {
+	t.Helper()
+	traceID, err := trace.TraceIDFromHex(b3bTraceID())
+	require.NoError(t, err)
+	spanID, err := trace.SpanIDFromHex(b3bTraceID()[:16])
+	require.NoError(t, err)
+	sc := trace.NewSpanContext(trace.SpanContextConfig{TraceID: traceID, SpanID: spanID, TraceFlags: trace.FlagsSampled})
+	return trace.ContextWithSpanContext(context.Background(), sc)
+}
+
+// runInTx runs fn in a transaction, and commits or rolls back as commit says.
+func runInTx(ctx context.Context, s *Store, commit bool, fn func(ctx context.Context) error) error {
+	txCtx, tx, err := s.BeginTx(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := fn(txCtx); err != nil {
+		return err
+	}
+	if !commit {
+		return tx.Rollback()
+	}
+	return tx.Commit()
 }
 
 func envOrDefault(key, defaultVal string) string {

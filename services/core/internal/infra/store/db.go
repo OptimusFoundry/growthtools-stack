@@ -13,12 +13,15 @@ import (
 
 var ErrNotFound = errors.New("not found")
 
+var ErrMissingTraceID = errors.New("missing trace id")
+
 // Store keeps both handles to one pool: db for tests and raw access, pool for the
 // context-aware queries that join a transaction.
 type Store struct {
 	db     *sqlx.DB
 	pool   *platformdb.Pool
 	logger *observability.Logger
+	dsn    string
 }
 
 // HandlerPool is the pool limit of the HTTP handlers.
@@ -35,7 +38,7 @@ func NewWithPool(connectionString string, cfg platformdb.PoolConfig, logger *obs
 		return Store{}, err
 	}
 
-	return Store{db: pool.GetDB(), pool: pool, logger: logger}, nil
+	return Store{db: pool.GetDB(), pool: pool, logger: logger, dsn: connectionString}, nil
 }
 
 // GetDB returns the underlying database connection (useful for tests)
