@@ -24,6 +24,8 @@ The work ships as three PRs, in this order. Each PR is live in production before
 - It creates the two new topics with 3 partitions at startup. The kafkajs default is 1 partition, and core does not alter a topic that exists.
 - It runs one capture at a time across all topics and partitions, as today.
 - A malformed envelope is logged and skipped.
+- If the send of a result fails, the worker retries only the send, for about 5 minutes. Then it logs the error and continues. It does not run the capture again.
+- The gate and the CI workflow run the `capture-worker` tests. Today they run only a type check.
 
 ### PR 2: the outbox, the new topics and the consumer table in core
 
